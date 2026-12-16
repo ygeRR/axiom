@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('axiom_theme') || 'dark';
+          var allowed = ['dark', 'light', 'solarized-light', 'solarized-dark', 'colorful'];
+          if (t === 'solarized') t = 'solarized-light';
+          if (allowed.indexOf(t) === -1) t = 'dark';
+          document.documentElement.setAttribute('data-theme', t);
+          var l = localStorage.getItem('axiom_lang') || 'en';
+          if (l) document.documentElement.setAttribute('lang', l);
+        } catch (e) {}
+      })();
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Axiom</title>
+    <link data-trunk rel="css" href="style/index.css" />
+    <link data-trunk rel="copy-dir" href="public" data-target-path="." />
+    <link data-trunk rel="rust" data-wasm-opt="z" />
+  </head>
+  <body></body>
+</html>

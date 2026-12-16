@@ -1,0 +1,58 @@
+[package]
+name = "axiom-e2e"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone package — completely decoupled from ../Cargo.toml
+[workspace]
+
+[dependencies]
+# Async runtime & streams
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+futures-util = "0.3"
+
+# HTTP client & loopback mock servers (matches cached registry crates; avoids aws-lc-sys)
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "json",
+    "multipart",
+    "query",
+    "stream",
+    "charset",
+    "http2",
+    "cookies",
+    "rustls-no-provider",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+axum = { version = "0.8.9", features = ["json", "multipart", "ws"] }
+tokio-tungstenite = "0.29"
+
+# Serialization, time, errors & Unicode
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+uuid = { version = "1.29", features = ["v4", "serde"] }
+anyhow = "1.0"
+thiserror = "2.0"
+unicode-normalization = "0.1"
+
+# Crypto & encoding (hmac 0.13 + sha2 0.11 share digest 0.11.3)
+base64 = "0.22"
+hmac = "0.13"
+sha2 = "0.11"
+
+# Read-only SQLite artifact inspection
+rusqlite = { version = "0.43", features = ["bundled", "serde_json", "chrono"] }
+
+# Pure-Rust fixture generation & artifact verification
+tempfile = "3.27"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+lopdf = "0.47"
+cfb = "0.16"
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
+
+[dev-dependencies]
+calamine = "0.38"
+quick-xml = "0.37"

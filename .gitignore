@@ -1,0 +1,43 @@
+# Build outputs & compiled artifacts (root and nested crates such as e2e/)
+target/
+/crates/axiom-ui/dist/*
+!/crates/axiom-ui/dist/.gitkeep
+*.tar.gz
+*.zip
+*.exe
+
+# Runtime data, SQLite databases, keys, secrets, and local profiles
+data/
+.tessdata/
+browser-profiles/
+releases/
+.env
+.env.*
+.master.key
+*.key
+*.pem
+*.p12
+*.pfx
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.log
+
+# Internal agent / audit tooling & private session plans (kept locally on disk)
+.superpowers/
+docs/superpowers/
+.audit.toml
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
