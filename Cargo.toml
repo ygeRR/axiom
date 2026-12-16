@@ -12,7 +12,7 @@ redundant_homepage = "allow"
 [workspace.package]
 version = "0.1.0-alpha"
 edition = "2021"
-authors = ["Axiom Contributors"]
+authors = ["Yigit Erzin"]
 license = "Apache-2.0"
 repository = "https://github.com/ygeRR/axiom"
 homepage = "https://github.com/ygeRR/axiom"

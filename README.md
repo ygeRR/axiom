@@ -1,5 +1,7 @@
 # Axiom — Pure-Rust Self-Contained Email Intelligence Platform
 
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
+
 Axiom is a 100% pure-Rust email intelligence platform built as a single self-contained executable with zero containers, zero external databases, and zero `aws-lc` dependencies.
 
 ## Architecture Overview
@@ -144,3 +146,18 @@ Run the independent opaque-box E2E suite (requires release UI + server binary bu
 cargo test --manifest-path e2e/Cargo.toml --lib
 AXIOM_BIN=./target/release/axiom-server cargo test --manifest-path e2e/Cargo.toml
 ```
+
+---
+
+## Contributing
+
+Contributions are welcome under the Apache License 2.0. Please read [`CONTRIBUTING.md`](./CONTRIBUTING.md) before opening a pull request.
+
+## License & Attribution
+
+Copyright 2026 Yigit Erzin.
+
+- **Open-Source License:** Axiom is licensed under the **Apache License, Version 2.0** — see [`LICENSE`](./LICENSE) for the full license text.
+- **Attribution & Notices:** See [`NOTICE`](./NOTICE) for copyright and distribution attribution notices.
+- **Third-Party Licenses:** See [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) for third-party Rust crates (including unmodified `MPL-2.0` components under §3.3), embedded DejaVu Fonts ([`crates/axiom-server/assets/fonts/LICENSE.txt`](./crates/axiom-server/assets/fonts/LICENSE.txt)), bundled SQLite, and optional Tesseract `.tessdata` models.
+- **Zero Personal or Institutional Data:** This open-source repository distributes strictly generic software source code, localization packs, and non-sensitive documentation. It contains **zero** real emails, attachments, institutional datasets, personal data, or private credentials.

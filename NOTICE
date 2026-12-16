@@ -1,9 +1,21 @@
 Axiom — Sovereign Pure-Rust Email Intelligence, RAG & Document Forensics Platform
-Copyright 2026 Yigit Erzin & Axiom Contributors
+Copyright 2026 Yigit Erzin
 
 This product includes software developed by Yigit Erzin (https://github.com/ygeRR/axiom).
+
+Third-Party Components & Embedded Assets Notice:
+- This distribution links unmodified Mozilla Public License 2.0 (MPL-2.0) crates
+  (`cssparser` and `dtoa-short`, via `ammonia`) as part of a Larger Work under MPL-2.0 §3.3,
+  as well as permissive third-party crates under MIT, Apache-2.0, BSD, ISC (including `*ring*`),
+  Zlib, BSL-1.0, Unicode-3.0, and CDLA-Permissive-2.0.
+- This distribution embeds DejaVu Fonts (Bitstream Vera / Arev / AMSFonts licenses; full notice
+  in `crates/axiom-server/assets/fonts/LICENSE.txt`) and bundles SQLite (Public Domain).
+- Optional release archives may include Tesseract OCR `.tessdata` language models licensed under
+  Apache License 2.0 (https://github.com/tesseract-ocr/tessdata).
+- See `THIRD_PARTY_LICENSES.md` for full third-party attribution and upstream source locations.
 
 Data & Institutional Separation Notice:
 This open-source distribution contains strictly generic software source code, localization packs,
 and non-sensitive documentation. It does NOT include any private emails, institutional datasets,
-personal data, OAuth secrets, or private credentials.
+personal data, OAuth secrets, or private credentials. All third-party names, organizations, or
+trademarks referenced remain the property of their respective owners.

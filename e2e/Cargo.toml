@@ -2,6 +2,8 @@
 name = "axiom-e2e"
 version = "0.1.0"
 edition = "2021"
+authors = ["Yigit Erzin"]
+license = "Apache-2.0"
 publish = false
 
 # Standalone package — completely decoupled from ../Cargo.toml
