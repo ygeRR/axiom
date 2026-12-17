@@ -89,6 +89,7 @@ All direct dependencies of `axiom-shared`, `axiom-server`, and `axiom-ui` (per `
 | `ipnet` | `2.12.3` | `MIT OR Apache-2.0` | https://github.com/krisprice/ipnet |
 | `js-sys` | `0.3.107` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys |
 | `jsonwebtoken` | `12.0.0` | `MIT` | https://github.com/Keats/jsonwebtoken |
+| `ksni` | `0.3.9` | `Unlicense` | https://github.com/iovxw/ksni *(Linux tray)* |
 | `leptos` | `0.8.23` | `MIT` | https://github.com/leptos-rs/leptos |
 | `leptos_router` | `0.8.17` | `MIT` | https://github.com/leptos-rs/leptos |
 | `lettre` | `0.11.25` | `MIT` | https://github.com/lettre/lettre |
@@ -133,6 +134,7 @@ All direct dependencies of `axiom-shared`, `axiom-server`, and `axiom-ui` (per `
 | `wasm-bindgen` | `0.2.130` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen |
 | `wasm-bindgen-futures` | `0.4.80` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures |
 | `web-sys` | `0.3.107` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys |
+| `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs *(Windows tray)* |
 | `zeroize` | `1.9.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
 | `zip` | `2.6.1` | `MIT` | https://github.com/zip-rs/zip2 |
 

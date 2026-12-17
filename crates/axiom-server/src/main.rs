@@ -1,5 +1,12 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use axiom_server::routes::build_app_router;
 use axiom_server::state::AppState;
+use axiom_server::tray::{
+    attach_parent_console_if_cli_invoked, show_startup_error_dialog, spawn_tray, LogSink,
+    LogTeeMakeWriter, TrayConfig,
+};
+use axiom_shared::app_version_tag;
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -24,6 +31,14 @@ pub struct CliArgs {
 
     #[arg(long, default_value_t = false)]
     pub open: bool,
+
+    #[arg(
+        long,
+        env = "AXIOM_NO_TRAY",
+        default_value_t = false,
+        help = "Disable the desktop system tray icon (headless / terminal-only mode)"
+    )]
+    pub no_tray: bool,
 
     #[arg(
         long,
@@ -61,16 +76,27 @@ async fn main() -> anyhow::Result<()> {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
+    let attached_cli = attach_parent_console_if_cli_invoked();
+    let args = CliArgs::parse();
+    let data_dir = resolve_portable_dir(&args.data_dir);
+    let langs_dir = resolve_portable_dir(&args.langs_dir);
+
+    let write_to_stderr = if cfg!(windows) {
+        attached_cli || args.no_tray
+    } else {
+        true
+    };
+    let log_sink = LogSink::new(&data_dir, write_to_stderr);
+    let log_writer = LogTeeMakeWriter::new(log_sink.clone());
+
     tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(log_writer)
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("axiom_server=info,tower_http=info")),
         )
         .init();
-
-    let args = CliArgs::parse();
-    let data_dir = resolve_portable_dir(&args.data_dir);
-    let langs_dir = resolve_portable_dir(&args.langs_dir);
 
     if let Some(new_pw) = args.reset_admin_password.as_deref() {
         if new_pw.len() < 8 {
@@ -113,7 +139,19 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let state = AppState::initialize(&data_dir, Some(&langs_dir))?;
+    let state = match AppState::initialize(&data_dir, Some(&langs_dir)) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!(%err, "Failed to initialize Axiom server");
+            if cfg!(windows) && !attached_cli && !args.no_tray {
+                show_startup_error_dialog(&format!(
+                    "Axiom failed to initialize:\n\n{err}\n\nLog file: {}",
+                    log_sink.log_path().display()
+                ));
+            }
+            return Err(err);
+        }
+    };
     state
         .pipeline
         .spawn_sync_supervisor(state.shutdown_token.clone());
@@ -155,8 +193,39 @@ async fn main() -> anyhow::Result<()> {
 
     let app = build_app_router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, data_dir = %data_dir.display(), "Axiom server listening");
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(err) => {
+            tracing::error!(%addr, %err, "Failed to bind HTTP listener");
+            if cfg!(windows) && !attached_cli && !args.no_tray {
+                show_startup_error_dialog(&format!(
+                    "Axiom could not bind to {addr}:\n\n{err}\n\nAnother Axiom instance may already be running on port {}.\nLog file: {}",
+                    args.port,
+                    log_sink.log_path().display()
+                ));
+            }
+            return Err(err.into());
+        }
+    };
+    tracing::info!(
+        %addr,
+        data_dir = %data_dir.display(),
+        log_file = %log_sink.log_path().display(),
+        "Axiom server listening"
+    );
+
+    let tray_handle = spawn_tray(
+        !args.no_tray,
+        TrayConfig {
+            port: args.port,
+            data_dir: data_dir.clone(),
+            log_path: log_sink.log_path().to_path_buf(),
+            version: app_version_tag(),
+        },
+        log_sink.clone(),
+        shutdown_token.clone(),
+    )
+    .await;
 
     if args.open {
         let url = format!("http://127.0.0.1:{}", args.port);
@@ -172,6 +241,8 @@ async fn main() -> anyhow::Result<()> {
             ai_queue_for_shutdown,
         ))
         .await?;
+
+    tray_handle.shutdown().await;
 
     owa_for_post_serve.shutdown_all().await;
     let _ = db_for_post_serve

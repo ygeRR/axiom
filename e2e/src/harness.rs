@@ -324,6 +324,9 @@ impl AxiomInstance {
             cmd.env_remove(var);
         }
 
+        // Disable desktop system tray during automated E2E runs.
+        cmd.env("AXIOM_NO_TRAY", "1");
+
         for (k, v) in &self.launch_config.extra_env {
             cmd.env(k, v);
         }

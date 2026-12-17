@@ -87,8 +87,17 @@ Output binary:
 | `--data-dir <path>` | `DATA_DIR` | `data` | Persistent runtime data directory |
 | `--langs-dir <path>` | `LANGS_DIR` | `langs` | External i18n pack override/extension directory |
 | `--open` | — | `false` | Open `http://127.0.0.1:<port>` in default browser on startup |
+| `--no-tray` | `AXIOM_NO_TRAY` | `false` | Disable the desktop system tray icon (headless / terminal-only mode) |
+| `--reset-admin-password <pw>` | — | — | Reset password (`>= 8` chars) for all admin users in `DATA_DIR` and exit |
 
 Relative `--data-dir` and `--langs-dir` paths resolve in order: CWD (if existing), `<exe_dir>/<dir>`, then workspace root `<dir>`.
+
+### Desktop System Tray & Live Console
+
+By default (unless `--no-tray` / `AXIOM_NO_TRAY=1` is set), `axiom-server` runs cleanly in your OS system tray with an online indicator badge and writes logs to `data/axiom.log`:
+
+- **Windows (`axiom-server.exe`):** Launches silently into the notification area with zero terminal window flash. **Left-click** opens Axiom in your browser; **Right-click** provides **Open Axiom**, **Open / Hide Console** (toggles a live log console window with recent startup logs replayed), **About Axiom**, and **Exit Axiom** (clean WAL-checkpointing shutdown).
+- **Linux (`axiom-server`):** Registers a pure-Rust D-Bus StatusNotifierItem tray icon (zero GTK dependencies; automatically falls back to headless mode if no tray host is present). **Left-click** opens Axiom; **Right-click** provides **Open Axiom**, **Open Console (Logs)** (tails `data/axiom.log` in a terminal or opens the web System Logs view), **About Axiom**, and **Exit Axiom**.
 
 ### Graceful Shutdown
 
