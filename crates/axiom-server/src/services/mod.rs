@@ -15,6 +15,7 @@ pub mod ocr;
 pub mod outbound;
 pub mod parser;
 pub mod pipeline;
+pub mod projects;
 pub mod settings;
 pub mod sla;
 pub mod ssrf;

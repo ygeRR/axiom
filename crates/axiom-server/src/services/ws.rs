@@ -1,4 +1,5 @@
 use crate::db::now_iso;
+use axiom_shared::projects::DiscoveryStatusDto;
 use axiom_shared::WsEnvelope;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -166,5 +167,26 @@ impl WsHub {
                 "priority": priority,
             }),
         );
+    }
+
+    pub fn emit_project_updated(
+        &self,
+        user_id: &str,
+        project_id: Option<&str>,
+        needs_review_count: i64,
+    ) {
+        self.emit_to_user(
+            user_id,
+            "project:updated",
+            json!({
+                "projectId": project_id,
+                "needsReviewCount": needs_review_count,
+            }),
+        );
+    }
+
+    pub fn emit_project_discovery_progress(&self, user_id: &str, status: &DiscoveryStatusDto) {
+        let payload = serde_json::to_value(status).unwrap_or_else(|_| json!({}));
+        self.emit_to_user(user_id, "project:discovery_progress", payload);
     }
 }
