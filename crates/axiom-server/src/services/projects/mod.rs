@@ -259,13 +259,18 @@ pub(crate) fn fetch_attachments_sync(
                 ea.byte_size, ea.is_inline, cb.ocr_status,
                 COALESCE(uco.edited_text, cb.extracted_text, cb.ocr_text), ea.ai_summary
          FROM email_attachments ea
-         JOIN project_email_links pel ON pel.email_id = ea.email_id AND pel.user_id = ea.user_id
          JOIN emails e ON e.id = ea.email_id AND e.user_id = ea.user_id
          LEFT JOIN cas_blobs cb ON cb.sha256 = ea.sha256
          LEFT JOIN user_cas_overlays uco ON uco.sha256 = ea.sha256 AND uco.user_id = ea.user_id
-         WHERE pel.user_id = ?1
+         WHERE ea.user_id = ?1
            AND e.is_trashed = 0
-           AND ea.superseded_by_id IS NULL",
+           AND ea.superseded_by_id IS NULL
+           AND EXISTS (
+               SELECT 1
+               FROM project_email_links pel
+               JOIN projects p ON p.id = pel.project_id AND p.user_id = pel.user_id
+               WHERE pel.email_id = ea.email_id
+                 AND pel.user_id = ea.user_id",
     );
     if only_needs_review {
         sql.push_str(" AND pel.review_status = 'needs_review'");
@@ -276,12 +281,14 @@ pub(crate) fn fetch_attachments_sync(
     if let Some(pid) = project_id {
         bind.push(rusqlite::types::Value::Text(pid.to_string()));
         sql.push_str(&format!(" AND pel.project_id = ?{}", bind.len()));
+    } else {
+        sql.push_str(" AND p.status != 'archived'");
     }
     if let Some(sid) = subtask_filter {
         bind.push(rusqlite::types::Value::Text(sid.to_string()));
         sql.push_str(&format!(" AND pel.subtask_id = ?{}", bind.len()));
     }
-    sql.push_str(" ORDER BY ea.created_at ASC");
+    sql.push_str(" ) ORDER BY ea.created_at ASC");
 
     let mut stmt = conn.prepare(&sql)?;
     let mut map: HashMap<String, Vec<ProjectLinkedAttachmentDto>> = HashMap::new();
@@ -398,7 +405,7 @@ pub(crate) fn fetch_pending_links_for_review_queue_sync(
     conn: &Connection,
     user_id: &str,
 ) -> rusqlite::Result<Vec<ProjectLinkedEmailDto>> {
-    let mut att_map = fetch_attachments_sync(conn, user_id, None, None, true)?;
+    let att_map = fetch_attachments_sync(conn, user_id, None, None, true)?;
     let sql = format!(
         "{LINKED_EMAIL_SELECT}
          WHERE pel.user_id = ?1
@@ -412,11 +419,11 @@ pub(crate) fn fetch_pending_links_for_review_queue_sync(
     let mut out = Vec::new();
     for row in rows {
         let mut dto = row?;
-        if let Some(atts) = att_map.remove(&dto.email_id) {
+        if let Some(atts) = att_map.get(&dto.email_id) {
             if !atts.is_empty() {
                 dto.has_attachments = true;
             }
-            dto.attachments = atts;
+            dto.attachments = atts.clone();
         }
         out.push(dto);
     }

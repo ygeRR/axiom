@@ -1263,7 +1263,17 @@ async fn review_actions_write_learned_memory_and_apply_staged_proposals() {
                 seed_email(conn, "eml-2", &uid, "acc1", "thr1", "vendor@agency.com", "RT1 Catering & Seating Budget", "Body 2", 0, 0, &ts);
                 seed_email(conn, "eml-3", &uid, "acc1", "thr1", "newsletter@promo.com", "Weekly Deal Offer", "Body 3", 0, 0, &ts);
                 seed_email(conn, "eml-4", &uid, "acc1", "thr1", "coord@criterion.org", "SDG Required Docs Update", "Body 4", 0, 0, &ts);
-                seed_email(conn, "eml-5", &uid, "acc1", "thr1", "catering@agency.com", "Colliding Link Seating Plan", "Body 5", 0, 0, &ts);
+                seed_email(conn, "eml-5", &uid, "acc1", "thr1", "catering@agency.com", "Colliding Link Seating Plan", "Body 5", 0, 1, &ts);
+                conn.execute(
+                    "INSERT INTO cas_blobs (sha256, storage_key, byte_size, mime_type, ocr_status, extracted_text, created_at, updated_at)
+                     VALUES ('sha-eml5', 'sh/eml5', 1024, 'application/pdf', 'completed', 'Seating plan text', ?1, ?1)",
+                    params![ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO email_attachments (id, email_id, user_id, sha256, original_filename, mime_type, byte_size, is_inline, ai_summary, created_at)
+                     VALUES ('att-eml5', 'eml-5', ?1, 'sha-eml5', 'seating.pdf', 'application/pdf', 1024, 0, 'Seating PDF', ?2)",
+                    params![uid, ts],
+                )?;
                 seed_email(conn, "eml-6", &uid, "acc1", "thr1", "panel@roundtable.org", "High Confidence Panelist Note", "Body 6", 0, 0, &ts);
                 seed_email(conn, "eml-7", &uid, "acc1", "thr1", "maybe@lowconf.org", "Low Confidence Noise", "Body 7", 0, 0, &ts);
                 seed_email(conn, "eml-trash", &uid, "acc1", "thr1", "trash@spam.org", "Trashed Pending Link", "Trash", 1, 0, &ts);
@@ -1342,6 +1352,16 @@ async fn review_actions_write_learned_memory_and_apply_staged_proposals() {
                     params![uid, ts],
                 )?;
 
+                conn.execute(
+                    "INSERT INTO projects (id, user_id, name, description, status, review_status, confidence, ai_rationale, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('proj-arch', ?1, 'Archived Project', 'Archived', 'archived', 'needs_review', 0.90, 'Archived', 'ai', ?2, ?2, ?2)",
+                    params![uid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-col-arch', ?1, 'proj-arch', NULL, 'eml-5', 'thr1', 'ai_auto', 'needs_review', 0.95, 'Archived project link', ?2, ?2)",
+                    params![uid, ts],
+                )?;
                 // Pending stakeholder
                 conn.execute(
                     "INSERT INTO project_stakeholders (id, user_id, project_id, email_address, display_name, role_label, source, review_status, confidence, last_seen_at, created_at, updated_at)
@@ -1422,6 +1442,20 @@ async fn review_actions_write_learned_memory_and_apply_staged_proposals() {
     assert_eq!(rq.pending_stakeholders.len(), 1);
     assert_eq!(rq.pending_links.len(), 9);
     assert_eq!(rq.total_count, 18);
+    assert!(!rq.pending_links.iter().any(|l| l.link_id == "lnk-col-arch"));
+    for lid in ["lnk-col-a", "lnk-col-b"] {
+        let lnk = rq
+            .pending_links
+            .iter()
+            .find(|l| l.link_id == lid)
+            .expect("expected active pending link for eml-5");
+        assert_eq!(
+            lnk.attachments.len(),
+            1,
+            "{lid} must carry exactly 1 attachment without duplication or dropping"
+        );
+        assert_eq!(lnk.attachments[0].id, "att-eml5");
+    }
 
     // 2. Approve link -> writes routing_positive with sender & domain & subject cues
     let (st, _) = send_json(
