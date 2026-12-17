@@ -2089,6 +2089,29 @@ fn persist_routing_decision_sync(
         }
     };
 
+    // Review-first: if the user already rejected this (project, email) link, the email must not
+    // drive ANY side effects on that project (brief/subtask rewrites, proposals, stakeholders,
+    // activity bumps). Dropping `tx` without commit rolls back cleanly.
+    let link_rejected: bool = tx
+        .query_row(
+            "SELECT 1 FROM project_email_links
+             WHERE user_id = ?1 AND project_id = ?2 AND email_id = ?3
+               AND review_status = 'rejected'",
+            params![user_id, project_id, email.id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if link_rejected {
+        tracing::debug!(
+            user_id = %user_id,
+            project_id = %project_id,
+            email_id = %email.id,
+            "ProjectBrain skipped routing: user previously rejected this email-project link"
+        );
+        return Ok(None);
+    }
+
     // Subtask handling
     let subtask_action = parsed
         .subtask_action

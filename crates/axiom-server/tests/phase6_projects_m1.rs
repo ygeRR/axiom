@@ -3149,3 +3149,172 @@ async fn discover_projects_clusters_threads_rejects_concurrent_duplicate_and_rel
     assert_eq!(batch1_proj_cnt, 1);
     assert_eq!(batch1_link_cnt, 25);
 }
+
+#[tokio::test]
+async fn project_brain_rejected_link_blocks_all_side_effects_on_reanalysis() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (tok, uid) = setup_admin_http(&app).await;
+    let ts = now_iso();
+    let old_ts = "2026-01-01T00:00:00.000Z".to_string();
+
+    state
+        .settings
+        .update_user_settings(&uid, json!({ "enableProjectsAutoLearn": true }))
+        .await
+        .unwrap();
+
+    let pb_calls = Arc::new(AtomicUsize::new(0));
+    let pb_c = pb_calls.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/api/v1/models/load",
+            post(|AxumJson(body): AxumJson<Value>| async move {
+                let model = body["model"].as_str().unwrap_or("");
+                (
+                    StatusCode::OK,
+                    AxumJson(json!({ "type": "llm", "instance_id": model, "status": "loaded" })),
+                )
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |AxumJson(body): AxumJson<Value>| {
+                let pb_c = pb_c.clone();
+                async move {
+                    if is_project_brain_prompt(&body) {
+                        pb_c.fetch_add(1, Ordering::SeqCst);
+                        let content = json!({
+                            "decision": "link_existing",
+                            "confidence": 0.95,
+                            "rationale": "Re-routing a rejected email",
+                            "projectId": "proj-rej",
+                            "subtaskAction": "link_existing",
+                            "subtaskId": "sub-rej",
+                            "subtaskUpdate": {
+                                "livingSummary": "SHOULD NOT APPLY summary",
+                                "nextStep": "SHOULD NOT APPLY next step",
+                                "statusSuggestion": "waiting",
+                                "deadlineAt": "2026-12-30"
+                            },
+                            "projectBriefUpdate": "SHOULD NOT APPLY brief",
+                            "stakeholderUpdates": [{
+                                "emailAddress": "newperson@rejected.org",
+                                "displayName": "New Person",
+                                "roleLabel": "Coordinator",
+                                "confidence": 0.9
+                            }]
+                        })
+                        .to_string();
+                        return AxumJson(json!({
+                            "choices": [{ "message": { "role": "assistant", "content": content } }]
+                        }));
+                    }
+                    AxumJson(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "{\"classification\":\"informational\",\"priority\":\"medium\",\"sentiment\":\"neutral\",\"summary\":\"Test summary\",\"actionItems\":[]}"
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    register_mock_lmstudio_provider(&app, &tok, &format!("http://127.0.0.1:{port}")).await;
+
+    let enc = state.crypto.encrypt("{}").unwrap();
+    state
+        .db
+        .call({
+            let uid = uid.clone();
+            let ts = ts.clone();
+            let old_ts = old_ts.clone();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO email_accounts (id, user_id, provider_type, email_address, display_name, credentials_enc, is_enabled, created_at, updated_at)
+                     VALUES ('acc-rej', ?1, 'imap', 'me@example.com', 'Me', ?2, 1, ?3, ?3)",
+                    params![uid, enc, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO projects (id, user_id, name, description, living_brief, status, review_status, confidence, ai_rationale, color, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('proj-rej', ?1, 'Suggested Rejected Target', 'desc', 'Original brief', 'suggested', 'needs_review', 0.8, '', '#6366f1', 'ai', ?2, ?2, ?2)",
+                    params![uid, old_ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_subtasks (id, project_id, user_id, title, kind, status, review_status, priority, living_summary, next_step, confidence, ai_rationale, sort_order, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('sub-rej', 'proj-rej', ?1, 'Unreviewed Subtask', 'deliverable', 'active', 'needs_review', 'medium', 'Original summary', 'Original next step', 0.8, '', 0, 'ai', ?2, ?2, ?2)",
+                    params![uid, old_ts],
+                )?;
+                seed_thread(conn, "thr-rej", &uid, "acc-rej", "Not this project", &ts);
+                seed_email(conn, "eml-rej", &uid, "acc-rej", "thr-rej", "sender@rejected.org", "Not this project", "Body", 0, 0, &ts);
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, created_at, updated_at)
+                     VALUES ('lnk-rej', ?1, 'proj-rej', 'sub-rej', 'eml-rej', 'thr-rej', 'ai_auto', 'rejected', 0.7, ?2, ?2)",
+                    params![uid, old_ts],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    state.pipeline.analyze_email("eml-rej").await.unwrap();
+    assert_eq!(pb_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.ai_queue.reserved_foreground_count(), 0);
+
+    #[allow(clippy::type_complexity)]
+    let (brief, p_activity, sum, next, sub_status, sub_dl, sub_activity, prop_cnt, st_cnt, link_rev, link_cnt, analysis): (
+        String, String, String, String, String, Option<String>, String, i64, i64, String, i64, String,
+    ) = state
+        .db
+        .call(|conn| {
+            let (brief, pa): (String, String) = conn.query_row(
+                "SELECT living_brief, last_activity_at FROM projects WHERE id = 'proj-rej'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (sum, next, st, dl, sa): (String, String, String, Option<String>, String) = conn.query_row(
+                "SELECT living_summary, next_step, status, deadline_at, last_activity_at FROM project_subtasks WHERE id = 'sub-rej'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            let pc: i64 = conn.query_row("SELECT COUNT(*) FROM project_proposals", [], |r| r.get(0))?;
+            let sc: i64 = conn.query_row("SELECT COUNT(*) FROM project_stakeholders", [], |r| r.get(0))?;
+            let lr: String = conn.query_row(
+                "SELECT review_status FROM project_email_links WHERE id = 'lnk-rej'",
+                [],
+                |r| r.get(0),
+            )?;
+            let lc: i64 = conn.query_row("SELECT COUNT(*) FROM project_email_links", [], |r| r.get(0))?;
+            let an: String = conn.query_row(
+                "SELECT analysis_status FROM emails WHERE id = 'eml-rej'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((brief, pa, sum, next, st, dl, sa, pc, sc, lr, lc, an))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(analysis, "completed");
+    assert_eq!(brief, "Original brief", "Rejected link must not rewrite project brief");
+    assert_eq!(p_activity, old_ts, "Rejected link must not bump project last_activity_at");
+    assert_eq!(sum, "Original summary", "Rejected link must not rewrite subtask summary");
+    assert_eq!(next, "Original next step");
+    assert_eq!(sub_status, "active");
+    assert_eq!(sub_dl, None);
+    assert_eq!(sub_activity, old_ts, "Rejected link must not bump subtask last_activity_at");
+    assert_eq!(prop_cnt, 0, "Rejected link must not stage proposals");
+    assert_eq!(st_cnt, 0, "Rejected link must not upsert stakeholders");
+    assert_eq!(link_rev, "rejected", "Rejected link must stay rejected");
+    assert_eq!(link_cnt, 1);
+}
