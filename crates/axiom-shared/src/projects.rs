@@ -754,7 +754,11 @@ pub struct UpdateSubtaskRequest {
     pub status: Option<SubtaskStatus>,
     #[serde(default)]
     pub priority: Option<Priority>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub deadline_at: Option<Option<String>>,
     #[serde(default)]
     pub living_summary: Option<String>,
@@ -865,7 +869,11 @@ pub struct UpsertStakeholderRequest {
     pub role_label: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub reference_thread_id: Option<Option<String>>,
     #[serde(default)]
     pub approve: Option<bool>,
@@ -927,7 +935,11 @@ pub struct UpdateSkillRequest {
     pub trigger_criteria: Option<String>,
     #[serde(default)]
     pub action_type: Option<SkillActionType>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub target_role_hint: Option<Option<String>>,
     #[serde(default)]
     pub action_instructions: Option<String>,

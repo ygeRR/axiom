@@ -2512,7 +2512,7 @@ mod tests {
         // Verify double-option & camelCase request DTOs and MyDay/Chat backward compatibility
         use crate::projects::{
             ExecuteProposalMode, ExecuteProposalRequest, ReviewLinkAction, ReviewLinkRequest,
-            UpdateSubtaskRequest,
+            UpdateSkillRequest, UpdateSubtaskRequest, UpsertStakeholderRequest,
         };
 
         let sub_null: UpdateSubtaskRequest =
@@ -2522,6 +2522,102 @@ mod tests {
             serde_json::from_str(r#"{"title": "Renamed"}"#).unwrap();
         assert_eq!(sub_missing.deadline_at, None);
         assert_eq!(sub_missing.title.as_deref(), Some("Renamed"));
+
+        // Double-option Serialize -> Deserialize roundtrips must preserve None vs Some(None) vs Some(Some(v))
+        for (case_val, expected) in [
+            (
+                UpdateSubtaskRequest {
+                    title: Some("Renamed".to_string()),
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                UpdateSubtaskRequest {
+                    deadline_at: Some(None),
+                    ..Default::default()
+                },
+                Some(None),
+            ),
+            (
+                UpdateSubtaskRequest {
+                    deadline_at: Some(Some("2026-12-31".to_string())),
+                    ..Default::default()
+                },
+                Some(Some("2026-12-31".to_string())),
+            ),
+        ] {
+            let json_val = serde_json::to_value(&case_val).unwrap();
+            assert_eq!(json_val.get("deadlineAt").is_some(), expected.is_some());
+            let decoded: UpdateSubtaskRequest = serde_json::from_value(json_val).unwrap();
+            assert_eq!(decoded.deadline_at, expected);
+        }
+
+        for (case_val, expected) in [
+            (
+                UpsertStakeholderRequest {
+                    email_address: "vendor@agency.com".to_string(),
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                UpsertStakeholderRequest {
+                    email_address: "vendor@agency.com".to_string(),
+                    reference_thread_id: Some(None),
+                    ..Default::default()
+                },
+                Some(None),
+            ),
+            (
+                UpsertStakeholderRequest {
+                    email_address: "vendor@agency.com".to_string(),
+                    reference_thread_id: Some(Some("thread-42".to_string())),
+                    ..Default::default()
+                },
+                Some(Some("thread-42".to_string())),
+            ),
+        ] {
+            let json_val = serde_json::to_value(&case_val).unwrap();
+            assert_eq!(
+                json_val.get("referenceThreadId").is_some(),
+                expected.is_some()
+            );
+            let decoded: UpsertStakeholderRequest = serde_json::from_value(json_val).unwrap();
+            assert_eq!(decoded.reference_thread_id, expected);
+        }
+
+        for (case_val, expected) in [
+            (
+                UpdateSkillRequest {
+                    name: Some("RT1 Notify".to_string()),
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                UpdateSkillRequest {
+                    target_role_hint: Some(None),
+                    ..Default::default()
+                },
+                Some(None),
+            ),
+            (
+                UpdateSkillRequest {
+                    target_role_hint: Some(Some("Event Service Provider".to_string())),
+                    ..Default::default()
+                },
+                Some(Some("Event Service Provider".to_string())),
+            ),
+        ] {
+            let json_val = serde_json::to_value(&case_val).unwrap();
+            assert_eq!(
+                json_val.get("targetRoleHint").is_some(),
+                expected.is_some()
+            );
+            let decoded: UpdateSkillRequest = serde_json::from_value(json_val).unwrap();
+            assert_eq!(decoded.target_role_hint, expected);
+        }
 
         let link_rev: ReviewLinkRequest = serde_json::from_str(
             r#"{"action":"move","targetProjectId":"p2","targetSubtaskId":"s2"}"#,
