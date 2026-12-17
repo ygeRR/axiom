@@ -283,6 +283,8 @@ pub struct LlmProviderDto {
     #[serde(default)]
     pub thinking_effort: Option<String>,
     pub is_default: bool,
+    #[serde(default)]
+    pub is_embedding_default: bool,
     pub temperature: f64,
     pub timeout_secs: u32,
     pub max_retries: u32,
@@ -298,6 +300,7 @@ pub struct CreateProviderRequest {
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
     pub chat_model: String,
     #[serde(default)]
     pub vision_model: Option<String>,
@@ -307,6 +310,8 @@ pub struct CreateProviderRequest {
     pub thinking_effort: Option<String>,
     #[serde(default)]
     pub is_default: bool,
+    #[serde(default)]
+    pub is_embedding_default: Option<bool>,
     #[serde(default)]
     pub apply_to_all_mailboxes: Option<bool>,
     #[serde(default)]
@@ -340,6 +345,8 @@ pub struct UpdateProviderRequest {
     pub thinking_effort: Option<String>,
     #[serde(default)]
     pub is_default: Option<bool>,
+    #[serde(default)]
+    pub is_embedding_default: Option<bool>,
     #[serde(default)]
     pub apply_to_all_mailboxes: Option<bool>,
     #[serde(default)]

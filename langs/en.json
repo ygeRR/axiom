@@ -8,7 +8,7 @@
     "authors": [
       "Axiom Team"
     ],
-    "keyCount": 1046
+    "keyCount": 1053
   },
   "strings": {
     "accounts.addAccount": "Add Account",
@@ -782,6 +782,8 @@
     "prompts.title": "AI Prompts",
     "prompts.unsavedBadge": "Unsaved Changes",
     "prompts.validationFailed": "Prompt validation failed",
+    "providers.activeAiRole": "AI & Analysis",
+    "providers.activeEmbeddingRole": "RAG Embeddings",
     "providers.addProvider": "Add Provider",
     "providers.apiKey": "API Key",
     "providers.apiKeyKeepBlank": "Leave blank to keep unchanged or omit",
@@ -807,7 +809,10 @@
     "providers.effortDefault": "Model Default",
     "providers.effortDefaultWithTier": "Model Default ({tier})",
     "providers.effortFixed": "Fixed by model (not adjustable)",
+    "providers.embeddingDefaultBadge": "Embeddings",
+    "providers.embeddingLexicalFallback": "Lexical FTS5 only (no embedding model)",
     "providers.embeddingModel": "Embedding Model",
+    "providers.embeddingOnlyHint": "Leave Chat Model empty to use this provider for RAG embeddings only.",
     "providers.healthCheck": "Check Health",
     "providers.healthChecking": "Checking…",
     "providers.healthOffline": "Offline",
@@ -837,6 +842,7 @@
     "providers.savedMsg": "AI provider saved.",
     "providers.selectModel": "Select a model…",
     "providers.setDefault": "Set as Default",
+    "providers.setEmbeddingDefault": "Use for Embeddings",
     "providers.status.disabled": "Disabled",
     "providers.status.enabled": "Enabled",
     "providers.subtitle": "Manage Antigravity CLI (agy), local Ollama / LM Studio, and cloud OpenAI-compatible AI providers.",
@@ -847,6 +853,7 @@
     "providers.thinkingEffort": "Thinking / Effort Level",
     "providers.timeoutSecs": "Timeout (sec)",
     "providers.title": "AI Providers",
+    "providers.useAsEmbeddingProvider": "Use as dedicated Embedding Provider (works alongside Antigravity CLI or another LLM)",
     "providers.useDefaultApplied": "Switched {count} mailbox(es) to Default AI provider and queued pending emails.",
     "providers.useDefaultEverywhereBtn": "Use Default for All Mailboxes",
     "providers.viewModels": "Models",

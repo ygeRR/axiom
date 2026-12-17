@@ -152,6 +152,64 @@ impl SettingsService {
 
         Ok(default_val.to_string())
     }
+
+    pub async fn get_embedding_provider_id(&self, user_id: &str) -> Result<Option<String>, AppError> {
+        let uid = user_id.to_string();
+        self.db
+            .call(move |conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT value_json FROM user_settings WHERE user_id = ?1 AND key = 'embeddingProviderId'",
+                        params![uid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(raw
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+                    .filter(|s| !s.is_empty()))
+            })
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn set_embedding_provider_id(
+        &self,
+        user_id: &str,
+        provider_id: Option<&str>,
+    ) -> Result<(), AppError> {
+        let uid = user_id.to_string();
+        let cleaned = provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let ts = now_iso();
+        self.db
+            .call(move |conn| {
+                match cleaned {
+                    Some(pid) => {
+                        let v_json = serde_json::to_string(&Value::String(pid))?;
+                        conn.execute(
+                            "INSERT INTO user_settings (user_id, key, value_json, updated_at)
+                             VALUES (?1, 'embeddingProviderId', ?2, ?3)
+                             ON CONFLICT(user_id, key) DO UPDATE SET
+                                 value_json = excluded.value_json,
+                                 updated_at = excluded.updated_at",
+                            params![uid, v_json, ts],
+                        )?;
+                    }
+                    None => {
+                        conn.execute(
+                            "DELETE FROM user_settings WHERE user_id = ?1 AND key = 'embeddingProviderId'",
+                            params![uid],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(Into::into)
+    }
 }
 
 fn normalize_setting_key(raw: &str) -> Option<String> {
@@ -194,6 +252,9 @@ fn normalize_setting_key(raw: &str) -> Option<String> {
         }
         "enableSentViaAxiom" | "enable_sent_via_axiom" => {
             Some("enableSentViaAxiom".to_string())
+        }
+        "embeddingProviderId" | "embedding_provider_id" => {
+            Some("embeddingProviderId".to_string())
         }
         "theme" => Some("theme".to_string()),
         "language" => Some("language".to_string()),
@@ -255,6 +316,24 @@ fn validate_setting_entry(key: &str, v: &Value) -> Result<Value, AppError> {
             })?;
             Ok(Value::Bool(b))
         }
+        "embeddingProviderId" => match v {
+            Value::Null => Ok(Value::Null),
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok(Value::Null)
+                } else if t.len() > 128 {
+                    Err(AppError::BadRequest(
+                        "embeddingProviderId exceeds maximum length".to_string(),
+                    ))
+                } else {
+                    Ok(Value::String(t.to_string()))
+                }
+            }
+            _ => Err(AppError::BadRequest(
+                "embeddingProviderId must be a string or null".to_string(),
+            )),
+        },
         "timezoneOffsetMinutes" => {
             let n = v.as_i64().ok_or_else(|| {
                 AppError::BadRequest("timezoneOffsetMinutes must be an integer".to_string())

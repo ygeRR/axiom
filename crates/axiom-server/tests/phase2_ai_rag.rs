@@ -3590,3 +3590,389 @@ async fn local_lmstudio_batch_analysis_with_parallel_4_does_not_thrash_unload_re
         "Must drain ALL 12 LLM generation tasks on qwen3.5_v4@q8_0 first and switch to embedding model ONCE at the end (no 4-task unload/reload ping-pong!): got {load_seq:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_cli_default_chat_and_separate_lmstudio_embedding_provider_work_together() {
+    use rusqlite::OptionalExtension;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Create an isolated mock `agy` executable script that records invocations and returns valid analysis JSON.
+    let bin_dir = tempfile::tempdir().unwrap();
+    let agy_bin = bin_dir.path().join("agy");
+    let agy_counter_file = bin_dir.path().join("agy_calls.log");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+if [ "${{1:-}}" = "models" ]; then
+  echo -e "gemini-4-neon-high\tGemini 4 Neon"
+  exit 0
+fi
+echo "called" >> "{counter}"
+cat >/dev/null || true
+printf '%s\n' '{{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":"{{\"summary\":\"Analyzed by AGY CLI\",\"priority\":\"high\",\"classification\":\"action_required\",\"category\":\"work\",\"actionItems\":[],\"draftReply\":\"Thanks, confirmed.\"}}"}}}}'
+"#,
+        counter = agy_counter_file.display()
+    );
+    std::fs::write(&agy_bin, script).unwrap();
+    std::fs::set_permissions(&agy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 2. Start a mock local LM Studio server that ONLY serves embeddings and counts any stray chat calls.
+    let lms_chat_calls = Arc::new(AtomicUsize::new(0));
+    let lms_emb_calls = Arc::new(AtomicUsize::new(0));
+    let chat_c = lms_chat_calls.clone();
+    let emb_c = lms_emb_calls.clone();
+
+    let mock_lms = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let c = chat_c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "Chat must NOT be routed to embedding-only LM Studio" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/embeddings",
+            post(move |Json(body): Json<Value>| {
+                let c = emb_c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let count = body["input"].as_array().map(|a| a.len()).unwrap_or(1);
+                    let data: Vec<Value> = (0..count)
+                        .map(|idx| json!({ "index": idx, "embedding": [0.5, 0.5, 0.5, 0.5] }))
+                        .collect();
+                    Json(json!({ "data": data }))
+                }
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "data": [{ "id": "text-embedding-nomic-embed-text-v1.5" }]
+                }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lms_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_lms).await;
+    });
+    let lms_url = format!("http://127.0.0.1:{lms_port}/v1");
+
+    let (_dir, state, app, token, _member_tok, _viewer_tok) = setup_app_and_users().await;
+    let user_id: String = state
+        .db
+        .call(|conn| {
+            conn.query_row("SELECT id FROM users WHERE username = 'admin'", [], |r| {
+                r.get(0)
+            })
+            .map_err(Into::into)
+        })
+        .await
+        .unwrap();
+
+    let auth_req = |method: &str, uri: &str, tok: &str, body: Option<Value>| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        if let Some(val) = body {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+            b.body(Body::from(serde_json::to_vec(&val).unwrap()))
+                .unwrap()
+        } else {
+            b.body(Body::empty()).unwrap()
+        }
+    };
+
+    // 3. Configure ONLY Antigravity CLI (`agy_cli`) as Default AI provider (no embedding provider yet).
+    let agy_create = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/providers",
+            &token,
+            Some(json!({
+                "name": "Antigravity CLI",
+                "providerKind": "agy_cli",
+                "baseUrl": agy_bin.to_string_lossy(),
+                "chatModel": "gemini-4-neon-high",
+                "isDefault": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(agy_create.status(), StatusCode::CREATED);
+    let agy_dto: Value = serde_json::from_slice(
+        &axum::body::to_bytes(agy_create.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let agy_id = agy_dto["id"].as_str().unwrap().to_string();
+    assert_eq!(agy_dto["isDefault"], true);
+
+    // Seed an account + email #1 and verify scan/analysis succeeds with ONLY agy_cli (no embedding blocker!).
+    let cred_enc = state.crypto.encrypt("{}").unwrap();
+    let ts = axiom_server::db::now_iso();
+    let uid = user_id.clone();
+    state
+        .db
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO email_accounts (
+                    id, user_id, provider_type, email_address, display_name,
+                    credentials_enc, created_at, updated_at
+                 ) VALUES ('acct_agy_sep', ?1, 'imap', 'user@example.org', 'Test User', ?2, ?3, ?3)",
+                params![uid, cred_enc, ts],
+            )?;
+            conn.execute(
+                "INSERT INTO email_threads (id, user_id, account_id, subject, latest_received_at, updated_at)
+                 VALUES ('thr_agy_1', ?1, 'acct_agy_sep', 'Budget Review', ?2, ?2)",
+                params![uid, ts],
+            )?;
+            conn.execute(
+                "INSERT INTO emails (
+                    id, user_id, account_id, thread_id, provider_message_id,
+                    from_address, subject, body_plain, analysis_status, received_at, created_at
+                 ) VALUES (
+                    'em_agy_only', ?1, 'acct_agy_sep', 'thr_agy_1', 'msg_agy_1',
+                    'sender@example.org', 'Budget Review', 'Please review the Q4 budget report.',
+                    'pending', ?2, ?2
+                 )",
+                params![uid, ts],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    state
+        .pipeline
+        .analyze_email("em_agy_only")
+        .await
+        .expect("agy_cli email analysis MUST succeed even before any embedding provider is configured");
+
+    let (status1, summary1): (String, Option<String>) = state
+        .db
+        .call(|conn| {
+            conn.query_row(
+                "SELECT analysis_status, ai_summary FROM emails WHERE id = 'em_agy_only'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(Into::into)
+        })
+        .await
+        .unwrap();
+    assert_eq!(status1, "completed");
+    assert_eq!(summary1.as_deref(), Some("Analyzed by AGY CLI"));
+
+    // 4. Create an EMBEDDING-ONLY LM Studio provider (empty chatModel!) and assign it as Embedding Provider.
+    let bad_default = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/providers",
+            &token,
+            Some(json!({
+                "name": "Bad Default Emb",
+                "providerKind": "lmstudio",
+                "baseUrl": lms_url,
+                "chatModel": "",
+                "embeddingModel": "text-embedding-nomic-embed-text-v1.5",
+                "isDefault": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_default.status(),
+        StatusCode::BAD_REQUEST,
+        "Embedding-only provider must NOT be allowed as Default Chat AI provider"
+    );
+
+    let lms_create = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/providers",
+            &token,
+            Some(json!({
+                "name": "Local LM Studio Embeddings",
+                "providerKind": "lmstudio",
+                "baseUrl": lms_url,
+                "chatModel": "",
+                "embeddingModel": "text-embedding-nomic-embed-text-v1.5",
+                "isDefault": false,
+                "isEmbeddingDefault": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        lms_create.status(),
+        StatusCode::CREATED,
+        "Embedding-only LM Studio provider must be accepted when embeddingModel is set"
+    );
+    let lms_dto: Value = serde_json::from_slice(
+        &axum::body::to_bytes(lms_create.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let lms_id = lms_dto["id"].as_str().unwrap().to_string();
+    assert_eq!(lms_dto["isDefault"], false);
+    assert_eq!(lms_dto["isEmbeddingDefault"], true);
+
+    // 5. Clicking Test on the embedding-only LM Studio provider must test /v1/embeddings (NOT /v1/chat/completions).
+    let test_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            &format!("/api/providers/{lms_id}/test"),
+            &token,
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(test_resp.status(), StatusCode::OK);
+    let test_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(test_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        test_val["success"], true,
+        "Embedding-only provider test must succeed via /v1/embeddings: {test_val}"
+    );
+    assert_eq!(lms_chat_calls.load(Ordering::SeqCst), 0);
+    assert!(lms_emb_calls.load(Ordering::SeqCst) >= 1);
+
+    // 6. Seed email #2, analyze it, and verify AGY handles analysis while LM Studio handles dense RAG embeddings!
+    let ts2 = axiom_server::db::now_iso();
+    let uid2 = user_id.clone();
+    state
+        .db
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO emails (
+                    id, user_id, account_id, thread_id, provider_message_id,
+                    from_address, subject, body_plain, analysis_status, received_at, created_at
+                 ) VALUES (
+                    'em_agy_plus_lms', ?1, 'acct_agy_sep', 'thr_agy_1', 'msg_agy_2',
+                    'partner@example.org', 'Contract Renewal', 'Attached is the annual contract renewal schedule.',
+                    'pending', ?2, ?2
+                 )",
+                params![uid2, ts2],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let emb_before = lms_emb_calls.load(Ordering::SeqCst);
+    state
+        .pipeline
+        .analyze_email("em_agy_plus_lms")
+        .await
+        .expect("analyze_email must run on agy_cli while embeddings run on LM Studio");
+
+    // Wait briefly for background RAG indexing of em_agy_plus_lms
+    let mut dense_model: Option<String> = None;
+    for _ in 0..80 {
+        let row: Option<(String, i64)> = state
+            .db
+            .call(|conn| {
+                conn.query_row(
+                    "SELECT embedding_model, vector_dim FROM rag_chunks WHERE email_id = 'em_agy_plus_lms' LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        if let Some((m, dim)) = row {
+            if dim == 4 {
+                dense_model = Some(m);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        dense_model.as_deref(),
+        Some("text-embedding-nomic-embed-text-v1.5"),
+        "RAG chunk must be indexed with dense vectors from LM Studio embedding provider"
+    );
+    assert!(
+        lms_emb_calls.load(Ordering::SeqCst) > emb_before,
+        "LM Studio /v1/embeddings must have been called"
+    );
+    assert_eq!(
+        lms_chat_calls.load(Ordering::SeqCst),
+        0,
+        "LM Studio /v1/chat/completions must NEVER be called when agy_cli is Default AI"
+    );
+    let agy_calls = std::fs::read_to_string(&agy_counter_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert!(
+        agy_calls >= 2,
+        "Expected agy CLI to handle both email analyses, saw {agy_calls} calls"
+    );
+
+    // 7. Verify GET /api/providers reports distinct roles cleanly, and deleting LM Studio clears embeddingProviderId.
+    let list_resp = app
+        .clone()
+        .oneshot(auth_req("GET", "/api/providers", &token, None))
+        .await
+        .unwrap();
+    let list_val: Vec<Value> = serde_json::from_slice(
+        &axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let agy_entry = list_val.iter().find(|p| p["id"] == agy_id).unwrap();
+    let lms_entry = list_val.iter().find(|p| p["id"] == lms_id).unwrap();
+    assert_eq!(agy_entry["isDefault"], true);
+    assert_eq!(agy_entry["isEmbeddingDefault"], false);
+    assert_eq!(lms_entry["isDefault"], false);
+    assert_eq!(lms_entry["isEmbeddingDefault"], true);
+
+    let del_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "DELETE",
+            &format!("/api/providers/{lms_id}"),
+            &token,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    let settings_after = state
+        .settings
+        .get_user_settings_json(&user_id)
+        .await
+        .unwrap();
+    assert!(
+        settings_after["embeddingProviderId"].is_null(),
+        "Deleting the active embedding provider must clear embeddingProviderId: {settings_after}"
+    );
+}

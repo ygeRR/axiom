@@ -143,6 +143,7 @@ fn row_to_dto(
     embedding_model: Option<String>,
     thinking_effort: Option<String>,
     is_default: i64,
+    is_embedding_default: bool,
     temperature: f64,
     timeout_secs: i64,
     max_retries: i64,
@@ -164,6 +165,7 @@ fn row_to_dto(
         embedding_model: embedding_model.filter(|s| !s.trim().is_empty()),
         thinking_effort: thinking_effort.filter(|s| !s.trim().is_empty()),
         is_default: is_default != 0,
+        is_embedding_default,
         temperature,
         timeout_secs: timeout_secs.max(1) as u32,
         max_retries: max_retries.max(0) as u32,
@@ -176,6 +178,11 @@ async fn list_providers(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> AppResult<Json<Vec<LlmProviderDto>>> {
+    let embedding_pid = state
+        .settings
+        .get_embedding_provider_id(&user.id)
+        .await
+        .unwrap_or(None);
     let uid = user.id.clone();
     let crypto = state.crypto.clone();
     let items = state
@@ -190,9 +197,11 @@ async fn list_providers(
                  ORDER BY is_default DESC, created_at ASC",
             )?;
             let rows = stmt.query_map(params![uid], |r| {
+                let id: String = r.get(0)?;
+                let is_emb_def = embedding_pid.as_deref() == Some(id.as_str());
                 Ok(row_to_dto(
                     &crypto,
-                    r.get(0)?,
+                    id,
                     r.get(1)?,
                     r.get(2)?,
                     r.get(3)?,
@@ -202,6 +211,7 @@ async fn list_providers(
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
+                    is_emb_def,
                     r.get(10)?,
                     r.get(11)?,
                     r.get(12)?,
@@ -233,9 +243,40 @@ async fn create_provider(
 
     let name = req.name.trim().to_string();
     let chat_model = req.chat_model.trim().to_string();
-    if name.is_empty() || chat_model.is_empty() {
+    let embedding_model_pre = req
+        .embedding_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if name.is_empty() {
+        return Err(AppError::BadRequest("Provider name is required".to_string()));
+    }
+    if req.provider_kind == ProviderKind::AgyCli {
+        if chat_model.is_empty() {
+            return Err(AppError::BadRequest(
+                "Antigravity CLI requires a chatModel".to_string(),
+            ));
+        }
+        if req.is_embedding_default == Some(true) {
+            return Err(AppError::BadRequest(
+                "Antigravity CLI does not support vector embeddings; choose a local or API provider for embeddings".to_string(),
+            ));
+        }
+    } else if chat_model.is_empty() && embedding_model_pre.is_none() {
         return Err(AppError::BadRequest(
-            "Provider name and chatModel are required".to_string(),
+            "At least one of chatModel or embeddingModel is required".to_string(),
+        ));
+    }
+    if req.is_default && chat_model.is_empty() {
+        return Err(AppError::BadRequest(
+            "A provider must specify a chatModel to be set as the Default AI provider".to_string(),
+        ));
+    }
+    if req.is_embedding_default == Some(true) && embedding_model_pre.is_none() {
+        return Err(AppError::BadRequest(
+            "A provider must specify an embeddingModel to be set as the Embedding provider"
+                .to_string(),
         ));
     }
 
@@ -283,12 +324,11 @@ async fn create_provider(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let embedding_model = req
-        .embedding_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let embedding_model = if req.provider_kind == ProviderKind::AgyCli {
+        None
+    } else {
+        embedding_model_pre
+    };
     let temperature = req.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
     let timeout_secs = req.timeout_secs.unwrap_or(120).clamp(5, 3600);
     let max_retries = req.max_retries.unwrap_or(2).clamp(0, 10);
@@ -314,12 +354,13 @@ async fn create_provider(
         .db
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let existing_count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM llm_providers WHERE user_id = ?1",
+            let existing_chat_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM llm_providers WHERE user_id = ?1 AND trim(chat_model) != ''",
                 params![uid],
                 |r| r.get(0),
             )?;
-            let effective_default = want_default || existing_count == 0;
+            let effective_default =
+                !chat_q.is_empty() && (want_default || existing_chat_count == 0);
             if effective_default {
                 tx.execute(
                     "UPDATE llm_providers SET is_default = 0 WHERE user_id = ?1",
@@ -355,6 +396,26 @@ async fn create_provider(
         })
         .await?;
 
+    let existing_emb_pid = state
+        .settings
+        .get_embedding_provider_id(&user.id)
+        .await
+        .unwrap_or(None);
+    let actual_is_embedding_default = if req.is_embedding_default == Some(true)
+        || (req.is_embedding_default.is_none()
+            && chat_model.is_empty()
+            && embedding_model.is_some()
+            && existing_emb_pid.is_none())
+    {
+        state
+            .settings
+            .set_embedding_provider_id(&user.id, Some(&id))
+            .await?;
+        true
+    } else {
+        false
+    };
+
     let apply_to_mailboxes = req.apply_to_all_mailboxes.unwrap_or(true);
     if actual_is_default && apply_to_mailboxes {
         let _ = apply_default_provider_to_mailboxes_and_requeue(
@@ -376,6 +437,7 @@ async fn create_provider(
                 "name": name,
                 "kind": kind_str,
                 "isDefault": actual_is_default,
+                "isEmbeddingDefault": actual_is_embedding_default,
                 "appliedToAllMailboxes": actual_is_default && apply_to_mailboxes,
             }),
         )
@@ -396,6 +458,7 @@ async fn create_provider(
             embedding_model,
             thinking_effort,
             is_default: actual_is_default,
+            is_embedding_default: actual_is_embedding_default,
             temperature,
             timeout_secs,
             max_retries,
@@ -523,11 +586,10 @@ async fn update_provider(
         cur_key_enc
     };
 
-    let next_chat = req
-        .chat_model
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(cur_chat);
+    let next_chat = match req.chat_model {
+        Some(s) => s.trim().to_string(),
+        None => cur_chat,
+    };
     let next_vision = match req.vision_model {
         Some(v) => {
             let t = v.trim();
@@ -539,22 +601,93 @@ async fn update_provider(
         }
         None => cur_vision,
     };
-    let next_emb = match req.embedding_model {
-        Some(v) => {
-            let t = v.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(t.to_string())
+    let next_emb = if next_kind == ProviderKind::AgyCli {
+        None
+    } else {
+        match req.embedding_model {
+            Some(v) => {
+                let t = v.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
             }
+            None => cur_emb,
         }
-        None => cur_emb,
     };
     let next_effort = match req.thinking_effort {
         Some(v) => normalize_thinking_effort(&v).map_err(AppError::BadRequest)?,
         None => cur_effort,
     };
     let next_default = req.is_default.unwrap_or(cur_default != 0);
+
+    if next_kind == ProviderKind::AgyCli {
+        if next_chat.is_empty() {
+            return Err(AppError::BadRequest(
+                "Antigravity CLI requires a chatModel".to_string(),
+            ));
+        }
+        if req.is_embedding_default == Some(true) {
+            return Err(AppError::BadRequest(
+                "Antigravity CLI does not support vector embeddings".to_string(),
+            ));
+        }
+    } else if next_chat.is_empty() && next_emb.is_none() {
+        return Err(AppError::BadRequest(
+            "At least one of chatModel or embeddingModel is required".to_string(),
+        ));
+    }
+    if next_default && next_chat.is_empty() {
+        return Err(AppError::BadRequest(
+            "A provider must specify a chatModel to be set as the Default AI provider".to_string(),
+        ));
+    }
+    if req.is_embedding_default == Some(true) && next_emb.is_none() {
+        return Err(AppError::BadRequest(
+            "A provider must specify an embeddingModel to be set as the Embedding provider"
+                .to_string(),
+        ));
+    }
+
+    let cur_emb_pid = state
+        .settings
+        .get_embedding_provider_id(&user.id)
+        .await
+        .unwrap_or(None);
+    let next_embedding_default = match req.is_embedding_default {
+        Some(true) => {
+            state
+                .settings
+                .set_embedding_provider_id(&user.id, Some(&id))
+                .await?;
+            true
+        }
+        Some(false) => {
+            if cur_emb_pid.as_deref() == Some(id.as_str()) {
+                state
+                    .settings
+                    .set_embedding_provider_id(&user.id, None)
+                    .await?;
+            }
+            false
+        }
+        None => {
+            if cur_emb_pid.as_deref() == Some(id.as_str()) {
+                if next_emb.is_none() || next_kind == ProviderKind::AgyCli {
+                    state
+                        .settings
+                        .set_embedding_provider_id(&user.id, None)
+                        .await?;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        }
+    };
     let next_temp = req.temperature.unwrap_or(cur_temp).clamp(0.0, 2.0);
     let next_timeout = req
         .timeout_secs
@@ -604,6 +737,14 @@ async fn update_provider(
                     uid_q,
                 ],
             )?;
+            if next_chat.is_empty() {
+                tx.execute(
+                    "UPDATE email_accounts
+                     SET llm_provider_id = NULL, updated_at = ?1
+                     WHERE user_id = ?2 AND llm_provider_id = ?3",
+                    params![ts, uid_q, pid_q],
+                )?;
+            }
             tx.commit()?;
             Ok(row_to_dto(
                 &crypto,
@@ -617,6 +758,7 @@ async fn update_provider(
                 next_emb,
                 next_effort,
                 if next_default { 1 } else { 0 },
+                next_embedding_default,
                 next_temp,
                 next_timeout as i64,
                 next_retries as i64,
@@ -679,6 +821,17 @@ async fn delete_provider(
 
     if deleted == 0 {
         return Err(AppError::NotFound(format!("Provider '{id}' not found")));
+    }
+
+    if state
+        .settings
+        .get_embedding_provider_id(&user.id)
+        .await
+        .unwrap_or(None)
+        .as_deref()
+        == Some(id.as_str())
+    {
+        let _ = state.settings.set_embedding_provider_id(&user.id, None).await;
     }
 
     state

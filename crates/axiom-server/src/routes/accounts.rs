@@ -77,11 +77,11 @@ async fn verify_owned_llm_provider(
 ) -> AppResult<()> {
     let pid = provider_id.to_string();
     let uid = user_id.to_string();
-    let exists: Option<i64> = state
+    let chat_model: Option<String> = state
         .db
         .call(move |conn| {
             conn.query_row(
-                "SELECT 1 FROM llm_providers WHERE id = ?1 AND user_id = ?2",
+                "SELECT trim(chat_model) FROM llm_providers WHERE id = ?1 AND user_id = ?2",
                 params![pid, uid],
                 |r| r.get(0),
             )
@@ -89,9 +89,14 @@ async fn verify_owned_llm_provider(
             .map_err(Into::into)
         })
         .await?;
-    if exists.is_none() {
+    let Some(chat_model) = chat_model else {
         return Err(AppError::BadRequest(
             "Invalid or unauthorized llmProviderId".to_string(),
+        ));
+    };
+    if chat_model.is_empty() {
+        return Err(AppError::BadRequest(
+            "Selected AI provider is embedding-only and must specify a chatModel to be assigned to an email account".to_string(),
         ));
     }
     Ok(())

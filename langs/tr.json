@@ -8,7 +8,7 @@
     "authors": [
       "Axiom Team"
     ],
-    "keyCount": 1046
+    "keyCount": 1053
   },
   "strings": {
     "accounts.addAccount": "Hesap Ekle",
@@ -782,6 +782,8 @@
     "prompts.title": "YZ Komutları",
     "prompts.unsavedBadge": "Kaydedilmemiş Değişiklik",
     "prompts.validationFailed": "Komut doğrulaması başarısız",
+    "providers.activeAiRole": "YZ ve Analiz",
+    "providers.activeEmbeddingRole": "RAG Gömme (Embedding)",
     "providers.addProvider": "Sağlayıcı Ekle",
     "providers.apiKey": "API Anahtarı",
     "providers.apiKeyKeepBlank": "Değiştirmemek veya boş bırakmak için boş bırakın",
@@ -807,7 +809,10 @@
     "providers.effortDefault": "Model Varsayılanı",
     "providers.effortDefaultWithTier": "Model Varsayılanı ({tier})",
     "providers.effortFixed": "Model tarafından sabitlenmiş",
+    "providers.embeddingDefaultBadge": "Gömme (RAG)",
+    "providers.embeddingLexicalFallback": "Yalnızca FTS5 metin araması (gömme modeli yok)",
     "providers.embeddingModel": "Gömme Modeli",
+    "providers.embeddingOnlyHint": "Bu sağlayıcıyı yalnızca RAG gömme (embedding) için kullanmak istiyorsanız Sohbet Modelini boş bırakın.",
     "providers.healthCheck": "Sağlık Kontrolü",
     "providers.healthChecking": "Kontrol ediliyor…",
     "providers.healthOffline": "Çevrimdışı",
@@ -837,6 +842,7 @@
     "providers.savedMsg": "YZ sağlayıcısı kaydedildi.",
     "providers.selectModel": "Model seçin…",
     "providers.setDefault": "Varsayılan Yap",
+    "providers.setEmbeddingDefault": "Gömme İçin Kullan",
     "providers.status.disabled": "Devre Dışı",
     "providers.status.enabled": "Etkin",
     "providers.subtitle": "Antigravity CLI (agy), yerel Ollama / LM Studio ve bulut OpenAI uyumlu YZ sağlayıcılarını yönetin.",
@@ -847,6 +853,7 @@
     "providers.thinkingEffort": "Düşünme / Çaba Seviyesi",
     "providers.timeoutSecs": "Zaman Aşımı (sn)",
     "providers.title": "YZ Sağlayıcıları",
+    "providers.useAsEmbeddingProvider": "Özel Gömme (Embedding) Sağlayıcısı olarak kullan (Antigravity CLI veya başka bir LLM ile birlikte çalışır)",
     "providers.useDefaultApplied": "{count} e-posta hesabı Varsayılan YZ sağlayıcısına geçirildi ve bekleyen e-postalar kuyruğa alındı.",
     "providers.useDefaultEverywhereBtn": "Tüm Hesaplarda Varsayılanı Kullan",
     "providers.viewModels": "Modeller",

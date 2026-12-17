@@ -74,6 +74,7 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
     let f_embedding_model = RwSignal::new(String::new());
     let f_thinking_effort = RwSignal::new(String::new());
     let f_is_default = RwSignal::new(false);
+    let f_is_embedding_default = RwSignal::new(false);
     let f_apply_to_all_mailboxes = RwSignal::new(true);
     let f_temperature = RwSignal::new("0.2".to_string());
     let f_timeout_secs = RwSignal::new("120".to_string());
@@ -405,7 +406,12 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
         f_vision_model.set(String::new());
         f_embedding_model.set(String::new());
         f_thinking_effort.set(String::new());
-        f_is_default.set(providers.get_untracked().is_empty());
+        let has_chat_provider = providers
+            .get_untracked()
+            .iter()
+            .any(|p| !p.chat_model.trim().is_empty());
+        f_is_default.set(!has_chat_provider);
+        f_is_embedding_default.set(false);
         f_apply_to_all_mailboxes.set(true);
         f_temperature.set("0.2".to_string());
         f_timeout_secs.set("120".to_string());
@@ -440,6 +446,7 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
         f_embedding_model.set(p.embedding_model.clone().unwrap_or_default());
         f_thinking_effort.set(p.thinking_effort.clone().unwrap_or_default());
         f_is_default.set(p.is_default);
+        f_is_embedding_default.set(p.is_embedding_default);
         f_apply_to_all_mailboxes.set(default_apply_to_all_mailboxes_on_edit(
             p.is_default,
             overridden_mailbox_count.get_untracked(),
@@ -511,7 +518,9 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
         } else {
             String::new()
         };
-        let is_default = f_is_default.get();
+        let is_default = !chat_model.is_empty() && f_is_default.get();
+        let is_embedding_default =
+            kind != ProviderKind::AgyCli && !embedding_model.is_empty() && f_is_embedding_default.get();
         let apply_to_all_mailboxes = if is_default {
             Some(f_apply_to_all_mailboxes.get())
         } else {
@@ -538,6 +547,7 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                     embedding_model: Some(embedding_model),
                     thinking_effort: Some(thinking_effort),
                     is_default: Some(is_default),
+                    is_embedding_default: Some(is_embedding_default),
                     apply_to_all_mailboxes,
                     temperature: Some(temp),
                     timeout_secs: Some(timeout_secs),
@@ -571,6 +581,7 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                         Some(thinking_effort)
                     },
                     is_default,
+                    is_embedding_default: if is_embedding_default { Some(true) } else { None },
                     apply_to_all_mailboxes,
                     temperature: Some(temp),
                     timeout_secs: Some(timeout_secs),
@@ -689,6 +700,58 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                 </div>
             </Show>
 
+            <Show when=move || !providers.get().is_empty()>
+                {move || {
+                    let list = providers.get();
+                    let active_ai = list
+                        .iter()
+                        .find(|p| p.is_default && !p.chat_model.trim().is_empty())
+                        .or_else(|| list.iter().find(|p| !p.chat_model.trim().is_empty()));
+                    let active_emb = list
+                        .iter()
+                        .find(|p| p.is_embedding_default && p.embedding_model.is_some())
+                        .or_else(|| {
+                            active_ai.filter(|p| {
+                                p.provider_kind != ProviderKind::AgyCli
+                                    && p.embedding_model.is_some()
+                            })
+                        })
+                        .or_else(|| {
+                            list.iter().find(|p| {
+                                p.provider_kind != ProviderKind::AgyCli
+                                    && p.embedding_model.is_some()
+                            })
+                        });
+                    let ai_text = active_ai
+                        .map(|p| format!("{} ({})", p.name, p.chat_model))
+                        .unwrap_or_else(|| "—".to_string());
+                    let emb_text = active_emb
+                        .map(|p| {
+                            format!(
+                                "{} ({})",
+                                p.name,
+                                p.embedding_model.as_deref().unwrap_or("—")
+                            )
+                        })
+                        .unwrap_or_else(|| i18n.t("providers.embeddingLexicalFallback"));
+                    view! {
+                        <div
+                            class="p-3 flex items-center justify-between gap-3 flex-wrap text-xs"
+                            style="background: var(--bg-tertiary); border: 1px solid var(--border-color); border-radius: var(--radius-md);"
+                        >
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <span class="badge badge-accent">{tr!(i18n, "providers.activeAiRole")}</span>
+                                <span class="font-mono font-semibold">{ai_text}</span>
+                            </div>
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <span class="badge badge-success">{tr!(i18n, "providers.activeEmbeddingRole")}</span>
+                                <span class="font-mono">{emb_text}</span>
+                            </div>
+                        </div>
+                    }
+                }}
+            </Show>
+
             <Show
                 when=move || !loading.get()
                 fallback=move || view! { <div class="text-sm text-muted p-4">{tr!(i18n, "common.loading")}</div> }
@@ -718,12 +781,19 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                 let pid_test = p.id.clone();
                                 let pid_models = p.id.clone();
                                 let pid_default = p.id.clone();
+                                let pid_emb_default = p.id.clone();
                                 let pid_del = p.id.clone();
                                 let pname_models = p.name.clone();
                                 let pname_del = p.name.clone();
                                 let p_for_edit = p.clone();
                                 let p_for_default = p.clone();
+                                let p_for_emb_default = p.clone();
                                 let is_cli = p.provider_kind == ProviderKind::AgyCli;
+                                let chat_display = if p.chat_model.trim().is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    p.chat_model.clone()
+                                };
                                 let effort_display = p
                                     .thinking_effort
                                     .as_deref()
@@ -749,6 +819,9 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                     <span class="badge badge-muted">{provider_kind_badge_label(p.provider_kind)}</span>
                                                     <Show when=move || p.is_default>
                                                         <span class="badge badge-accent">{tr!(i18n, "providers.default")}</span>
+                                                    </Show>
+                                                    <Show when=move || p.is_embedding_default>
+                                                        <span class="badge badge-success">{tr!(i18n, "providers.embeddingDefaultBadge")}</span>
                                                     </Show>
                                                 </div>
                                                 <div class="text-xs text-muted mt-1 font-mono" style="word-break: break-all;">{p.base_url.clone()}</div>
@@ -778,7 +851,7 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                         <div class="flex-col gap-1 text-xs">
                                             <div class="flex justify-between gap-2">
                                                 <span class="text-muted">{tr!(i18n, "providers.chatModel")}:</span>
-                                                <span class="font-mono font-semibold">{p.chat_model.clone()}</span>
+                                                <span class="font-mono font-semibold">{chat_display}</span>
                                             </div>
                                             {if is_cli {
                                                 let eff_txt = effort_display.clone();
@@ -892,7 +965,7 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                 <Icon kind=IconKind::List size=12 />
                                                 {tr!(i18n, "providers.viewModels")}
                                             </button>
-                                            <Show when=move || auth.can_write() && !p_for_default.is_default>
+                                            <Show when=move || auth.can_write() && !p_for_default.is_default && !p_for_default.chat_model.trim().is_empty()>
                                                 {
                                                     let pid_def_c = pid_default.clone();
                                                     view! {
@@ -914,6 +987,36 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                             }
                                                         >
                                                             {tr!(i18n, "providers.setDefault")}
+                                                        </button>
+                                                    }
+                                                }
+                                            </Show>
+                                            <Show when=move || {
+                                                auth.can_write()
+                                                    && p_for_emb_default.provider_kind != ProviderKind::AgyCli
+                                                    && p_for_emb_default.embedding_model.is_some()
+                                                    && !p_for_emb_default.is_embedding_default
+                                            }>
+                                                {
+                                                    let pid_emb_c = pid_emb_default.clone();
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="btn btn-secondary text-xs"
+                                                            on:click=move |_| {
+                                                                let eid = pid_emb_c.clone();
+                                                                spawn_local(async move {
+                                                                    let req = UpdateProviderRequest {
+                                                                        is_embedding_default: Some(true),
+                                                                        ..Default::default()
+                                                                    };
+                                                                    if api_put_json::<LlmProviderDto, _>(&format!("/providers/{eid}"), &req).await.is_ok() {
+                                                                        load_providers();
+                                                                    }
+                                                                });
+                                                            }
+                                                        >
+                                                            {tr!(i18n, "providers.setEmbeddingDefault")}
                                                         </button>
                                                     }
                                                 }
@@ -1498,41 +1601,102 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                 }.into_any()
                             } else {
                                 view! {
-                                    <div>
-                                        <label class="input-label">{tr!(i18n, "providers.chatModel")}</label>
-                                        {move || {
-                                            let llm_opts = discovered.get().llm_models;
-                                            if !f_manual_models.get() && !llm_opts.is_empty() {
-                                                view! {
-                                                    <CustomSelect
-                                                        placeholder=Signal::derive(move || i18n.t("providers.selectModel"))
-                                                        options=Signal::derive({
-                                                            let list = llm_opts.clone();
-                                                            move || {
-                                                                let mut v = vec![SelectOption::new("", i18n.t("providers.selectModel"))];
-                                                                for m in &list {
-                                                                    v.push(SelectOption::new(m.clone(), m.clone()));
+                                    <div class="flex-col gap-2">
+                                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem;">
+                                            <div>
+                                                <label class="input-label">{tr!(i18n, "providers.chatModel")}</label>
+                                                {move || {
+                                                    let llm_opts = discovered.get().llm_models;
+                                                    if !f_manual_models.get() && !llm_opts.is_empty() {
+                                                        view! {
+                                                            <CustomSelect
+                                                                placeholder=Signal::derive(move || i18n.t("providers.selectModel"))
+                                                                options=Signal::derive({
+                                                                    let list = llm_opts.clone();
+                                                                    move || {
+                                                                        let mut v = vec![SelectOption::new("", "—")];
+                                                                        for m in &list {
+                                                                            v.push(SelectOption::new(m.clone(), m.clone()));
+                                                                        }
+                                                                        v
+                                                                    }
+                                                                })
+                                                                value=f_chat_model
+                                                                on_change=Callback::new(move |v: String| {
+                                                                    if v.trim().is_empty() {
+                                                                        f_is_default.set(false);
+                                                                    }
+                                                                    f_chat_model.set(v);
+                                                                })
+                                                            />
+                                                        }.into_any()
+                                                    } else {
+                                                        view! {
+                                                            <input
+                                                                type="text"
+                                                                class="input-field"
+                                                                placeholder="qwen2.5:14b"
+                                                                prop:value=move || f_chat_model.get()
+                                                                on:input=move |ev| {
+                                                                    let v = event_target_value(&ev);
+                                                                    if v.trim().is_empty() {
+                                                                        f_is_default.set(false);
+                                                                    }
+                                                                    f_chat_model.set(v);
                                                                 }
-                                                                v
-                                                            }
-                                                        })
-                                                        value=f_chat_model
-                                                        on_change=Callback::new(move |v: String| f_chat_model.set(v))
-                                                    />
-                                                }.into_any()
-                                            } else {
-                                                view! {
-                                                    <input
-                                                        type="text"
-                                                        required
-                                                        class="input-field"
-                                                        placeholder="qwen2.5:14b"
-                                                        prop:value=move || f_chat_model.get()
-                                                        on:input=move |ev| f_chat_model.set(event_target_value(&ev))
-                                                    />
-                                                }.into_any()
-                                            }
-                                        }}
+                                                            />
+                                                        }.into_any()
+                                                    }
+                                                }}
+                                            </div>
+                                            <div>
+                                                <label class="input-label">{tr!(i18n, "providers.embeddingModel")}</label>
+                                                {move || {
+                                                    let emb_opts = discovered.get().embedding_models;
+                                                    if !f_manual_models.get() && !emb_opts.is_empty() {
+                                                        view! {
+                                                            <CustomSelect
+                                                                align_right=true
+                                                                options=Signal::derive({
+                                                                    let list = emb_opts.clone();
+                                                                    move || {
+                                                                        let mut v = vec![SelectOption::new("", "—")];
+                                                                        for m in &list {
+                                                                            v.push(SelectOption::new(m.clone(), m.clone()));
+                                                                        }
+                                                                        v
+                                                                    }
+                                                                })
+                                                                value=f_embedding_model
+                                                                on_change=Callback::new(move |v: String| {
+                                                                    if v.trim().is_empty() {
+                                                                        f_is_embedding_default.set(false);
+                                                                    }
+                                                                    f_embedding_model.set(v);
+                                                                })
+                                                            />
+                                                        }.into_any()
+                                                    } else {
+                                                        view! {
+                                                            <input
+                                                                type="text"
+                                                                class="input-field"
+                                                                placeholder="text-embedding-nomic-embed-text-v1.5"
+                                                                prop:value=move || f_embedding_model.get()
+                                                                on:input=move |ev| {
+                                                                    let v = event_target_value(&ev);
+                                                                    if v.trim().is_empty() {
+                                                                        f_is_embedding_default.set(false);
+                                                                    }
+                                                                    f_embedding_model.set(v);
+                                                                }
+                                                            />
+                                                        }.into_any()
+                                                    }
+                                                }}
+                                            </div>
+                                        </div>
+                                        <div class="text-xs text-muted">{tr!(i18n, "providers.embeddingOnlyHint")}</div>
                                     </div>
                                 }.into_any()
                             }}
@@ -1592,41 +1756,6 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                     }
                                                 }}
                                             </div>
-                                            <div>
-                                                <label class="input-label">{tr!(i18n, "providers.embeddingModel")}</label>
-                                                {move || {
-                                                    let emb_opts = discovered.get().embedding_models;
-                                                    if !f_manual_models.get() && !emb_opts.is_empty() {
-                                                        view! {
-                                                            <CustomSelect
-                                                                align_right=true
-                                                                options=Signal::derive({
-                                                                    let list = emb_opts.clone();
-                                                                    move || {
-                                                                        let mut v = vec![SelectOption::new("", "—")];
-                                                                        for m in &list {
-                                                                            v.push(SelectOption::new(m.clone(), m.clone()));
-                                                                        }
-                                                                        v
-                                                                    }
-                                                                })
-                                                                value=f_embedding_model
-                                                                on_change=Callback::new(move |v: String| f_embedding_model.set(v))
-                                                            />
-                                                        }.into_any()
-                                                    } else {
-                                                        view! {
-                                                            <input
-                                                                type="text"
-                                                                class="input-field"
-                                                                placeholder="bge-m3"
-                                                                prop:value=move || f_embedding_model.get()
-                                                                on:input=move |ev| f_embedding_model.set(event_target_value(&ev))
-                                                            />
-                                                        }.into_any()
-                                                    }
-                                                }}
-                                            </div>
                                         </div>
                                     </Show>
 
@@ -1673,7 +1802,8 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                 <label class="flex items-center gap-2 text-sm">
                                     <input
                                         type="checkbox"
-                                        prop:checked=move || f_is_default.get()
+                                        disabled=move || f_chat_model.get().trim().is_empty()
+                                        prop:checked=move || f_is_default.get() && !f_chat_model.get().trim().is_empty()
                                         on:change=move |ev| {
                                             let checked = event_target_checked(&ev);
                                             let was_checked = f_is_default.get_untracked();
@@ -1685,7 +1815,7 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                     />
                                     {tr!(i18n, "providers.setDefault")}
                                 </label>
-                                <Show when=move || f_is_default.get()>
+                                <Show when=move || f_is_default.get() && !f_chat_model.get().trim().is_empty()>
                                     <label class="flex items-center gap-2 text-xs text-secondary" style="padding-left: 1.5rem;">
                                         <input
                                             type="checkbox"
@@ -1693,6 +1823,17 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                             on:change=move |ev| f_apply_to_all_mailboxes.set(event_target_checked(&ev))
                                         />
                                         {tr!(i18n, "providers.applyToAllMailboxes")}
+                                    </label>
+                                </Show>
+                                <Show when=move || f_kind.get() != ProviderKind::AgyCli>
+                                    <label class="flex items-center gap-2 text-sm">
+                                        <input
+                                            type="checkbox"
+                                            disabled=move || f_embedding_model.get().trim().is_empty()
+                                            prop:checked=move || f_is_embedding_default.get() && !f_embedding_model.get().trim().is_empty()
+                                            on:change=move |ev| f_is_embedding_default.set(event_target_checked(&ev))
+                                        />
+                                        {tr!(i18n, "providers.useAsEmbeddingProvider")}
                                     </label>
                                 </Show>
                             </div>

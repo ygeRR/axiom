@@ -852,7 +852,9 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                 options=Signal::derive(move || {
                                                     let mut opts = vec![SelectOption::new("", i18n.t("accounts.useDefaultProvider"))];
                                                     for p in providers.get() {
-                                                        opts.push(SelectOption::new(p.id, p.name));
+                                                        if !p.chat_model.trim().is_empty() {
+                                                            opts.push(SelectOption::new(p.id, p.name));
+                                                        }
                                                     }
                                                     opts
                                                 })

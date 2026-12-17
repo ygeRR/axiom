@@ -485,7 +485,7 @@ impl AiService {
                     conn.query_row(
                         "SELECT id, user_id, name, provider_kind, base_url, api_key_enc, chat_model, vision_model, embedding_model, thinking_effort, temperature, timeout_secs, max_retries
                          FROM llm_providers
-                         WHERE user_id = ?1
+                         WHERE user_id = ?1 AND trim(chat_model) != ''
                          ORDER BY is_default DESC, created_at ASC
                          LIMIT 1",
                         params![uid],
@@ -558,6 +558,40 @@ impl AiService {
             timeout_secs: timeout_secs.clamp(5, 3600) as u32,
             max_retries: max_retries.clamp(0, 10) as u32,
         })
+    }
+
+    async fn resolve_dedicated_embedding_provider(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<ResolvedProvider>, AppError> {
+        let uid = user_id.to_string();
+        let emb_pid: Option<String> = self
+            .db
+            .call(move |conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT value_json FROM user_settings WHERE user_id = ?1 AND key = 'embeddingProviderId'",
+                        params![uid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(raw
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+                    .filter(|s| !s.is_empty()))
+            })
+            .await?;
+
+        let Some(pid) = emb_pid else {
+            return Ok(None);
+        };
+        match self.resolve_provider(user_id, Some(&pid)).await {
+            Ok(p) if p.provider_kind != ProviderKind::AgyCli && p.embedding_model.is_some() => {
+                Ok(Some(p))
+            }
+            Ok(_) | Err(AppError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     async fn resolve_fallback_embedding_provider(
@@ -697,25 +731,10 @@ impl AiService {
     async fn chat_completion_for_provider(
         &self,
         user_id: &str,
-        mut provider: ResolvedProvider,
+        provider: ResolvedProvider,
         opts: ChatGenerationOptions,
         on_start: Option<TaskStartHook>,
     ) -> Result<String, QueueTaskError> {
-        if provider.provider_kind == ProviderKind::AgyCli {
-            match self
-                .resolve_fallback_embedding_provider(user_id)
-                .await
-                .map_err(|e| QueueTaskError::Execution(e.to_string()))?
-            {
-                Some(fallback) => provider = fallback,
-                None => {
-                    return Err(QueueTaskError::Execution(
-                        NO_EMBEDDING_PROVIDER_SENTINEL.to_string(),
-                    ));
-                }
-            }
-        }
-
         let timeout = Duration::from_millis(
             opts.timeout_ms
                 .unwrap_or((provider.timeout_secs as u64).saturating_mul(1000)),
@@ -1096,6 +1115,101 @@ impl AiService {
             };
         }
 
+        // Embedding-only provider (no chat_model configured): test `/embeddings` directly.
+        if provider.chat_model.trim().is_empty() {
+            let Some(emb_model) = provider
+                .embedding_model
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return ProviderTestResultDto {
+                    success: false,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    model: String::new(),
+                    response: None,
+                    error: Some(
+                        "Neither chatModel nor embeddingModel is configured on this provider"
+                            .to_string(),
+                    ),
+                };
+            };
+
+            let endpoint_check = format!("{}/embeddings", provider.openai_v1_base);
+            if let Err(e) = self
+                .ssrf
+                .validate_and_build_client(&endpoint_check, UrlPolicy::AllowAdminLocalAi, timeout)
+                .await
+            {
+                return ProviderTestResultDto {
+                    success: false,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    model: emb_model,
+                    response: None,
+                    error: Some(e.to_string()),
+                };
+            }
+
+            let mut payload = json!({
+                "model": emb_model,
+                "input": ["Axiom embedding connectivity check"],
+            });
+            if provider.provider_kind == ProviderKind::Lmstudio {
+                payload["encoding_format"] = json!("float");
+            }
+            let model_out = emb_model.clone();
+            let ssrf = self.ssrf.clone();
+            let affinity = self.local_affinity.clone();
+            let provider_owned = provider.clone();
+
+            let res = self
+                .queue
+                .run_task(
+                    QueueLane::Embedding,
+                    TaskPriority::High,
+                    "provider_test",
+                    format!("Testing embedding provider {}", provider.name),
+                    user_ctx,
+                    Some(120_000),
+                    move |cancel_token| async move {
+                        execute_openai_embeddings_request(
+                            &ssrf,
+                            &affinity,
+                            &provider_owned,
+                            &emb_model,
+                            TaskPriority::High,
+                            payload,
+                            1,
+                            timeout,
+                            cancel_token,
+                        )
+                        .await
+                        .map_err(ai_attempt_error_to_queue_string)
+                    },
+                )
+                .await;
+
+            let latency_ms = start.elapsed().as_millis() as u64;
+            return match res {
+                Ok(vecs) => {
+                    let dim = vecs.first().map(|v| v.len()).unwrap_or(0);
+                    ProviderTestResultDto {
+                        success: true,
+                        latency_ms,
+                        model: model_out,
+                        response: Some(format!("OK ({dim}-dim embedding vector)")),
+                        error: None,
+                    }
+                }
+                Err(err) => ProviderTestResultDto {
+                    success: false,
+                    latency_ms,
+                    model: model_out,
+                    response: None,
+                    error: Some(strip_connect_err_tag(err).1.to_string()),
+                },
+            };
+        }
+
         let endpoint_check = format!("{}/chat/completions", provider.openai_v1_base);
         if let Err(e) = self
             .ssrf
@@ -1226,27 +1340,12 @@ impl AiService {
     async fn analyze_image_for_provider(
         &self,
         user_id: &str,
-        mut provider: ResolvedProvider,
+        provider: ResolvedProvider,
         image_base64: &str,
         mime_type: &str,
         prompt: &str,
         priority: TaskPriority,
     ) -> Result<String, QueueTaskError> {
-        if provider.provider_kind == ProviderKind::AgyCli {
-            match self
-                .resolve_fallback_embedding_provider(user_id)
-                .await
-                .map_err(|e| QueueTaskError::Execution(e.to_string()))?
-            {
-                Some(fallback) => provider = fallback,
-                None => {
-                    return Err(QueueTaskError::Execution(
-                        NO_EMBEDDING_PROVIDER_SENTINEL.to_string(),
-                    ));
-                }
-            }
-        }
-
         let model = provider
             .vision_model
             .clone()
@@ -1362,10 +1461,44 @@ impl AiService {
         if texts.is_empty() {
             return Ok((String::new(), Vec::new()));
         }
-        let (provider, was_pinned) = self
+
+        // 1. Honor an explicitly assigned dedicated Embedding Provider first (e.g., local LM Studio
+        //    paired with Antigravity CLI / cloud LLM for chat & analysis).
+        if let Some(dedicated) = self
+            .resolve_dedicated_embedding_provider(user_id)
+            .await
+            .map_err(|e| QueueTaskError::Execution(e.to_string()))?
+        {
+            return self
+                .generate_embeddings_for_provider(user_id, dedicated, texts, priority)
+                .await
+                .map_err(|e| strip_connect_err_tag(e).1);
+        }
+
+        // 2. Fall back to the pinned/default provider, or any non-CLI provider with an embedding model.
+        let resolved = match self
             .resolve_provider_with_default_fallback(user_id, provider_id)
             .await
-            .map_err(|e| QueueTaskError::Execution(e.to_string()))?;
+        {
+            Ok(pair) => pair,
+            Err(AppError::NotFound(_)) => {
+                match self
+                    .resolve_fallback_embedding_provider(user_id)
+                    .await
+                    .map_err(|e| QueueTaskError::Execution(e.to_string()))?
+                {
+                    Some(fallback) => (fallback, false),
+                    None => {
+                        return Err(QueueTaskError::Execution(
+                            NO_EMBEDDING_PROVIDER_SENTINEL.to_string(),
+                        ));
+                    }
+                }
+            }
+            Err(e) => return Err(QueueTaskError::Execution(e.to_string())),
+        };
+
+        let (provider, was_pinned) = resolved;
 
         let primary_id = provider.id.clone();
         match self
@@ -1421,6 +1554,14 @@ impl AiService {
                         NO_EMBEDDING_PROVIDER_SENTINEL.to_string(),
                     ));
                 }
+            }
+        } else if provider.embedding_model.is_none() {
+            if let Some(fallback) = self
+                .resolve_fallback_embedding_provider(user_id)
+                .await
+                .map_err(|e| QueueTaskError::Execution(e.to_string()))?
+            {
+                provider = fallback;
             }
         }
 

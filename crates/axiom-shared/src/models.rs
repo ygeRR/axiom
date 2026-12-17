@@ -826,6 +826,8 @@ pub struct UserSettingsDto {
     pub evening_wrapup_hour: u8,
     #[serde(default = "default_enable_sent_via_axiom")]
     pub enable_sent_via_axiom: bool,
+    #[serde(default)]
+    pub embedding_provider_id: Option<String>,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_language")]
@@ -851,6 +853,7 @@ impl Default for UserSettingsDto {
             enable_evening_wrapup: default_enable_evening_wrapup(),
             evening_wrapup_hour: default_evening_wrapup_hour(),
             enable_sent_via_axiom: default_enable_sent_via_axiom(),
+            embedding_provider_id: None,
             theme: default_theme(),
             language: default_language(),
         }
