@@ -3318,3 +3318,380 @@ async fn project_brain_rejected_link_blocks_all_side_effects_on_reanalysis() {
     assert_eq!(link_rev, "rejected", "Rejected link must stay rejected");
     assert_eq!(link_cnt, 1);
 }
+
+// ── Task 5: My Day server-side project grouping & Daily Plan deduplication ─────
+
+#[allow(clippy::too_many_arguments)]
+fn seed_action(
+    conn: &rusqlite::Connection,
+    action_id: &str,
+    user_id: &str,
+    account_id: &str,
+    email_id: &str,
+    title: &str,
+    priority: &str,
+    deadline_at: Option<&str>,
+    ts: &str,
+) {
+    conn.execute(
+        "INSERT INTO action_items (id, user_id, source_type, source_id, account_id, kind, title, priority, status, deadline_at, created_at, updated_at)
+         VALUES (?1, ?2, 'email', ?3, ?4, 'inbound', ?5, ?6, 'todo', ?7, ?8, ?8)",
+        params![action_id, user_id, email_id, account_id, title, priority, deadline_at, ts],
+    )
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_link(
+    conn: &rusqlite::Connection,
+    link_id: &str,
+    user_id: &str,
+    project_id: &str,
+    subtask_id: Option<&str>,
+    email_id: &str,
+    thread_id: &str,
+    review_status: &str,
+    confidence: f64,
+    ts: &str,
+) {
+    conn.execute(
+        "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ai_bootstrap', ?7, ?8, ?9, ?9)",
+        params![link_id, user_id, project_id, subtask_id, email_id, thread_id, review_status, confidence, ts],
+    )
+    .unwrap();
+}
+
+fn group_action_ids(groups: &Value) -> Vec<String> {
+    groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["actions"].as_array().unwrap().iter())
+        .map(|a| a["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn flat_action_ids(list: &Value) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn my_day_groups_30_duplicate_overdues_before_cap_and_preserves_unrelated_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (tok, uid) = setup_admin_http(&app).await;
+    let ts = now_iso();
+
+    state
+        .db
+        .call({
+            let uid = uid.clone();
+            let ts = ts.clone();
+            move |conn| {
+                seed_account(conn, "acc-md", &uid, "me@example.com", &ts);
+                conn.execute(
+                    "INSERT INTO projects (id, user_id, name, status, review_status, color, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('prj-crit', ?1, 'Criterion', 'suggested', 'needs_review', '#ff0000', 'ai', ?2, ?2, ?2)",
+                    params![uid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO projects (id, user_id, name, status, review_status, color, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('prj-ist', ?1, 'Istanbul Roundtable', 'active', 'approved', '#00ff00', 'user', ?2, ?2, ?2)",
+                    params![uid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_subtasks (id, project_id, user_id, title, kind, status, review_status, next_step, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('sub-sdg', 'prj-crit', ?1, 'SDG Blockchain Accelerator required documents', 'deliverable', 'suggested', 'needs_review', 'Send the signed forms', 'ai', ?2, ?2, ?2)",
+                    params![uid, ts],
+                )?;
+
+                // 30 Criterion emails, each with 1 overdue action; first 25 also carry a future focus action.
+                for i in 0..30 {
+                    let thr = format!("thr-crit-{i:02}");
+                    let eml = format!("eml-crit-{i:02}");
+                    seed_thread(conn, &thr, &uid, "acc-md", "SDG documents", &ts);
+                    seed_email(conn, &eml, &uid, "acc-md", &thr, "ops@criterion.org", "SDG documents", "body", 0, 0, &ts);
+                    seed_link(conn, &format!("lnk-crit-{i:02}"), &uid, "prj-crit", Some("sub-sdg"), &eml, &thr, "needs_review", 0.8, &ts);
+                    seed_action(
+                        conn,
+                        &format!("act-crit-od-{i:02}"),
+                        &uid,
+                        "acc-md",
+                        &eml,
+                        "Send SDG required documents",
+                        if i == 7 { "high" } else { "medium" },
+                        Some(&format!("2020-01-{:02}T09:00:00.000Z", i % 28 + 1)),
+                        &ts,
+                    );
+                    if i < 25 {
+                        seed_action(
+                            conn,
+                            &format!("act-crit-fc-{i:02}"),
+                            &uid,
+                            "acc-md",
+                            &eml,
+                            "Prepare SDG appendix",
+                            "medium",
+                            Some(&format!("2099-01-{:02}T09:00:00.000Z", i + 1)),
+                            &ts,
+                        );
+                    }
+                }
+
+                // 5 unrelated overdue actions + 3 unrelated focus actions (later deadlines than Criterion focus).
+                for i in 0..5 {
+                    let thr = format!("thr-unrel-{i}");
+                    let eml = format!("eml-unrel-{i}");
+                    seed_thread(conn, &thr, &uid, "acc-md", "Unrelated", &ts);
+                    seed_email(conn, &eml, &uid, "acc-md", &thr, "other@example.com", "Unrelated", "body", 0, 0, &ts);
+                    seed_action(
+                        conn,
+                        &format!("act-unrel-od-{i}"),
+                        &uid,
+                        "acc-md",
+                        &eml,
+                        "Unrelated overdue task",
+                        "low",
+                        Some(&format!("2021-06-{:02}T09:00:00.000Z", i + 1)),
+                        &ts,
+                    );
+                    if i < 3 {
+                        seed_action(
+                            conn,
+                            &format!("act-unrel-fc-{i}"),
+                            &uid,
+                            "acc-md",
+                            &eml,
+                            "Unrelated upcoming task",
+                            "low",
+                            Some(&format!("2099-12-{:02}T09:00:00.000Z", i + 1)),
+                            &ts,
+                        );
+                    }
+                }
+
+                // 1 email linked to two projects: approved Istanbul link wins over needs_review Criterion link.
+                seed_thread(conn, "thr-multi", &uid, "acc-md", "Multi", &ts);
+                seed_email(conn, "eml-multi", &uid, "acc-md", "thr-multi", "x@example.com", "Multi", "body", 0, 0, &ts);
+                seed_link(conn, "lnk-multi-crit", &uid, "prj-crit", Some("sub-sdg"), "eml-multi", "thr-multi", "needs_review", 0.99, &ts);
+                seed_link(conn, "lnk-multi-ist", &uid, "prj-ist", None, "eml-multi", "thr-multi", "approved", 0.5, &ts);
+                seed_action(
+                    conn,
+                    "act-multi-od",
+                    &uid,
+                    "acc-md",
+                    "eml-multi",
+                    "Multi-project task",
+                    "high",
+                    Some("2020-02-01T09:00:00.000Z"),
+                    &ts,
+                );
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    // ── Flat mode (default): output untouched ──
+    let (st, flat) = send_json(&app, "GET", "/api/my-day", &tok, None).await;
+    assert_eq!(st, StatusCode::OK, "{flat}");
+    assert_eq!(flat["hasProjects"], true);
+    assert_eq!(flat["groupByProject"], false);
+    assert_eq!(flat["overdueActions"].as_array().unwrap().len(), 36);
+    assert!(flat["overdueProjectGroups"].as_array().unwrap().is_empty());
+    assert!(flat["focusProjectGroups"].as_array().unwrap().is_empty());
+    let flat_focus = flat_action_ids(&flat["focusTodayActions"]);
+    assert_eq!(flat_focus.len(), 25, "legacy cap still applies in flat mode");
+    assert!(
+        flat_focus.iter().all(|id| id.starts_with("act-crit-fc-")),
+        "flat mode: Criterion duplicates crowd out unrelated focus tasks (legacy behaviour)"
+    );
+
+    // ── Grouped mode ──
+    state
+        .settings
+        .update_user_settings(&uid, json!({ "groupMyDayByProject": true }))
+        .await
+        .unwrap();
+    let (st, grouped) = send_json(&app, "GET", "/api/my-day", &tok, None).await;
+    assert_eq!(st, StatusCode::OK, "{grouped}");
+    assert_eq!(grouped["hasProjects"], true);
+    assert_eq!(grouped["groupByProject"], true);
+
+    let od_groups = grouped["overdueProjectGroups"].as_array().unwrap();
+    let crit: Vec<&Value> = od_groups
+        .iter()
+        .filter(|g| g["projectId"] == "prj-crit")
+        .collect();
+    assert_eq!(crit.len(), 1, "30 Criterion overdues collapse into 1 group: {od_groups:?}");
+    let crit = crit[0];
+    assert_eq!(crit["subtaskId"], "sub-sdg");
+    assert_eq!(crit["subtaskTitle"], "SDG Blockchain Accelerator required documents");
+    assert_eq!(crit["projectName"], "Criterion");
+    assert_eq!(crit["projectColor"], "#ff0000");
+    assert_eq!(crit["needsReview"], true);
+    assert_eq!(crit["actionCount"], 30);
+    assert_eq!(crit["emailCount"], 30);
+    assert_eq!(crit["actions"].as_array().unwrap().len(), 30);
+    assert_eq!(crit["nextStep"], "Send the signed forms");
+    assert_eq!(crit["maxPriority"], "high");
+    assert_eq!(crit["earliestDeadline"], "2020-01-01T09:00:00.000Z");
+    let kind: SubtaskKind = serde_json::from_value(crit["subtaskKind"].clone()).unwrap();
+    assert_eq!(kind, SubtaskKind::Deliverable);
+
+    // Multi-project email: exactly once, under the approved Istanbul General bucket.
+    let ist: Vec<&Value> = od_groups
+        .iter()
+        .filter(|g| g["projectId"] == "prj-ist")
+        .collect();
+    assert_eq!(ist.len(), 1);
+    assert!(ist[0]["subtaskId"].is_null());
+    assert_eq!(ist[0]["subtaskTitle"], "General");
+    assert_eq!(ist[0]["needsReview"], false);
+    assert_eq!(ist[0]["actionCount"], 1);
+    assert_eq!(od_groups.len(), 2);
+
+    let od_flat = flat_action_ids(&grouped["overdueActions"]);
+    let mut all_overdue = od_flat.clone();
+    all_overdue.extend(group_action_ids(&grouped["overdueProjectGroups"]));
+    assert_eq!(
+        all_overdue.iter().filter(|id| *id == "act-multi-od").count(),
+        1,
+        "multi-project email action counted exactly once"
+    );
+    assert_eq!(all_overdue.len(), 36);
+    let mut expected_unrel: Vec<String> = (0..5).map(|i| format!("act-unrel-od-{i}")).collect();
+    expected_unrel.sort();
+    let mut od_flat_sorted = od_flat.clone();
+    od_flat_sorted.sort();
+    assert_eq!(od_flat_sorted, expected_unrel, "all 5 unrelated overdue tasks remain flat");
+
+    // Focus: grouped before the 25 cap so unrelated tasks are not crowded out.
+    let fc_groups = grouped["focusProjectGroups"].as_array().unwrap();
+    assert_eq!(fc_groups.len(), 1);
+    assert_eq!(fc_groups[0]["actionCount"], 25);
+    let fc_flat = flat_action_ids(&grouped["focusTodayActions"]);
+    let mut fc_sorted = fc_flat.clone();
+    fc_sorted.sort();
+    assert_eq!(
+        fc_sorted,
+        vec!["act-unrel-fc-0", "act-unrel-fc-1", "act-unrel-fc-2"],
+        "unrelated focus tasks survive the cap"
+    );
+}
+
+#[tokio::test]
+async fn daily_plan_deduplicates_grouped_project_tasks_when_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (_tok, uid) = setup_admin_http(&app).await;
+    let ts = now_iso();
+
+    state
+        .db
+        .call({
+            let uid = uid.clone();
+            let ts = ts.clone();
+            move |conn| {
+                seed_account(conn, "acc-dp", &uid, "me@example.com", &ts);
+                conn.execute(
+                    "INSERT INTO projects (id, user_id, name, status, review_status, color, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('prj-crit', ?1, 'Criterion', 'active', 'approved', '#ff0000', 'user', ?2, ?2, ?2)",
+                    params![uid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_subtasks (id, project_id, user_id, title, kind, status, review_status, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('sub-sdg', 'prj-crit', ?1, 'SDG Blockchain Accelerator required documents', 'deliverable', 'active', 'approved', 'user', ?2, ?2, ?2)",
+                    params![uid, ts],
+                )?;
+                for i in 0..16 {
+                    let thr = format!("thr-c-{i:02}");
+                    let eml = format!("eml-c-{i:02}");
+                    seed_thread(conn, &thr, &uid, "acc-dp", "SDG documents", &ts);
+                    seed_email(conn, &eml, &uid, "acc-dp", &thr, "ops@criterion.org", "SDG documents", "body", 0, 0, &ts);
+                    seed_link(conn, &format!("lnk-c-{i:02}"), &uid, "prj-crit", Some("sub-sdg"), &eml, &thr, "approved", 0.9, &ts);
+                    seed_action(
+                        conn,
+                        &format!("act-c-{i:02}"),
+                        &uid,
+                        "acc-dp",
+                        &eml,
+                        "Send SDG required documents",
+                        "high",
+                        Some(&format!("2020-01-{:02}T09:00:00.000Z", i + 1)),
+                        &ts,
+                    );
+                }
+                for i in 0..3 {
+                    let thr = format!("thr-u-{i}");
+                    let eml = format!("eml-u-{i}");
+                    seed_thread(conn, &thr, &uid, "acc-dp", "Unrelated", &ts);
+                    seed_email(conn, &eml, &uid, "acc-dp", &thr, "other@example.com", "Unrelated", "body", 0, 0, &ts);
+                    seed_action(
+                        conn,
+                        &format!("act-u-{i}"),
+                        &uid,
+                        "acc-dp",
+                        &eml,
+                        "Unrelated task",
+                        "low",
+                        Some(&format!("2021-06-{:02}T09:00:00.000Z", i + 1)),
+                        &ts,
+                    );
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    // Disabled: unchanged legacy behaviour (Criterion duplicates fill every fallback slot).
+    let plan_off = state.digest.generate_daily_plan(&uid, true, false).await.unwrap();
+    let off_ids: Vec<String> = plan_off
+        .top_focus
+        .iter()
+        .filter_map(|b| b.action_id.clone())
+        .collect();
+    assert_eq!(off_ids.len(), 6);
+    assert!(off_ids.iter().all(|id| id.starts_with("act-c-")));
+
+    // Enabled: 16 Criterion tasks collapse into 1 representative entry.
+    state
+        .settings
+        .update_user_settings(&uid, json!({ "groupMyDayByProject": true }))
+        .await
+        .unwrap();
+    let plan_on = state.digest.generate_daily_plan(&uid, true, false).await.unwrap();
+    let on_ids: Vec<String> = plan_on
+        .top_focus
+        .iter()
+        .filter_map(|b| b.action_id.clone())
+        .collect();
+    assert_eq!(
+        on_ids.iter().filter(|id| id.starts_with("act-c-")).count(),
+        1,
+        "Criterion collapses to one focus block: {:?}",
+        plan_on.top_focus
+    );
+    for i in 0..3 {
+        assert!(on_ids.contains(&format!("act-u-{i}")), "unrelated act-u-{i} present");
+    }
+    let crit_block = plan_on
+        .top_focus
+        .iter()
+        .find(|b| b.action_id.as_deref().is_some_and(|id| id.starts_with("act-c-")))
+        .unwrap();
+    assert!(
+        crit_block.title.contains("Criterion") && crit_block.title.contains("SDG Blockchain Accelerator"),
+        "representative title names Project › Subtask: {}",
+        crit_block.title
+    );
+    assert_eq!(crit_block.action_id.as_deref(), Some("act-c-00"));
+}

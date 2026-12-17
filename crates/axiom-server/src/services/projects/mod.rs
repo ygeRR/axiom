@@ -76,6 +76,77 @@ impl ProjectService {
     }
 }
 
+/// The single deterministic "primary" project link chosen for an email when
+/// grouping My Day / Daily Plan tasks by `(project, subtask)`.
+#[derive(Debug, Clone)]
+pub struct PrimaryProjectLink {
+    pub email_id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub project_color: String,
+    pub subtask_id: Option<String>,
+    pub subtask_title: Option<String>,
+    pub subtask_kind: Option<String>,
+    pub subtask_status: Option<String>,
+    pub subtask_next_step: Option<String>,
+    /// True when the link is unapproved or the project/subtask is still a suggestion.
+    pub needs_review: bool,
+}
+
+/// Loads exactly one primary non-rejected project link per email for `user_id`,
+/// restricted to non-trashed emails and `active`/`suggested` projects. Ties are
+/// broken deterministically: approved links first, then active projects, then
+/// higher confidence, then oldest link.
+pub fn load_primary_project_links(
+    conn: &Connection,
+    user_id: &str,
+) -> rusqlite::Result<HashMap<String, PrimaryProjectLink>> {
+    let mut stmt = conn.prepare(
+        "SELECT l.email_id, l.project_id, p.name, p.color, l.subtask_id,
+                s.title, s.kind, s.status, s.next_step,
+                (l.review_status != 'approved'
+                 OR p.status = 'suggested' OR p.review_status != 'approved'
+                 OR COALESCE(s.status, '') = 'suggested'
+                 OR COALESCE(s.review_status, 'approved') != 'approved') AS needs_review
+         FROM project_email_links l
+         JOIN projects p ON p.id = l.project_id AND p.user_id = l.user_id
+         JOIN emails e ON e.id = l.email_id AND e.user_id = l.user_id AND e.is_trashed = 0
+         LEFT JOIN project_subtasks s ON s.id = l.subtask_id AND s.user_id = l.user_id
+         WHERE l.user_id = ?1
+           AND l.review_status != 'rejected'
+           AND p.status IN ('active', 'suggested')
+         ORDER BY l.email_id ASC,
+                  (l.review_status = 'approved') DESC,
+                  (p.status = 'active') DESC,
+                  l.confidence DESC,
+                  l.created_at ASC,
+                  l.id ASC",
+    )?;
+    let rows = stmt.query_map(params![user_id], |r| {
+        let subtask_title: Option<String> = r.get(5)?;
+        // A dangling subtask id (no joined row) is bucketed under "General".
+        let subtask_id: Option<String> = if subtask_title.is_some() { r.get(4)? } else { None };
+        Ok(PrimaryProjectLink {
+            email_id: r.get(0)?,
+            project_id: r.get(1)?,
+            project_name: r.get(2)?,
+            project_color: r.get(3)?,
+            subtask_id,
+            subtask_title,
+            subtask_kind: r.get(6)?,
+            subtask_status: r.get(7)?,
+            subtask_next_step: r.get(8)?,
+            needs_review: r.get::<_, i64>(9)? != 0,
+        })
+    })?;
+    let mut out: HashMap<String, PrimaryProjectLink> = HashMap::new();
+    for row in rows {
+        let link = row?;
+        out.entry(link.email_id.clone()).or_insert(link);
+    }
+    Ok(out)
+}
+
 pub(crate) const PROJECT_SUMMARY_SELECT: &str = "
 SELECT
     p.id, p.user_id, p.name, p.description, p.living_brief,

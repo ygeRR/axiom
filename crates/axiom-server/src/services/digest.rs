@@ -7,6 +7,7 @@ use crate::services::export::{
     ExportActionRow, ExportContactRow, ExportEmailRow, ExportService, ReportBundle,
 };
 use crate::services::notifications::{escape_html, is_in_quiet_hours_at, NotificationDispatcher};
+use crate::services::projects::{load_primary_project_links, PrimaryProjectLink};
 use crate::services::settings::SettingsService;
 use crate::services::webhooks::NotificationAttachment;
 use axiom_shared::{
@@ -429,6 +430,7 @@ impl DigestService {
             .map(|dt| dt.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
             .unwrap_or_else(|| format!("{}T00:00:00.000Z", tomorrow_naive.format("%Y-%m-%d")));
         let plan_date_q = plan_date.clone();
+        let group_by_project = settings.group_my_day_by_project;
         #[allow(clippy::type_complexity)]
         let (todo_actions, unread_emails, today_meetings): (
             Vec<(String, String, String, String, Option<String>, Option<String>)>,
@@ -443,8 +445,11 @@ impl DigestService {
                      WHERE user_id = ?2 AND status = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?1",
                     params![wake_ts, uid_q],
                 );
-                let mut a_stmt = conn.prepare(
-                    "SELECT a.id, a.kind, a.title, a.priority, a.deadline_at, e.subject
+                // When grouping by project, fetch all open actions so duplicates are collapsed
+                // BEFORE the 25-item cap (otherwise unrelated tasks get crowded out).
+                let limit_clause = if group_by_project { "" } else { "LIMIT 25" };
+                let mut a_stmt = conn.prepare(&format!(
+                    "SELECT a.id, a.kind, a.title, a.priority, a.deadline_at, e.subject, a.source_type, a.source_id
                      FROM action_items a
                      LEFT JOIN emails e ON a.source_type = 'email' AND e.id = a.source_id AND e.user_id = a.user_id AND e.is_trashed = 0
                      WHERE a.user_id = ?1
@@ -453,22 +458,33 @@ impl DigestService {
                      ORDER BY COALESCE(a.deadline_at, '9999') ASC,
                               CASE a.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
                               a.created_at DESC
-                     LIMIT 25",
-                )?;
+                     {limit_clause}"
+                ))?;
                 let a_rows = a_stmt.query_map(params![uid_q], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
+                    Ok(PlanActionRow {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        title: r.get(2)?,
+                        priority: r.get(3)?,
+                        deadline_at: r.get(4)?,
+                        subject: r.get(5)?,
+                        source_type: r.get(6)?,
+                        source_id: r.get(7)?,
+                    })
                 })?;
-                let mut acts = Vec::new();
+                let mut raw_acts = Vec::new();
                 for r in a_rows {
-                    acts.push(r?);
+                    raw_acts.push(r?);
                 }
+                if group_by_project {
+                    let links = load_primary_project_links(conn, &uid_q)?;
+                    raw_acts = collapse_project_plan_actions(raw_acts, &links, is_turkish);
+                    raw_acts.truncate(25);
+                }
+                let acts: Vec<_> = raw_acts
+                    .into_iter()
+                    .map(|a| (a.id, a.kind, a.title, a.priority, a.deadline_at, a.subject))
+                    .collect();
 
                 let mut e_stmt = conn.prepare(
                     "SELECT id, from_name, from_address, subject, COALESCE(classification, 'informational'), COALESCE(priority, 'medium'), COALESCE(ai_summary, snippet, '')
@@ -1544,6 +1560,75 @@ impl DigestService {
             }
         });
     }
+}
+
+/// Open action row gathered for the Daily Plan (kept private to this module).
+struct PlanActionRow {
+    id: String,
+    kind: String,
+    title: String,
+    priority: String,
+    deadline_at: Option<String>,
+    subject: Option<String>,
+    source_type: String,
+    source_id: String,
+}
+
+fn plan_priority_rank(p: &str) -> u8 {
+    match p {
+        "high" => 0,
+        "medium" => 1,
+        _ => 2,
+    }
+}
+
+/// Collapses open actions whose source email shares the same primary
+/// `(project_id, subtask_id)` link into one representative entry (the first,
+/// i.e. earliest-deadline action, in the incoming order) titled
+/// `Project › Subtask: <title> (+N related tasks)` with the group's highest priority.
+fn collapse_project_plan_actions(
+    rows: Vec<PlanActionRow>,
+    links: &std::collections::HashMap<String, PrimaryProjectLink>,
+    is_turkish: bool,
+) -> Vec<PlanActionRow> {
+    let mut out: Vec<PlanActionRow> = Vec::with_capacity(rows.len());
+    // group key -> (index in `out`, member count, project/subtask label)
+    let mut groups: std::collections::HashMap<(String, Option<String>), (usize, usize, String)> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let link = if row.source_type == "email" {
+            links.get(&row.source_id)
+        } else {
+            None
+        };
+        let Some(link) = link else {
+            out.push(row);
+            continue;
+        };
+        let key = (link.project_id.clone(), link.subtask_id.clone());
+        if let Some((idx, count, _)) = groups.get_mut(&key) {
+            *count += 1;
+            let rep = &mut out[*idx];
+            if plan_priority_rank(&row.priority) < plan_priority_rank(&rep.priority) {
+                rep.priority = row.priority;
+            }
+            continue;
+        }
+        let subtask_label = link.subtask_title.clone().unwrap_or_else(|| "General".to_string());
+        let label = format!("{} › {}", link.project_name, subtask_label);
+        groups.insert(key, (out.len(), 1, label));
+        out.push(row);
+    }
+    for (idx, count, label) in groups.into_values() {
+        let rep = &mut out[idx];
+        rep.title = if count > 1 {
+            let related = if is_turkish { "ilgili görev" } else { "related tasks" };
+            format!("{label}: {} (+{} {related})", rep.title, count - 1)
+        } else {
+            format!("{label}: {}", rep.title)
+        };
+    }
+    out
 }
 
 fn parse_json_object_loose(raw: &str) -> Option<Value> {

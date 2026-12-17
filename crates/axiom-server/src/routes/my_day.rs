@@ -1,6 +1,7 @@
 use crate::db::now_iso;
 use crate::error::{AppError, AppResult};
 use crate::middleware::auth::AuthUser;
+use crate::services::projects::{load_primary_project_links, PrimaryProjectLink};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::routing::{get, post};
@@ -8,12 +9,13 @@ use axum::{Json, Router};
 use axiom_shared::{
     AccountStatsDto, AccountType, ActionItemDto, ActionKind, ActionStatus, CalendarEventDto,
     Classification, DailyPlanDto, EmailAddressDto, EmailListItemDto, GenerateDailyPlanRequest,
-    MyDayResponseDto, Priority, Sentiment, SlaReminderDto,
+    MyDayProjectGroupDto, MyDayResponseDto, Priority, Sentiment, SlaReminderDto, SubtaskKind,
+    SubtaskStatus,
 };
 use chrono::{Days, FixedOffset, SecondsFormat, Utc};
 use rusqlite::params;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 pub fn router() -> Router<AppState> {
@@ -66,6 +68,92 @@ fn extract_labels(ai_json_str: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn priority_rank(p: Priority) -> u8 {
+    match p {
+        Priority::High => 0,
+        Priority::Medium => 1,
+        Priority::Low => 2,
+    }
+}
+
+/// Moves every email-sourced action whose email has a primary project link out of
+/// `actions` into `(project, subtask)` groups, preserving the incoming order for
+/// both the remaining flat list and the groups (first appearance = group order).
+fn extract_project_groups(
+    actions: &mut Vec<ActionItemDto>,
+    links: &HashMap<String, PrimaryProjectLink>,
+) -> Vec<MyDayProjectGroupDto> {
+    let mut groups: Vec<MyDayProjectGroupDto> = Vec::new();
+    let mut group_emails: Vec<HashSet<String>> = Vec::new();
+    let mut index: HashMap<(String, Option<String>), usize> = HashMap::new();
+    let mut remaining = Vec::with_capacity(actions.len());
+
+    for item in actions.drain(..) {
+        let link = if item.source_type == "email" {
+            links.get(&item.source_id)
+        } else {
+            None
+        };
+        let Some(link) = link else {
+            remaining.push(item);
+            continue;
+        };
+        let key = (link.project_id.clone(), link.subtask_id.clone());
+        let idx = *index.entry(key).or_insert_with(|| {
+            let is_general = link.subtask_id.is_none();
+            groups.push(MyDayProjectGroupDto {
+                project_id: link.project_id.clone(),
+                project_name: link.project_name.clone(),
+                project_color: link.project_color.clone(),
+                subtask_id: link.subtask_id.clone(),
+                subtask_title: if is_general {
+                    "General".to_string()
+                } else {
+                    link.subtask_title.clone().unwrap_or_default()
+                },
+                subtask_kind: if is_general {
+                    SubtaskKind::Workstream
+                } else {
+                    link.subtask_kind
+                        .as_deref()
+                        .and_then(|k| SubtaskKind::from_str(k).ok())
+                        .unwrap_or_default()
+                },
+                subtask_status: link
+                    .subtask_status
+                    .as_deref()
+                    .and_then(|s| SubtaskStatus::from_str(s).ok()),
+                next_step: link.subtask_next_step.clone().unwrap_or_default(),
+                needs_review: false,
+                earliest_deadline: None,
+                max_priority: Priority::Low,
+                email_count: 0,
+                action_count: 0,
+                actions: Vec::new(),
+            });
+            group_emails.push(HashSet::new());
+            groups.len() - 1
+        });
+        let g = &mut groups[idx];
+        g.needs_review |= link.needs_review;
+        if let Some(dl) = item.deadline_at.as_deref() {
+            if g.earliest_deadline.as_deref().is_none_or(|cur| dl < cur) {
+                g.earliest_deadline = Some(dl.to_string());
+            }
+        }
+        if priority_rank(item.priority) < priority_rank(g.max_priority) {
+            g.max_priority = item.priority;
+        }
+        group_emails[idx].insert(item.source_id.clone());
+        g.email_count = group_emails[idx].len() as i64;
+        g.action_count += 1;
+        g.actions.push(item);
+    }
+
+    *actions = remaining;
+    groups
+}
+
 async fn get_my_day(
     user: AuthUser,
     State(state): State<AppState>,
@@ -103,6 +191,7 @@ async fn get_my_day(
         .await
         .unwrap_or(None);
 
+    let group_by_project = settings.group_my_day_by_project;
     let uid = user.id.clone();
     let wake_ts = now_iso();
     let now_cmp = now_iso_s;
@@ -121,6 +210,9 @@ async fn get_my_day(
         quick_reply_emails,
         accounts,
         today_meetings,
+        has_projects,
+        overdue_project_groups,
+        focus_project_groups,
     ) = state
         .db
         .call(move |conn| {
@@ -270,6 +362,22 @@ async fn get_my_day(
                     focus.push(item);
                 }
             }
+            let has_projects = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE user_id = ?1 AND status != 'archived')",
+                params![uid],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
+            // Group project-linked actions BEFORE the cap so duplicates never crowd out unrelated tasks.
+            let (overdue_groups, focus_groups) = if group_by_project && has_projects {
+                let links = load_primary_project_links(conn, &uid)?;
+                (
+                    extract_project_groups(&mut overdue, &links),
+                    extract_project_groups(&mut focus, &links),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
             focus.truncate(25);
             follow_ups.truncate(20);
 
@@ -413,6 +521,9 @@ async fn get_my_day(
                 quick_emails,
                 accts,
                 meetings,
+                has_projects,
+                overdue_groups,
+                focus_groups,
             ))
         })
         .await?;
@@ -430,10 +541,10 @@ async fn get_my_day(
         accounts,
         daily_plan,
         today_meetings,
-        has_projects: false,
-        group_by_project: false,
-        overdue_project_groups: Vec::new(),
-        focus_project_groups: Vec::new(),
+        has_projects,
+        group_by_project,
+        overdue_project_groups,
+        focus_project_groups,
     }))
 }
 
