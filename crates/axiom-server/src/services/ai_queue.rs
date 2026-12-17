@@ -295,6 +295,11 @@ impl AiQueueService {
         }
     }
 
+    pub fn reserved_foreground_count(&self) -> usize {
+        let guard = self.state.lock().expect("AiQueueService mutex poisoned");
+        guard.reserved_foreground_work
+    }
+
     pub fn set_concurrency(&self, lane: QueueLane, limit: usize) -> usize {
         let clamped = limit.clamp(1, 16);
         let mut affected_users: Vec<String> = Vec::new();

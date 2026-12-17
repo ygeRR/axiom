@@ -7,11 +7,12 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use axiom_shared::projects::{
     ApplyProposalRequest, BulkApproveResponse, BulkApproveReviewRequest, CompleteSubtaskRequest,
-    CreateMemoryFactRequest, CreateProjectRequest, CreateSubtaskRequest, ManualLinkEmailRequest,
-    MergeProjectRequest, MergeSubtaskRequest, ProjectDetailDto, ProjectLinkedEmailDto,
-    ProjectMemoryFactDto, ProjectProposalDto, ProjectReviewQueueDto, ProjectStakeholderDto,
-    ProjectSubtaskDto, ProjectSummaryDto, ReviewDecisionRequest, ReviewLinkRequest,
-    UpdateMemoryFactRequest, UpdateProjectRequest, UpdateSubtaskRequest, UpsertStakeholderRequest,
+    CreateMemoryFactRequest, CreateProjectRequest, CreateSubtaskRequest, DiscoverProjectsRequest,
+    DiscoveryStatusDto, ManualLinkEmailRequest, MergeProjectRequest, MergeSubtaskRequest,
+    ProjectDetailDto, ProjectLinkedEmailDto, ProjectMemoryFactDto, ProjectProposalDto,
+    ProjectReviewQueueDto, ProjectStakeholderDto, ProjectSubtaskDto, ProjectSummaryDto,
+    ReviewDecisionRequest, ReviewLinkRequest, UpdateMemoryFactRequest, UpdateProjectRequest,
+    UpdateSubtaskRequest, UpsertStakeholderRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,6 +20,8 @@ use serde_json::{json, Value};
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_projects).post(create_project))
+        .route("/discover", post(discover_projects))
+        .route("/discover/status", get(get_discovery_status))
         .route("/review-queue", get(get_review_queue))
         .route(
             "/review-queue/bulk-approve",
@@ -111,6 +114,35 @@ async fn get_project_detail(
 ) -> AppResult<Json<ProjectDetailDto>> {
     let dto = state.projects.get_project_detail(&user.id, &id).await?;
     Ok(Json(dto))
+}
+
+async fn discover_projects(
+    user: AuthUser,
+    State(state): State<AppState>,
+    body: Option<Json<DiscoverProjectsRequest>>,
+) -> AppResult<(StatusCode, Json<DiscoveryStatusDto>)> {
+    require_write(&user)?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let status = state.projects.start_discovery(&user.id, req).await?;
+    state
+        .audit
+        .record(
+            Some(&user.id),
+            "PROJECT_DISCOVERY_STARTED",
+            "project_discovery",
+            None,
+            json!({ "phase": status.phase }),
+        )
+        .await;
+    Ok((StatusCode::ACCEPTED, Json(status)))
+}
+
+async fn get_discovery_status(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> AppResult<Json<DiscoveryStatusDto>> {
+    let status = state.projects.get_discovery_status(&user.id);
+    Ok(Json(status))
 }
 
 async fn update_project(

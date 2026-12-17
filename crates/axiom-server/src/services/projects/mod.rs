@@ -1,13 +1,16 @@
+pub mod brain;
 pub mod crud;
+
+pub use brain::{EmailRoutingInput, ProjectBrainService, ScoredProjectCandidate};
 
 use crate::db::{now_iso, DbPool};
 use crate::error::{AppError, AppResult};
 use crate::services::settings::SettingsService;
 use crate::services::ws::WsHub;
 use axiom_shared::projects::{
-    MemoryFactType, ProjectLinkedAttachmentDto, ProjectLinkedEmailDto, ProjectMemoryFactDto,
-    ProjectProposalDto, ProjectSkillDto, ProjectStakeholderDto, ProjectSubtaskDto,
-    ProjectSummaryDto,
+    DiscoverProjectsRequest, DiscoveryStatusDto, MemoryFactType, ProjectLinkedAttachmentDto,
+    ProjectLinkedEmailDto, ProjectMemoryFactDto, ProjectProposalDto, ProjectSkillDto,
+    ProjectStakeholderDto, ProjectSubtaskDto, ProjectSummaryDto,
 };
 use axiom_shared::{normalize_subject_for_thread, truncate_utf8_safe};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -22,11 +25,40 @@ pub struct ProjectService {
     #[allow(dead_code)]
     pub(crate) settings: SettingsService,
     pub(crate) ws: WsHub,
+    pub(crate) brain: Option<ProjectBrainService>,
 }
 
 impl ProjectService {
     pub fn new(db: DbPool, settings: SettingsService, ws: WsHub) -> Self {
-        Self { db, settings, ws }
+        Self {
+            db,
+            settings,
+            ws,
+            brain: None,
+        }
+    }
+
+    pub fn with_brain(mut self, brain: ProjectBrainService) -> Self {
+        self.brain = Some(brain);
+        self
+    }
+
+    pub async fn start_discovery(
+        &self,
+        user_id: &str,
+        req: DiscoverProjectsRequest,
+    ) -> AppResult<DiscoveryStatusDto> {
+        let brain = self.brain.as_ref().ok_or_else(|| {
+            AppError::Internal("ProjectBrainService is not configured".to_string())
+        })?;
+        brain.start_discovery(user_id, req).await
+    }
+
+    pub fn get_discovery_status(&self, user_id: &str) -> DiscoveryStatusDto {
+        match self.brain.as_ref() {
+            Some(brain) => brain.get_discovery_status(user_id),
+            None => DiscoveryStatusDto::default(),
+        }
     }
 
     pub(crate) async fn db_app<F, T>(&self, f: F) -> AppResult<T>

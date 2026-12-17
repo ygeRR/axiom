@@ -12,7 +12,7 @@ use crate::services::ocr::{OcrService, VisionOcrProvider};
 use crate::services::outbound::OutboundService;
 use crate::services::parser::ParserService;
 use crate::services::pipeline::PipelineService;
-use crate::services::projects::ProjectService;
+use crate::services::projects::{ProjectBrainService, ProjectService};
 use crate::services::settings::SettingsService;
 use crate::services::sla::SlaService;
 use crate::services::ssrf::SsrfGuard;
@@ -151,6 +151,7 @@ pub struct AppState {
     pub pipeline: PipelineService,
     pub outbound: OutboundService,
     pub projects: ProjectService,
+    pub project_brain: ProjectBrainService,
     pub chat_agent: ChatAgentService,
     pub sla: SlaService,
     pub digest: DigestService,
@@ -228,6 +229,14 @@ impl AppState {
             webhooks.clone(),
         )
         .with_ws(ws.clone());
+        let project_brain = ProjectBrainService::new(
+            db.clone(),
+            ai.clone(),
+            ai_queue.clone(),
+            settings.clone(),
+            ws.clone(),
+            notifications.clone(),
+        );
         let pipeline = PipelineService::new(
             db.clone(),
             crypto.clone(),
@@ -243,7 +252,8 @@ impl AppState {
             data_dir.to_path_buf(),
             owa_sessions.clone(),
             ssrf.clone(),
-        );
+        )
+        .with_project_brain(project_brain.clone());
         let outbound = OutboundService::new(
             db.clone(),
             settings.clone(),
@@ -251,7 +261,8 @@ impl AppState {
             ws.clone(),
             pipeline.clone(),
         );
-        let projects = ProjectService::new(db.clone(), settings.clone(), ws.clone());
+        let projects = ProjectService::new(db.clone(), settings.clone(), ws.clone())
+            .with_brain(project_brain.clone());
         let shutdown_token = CancellationToken::new();
         let chat_agent = ChatAgentService::new(
             db.clone(),
@@ -328,6 +339,7 @@ impl AppState {
             pipeline,
             outbound,
             projects,
+            project_brain,
             chat_agent,
             sla,
             digest,

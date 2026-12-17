@@ -14,6 +14,7 @@ use crate::services::html_email;
 use crate::services::notifications::{EmailNotifyContext, NotificationDispatcher};
 use crate::services::ocr::VisionOcrProvider;
 use crate::services::parser::ParserService;
+use crate::services::projects::ProjectBrainService;
 use crate::services::settings::SettingsService;
 use crate::services::ssrf::SsrfGuard;
 use crate::services::storage::{ensure_cas_blob_row, BlobStore};
@@ -91,6 +92,7 @@ pub struct PipelineService {
     pub data_dir: PathBuf,
     pub owa_registry: OwaSessionRegistry,
     pub ssrf: SsrfGuard,
+    project_brain: Option<ProjectBrainService>,
     in_flight_analysis: Arc<Mutex<HashSet<String>>>,
     in_flight_embeddings: Arc<Mutex<HashSet<String>>>,
     sync_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
@@ -129,10 +131,16 @@ impl PipelineService {
             data_dir,
             owa_registry,
             ssrf,
+            project_brain: None,
             in_flight_analysis: Arc::new(Mutex::new(HashSet::new())),
             in_flight_embeddings: Arc::new(Mutex::new(HashSet::new())),
             sync_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_project_brain(mut self, project_brain: ProjectBrainService) -> Self {
+        self.project_brain = Some(project_brain);
+        self
     }
 
     pub async fn load_account_for_user(
@@ -1779,6 +1787,22 @@ impl PipelineService {
         // Auto-draft reply if enabled and email is actionable
         if !is_sent && acct.auto_draft_replies && classification == "actionable" {
             let _ = self.generate_draft_reply(&user_id, &id, None).await;
+        }
+
+        // Opt-in ProjectBrain inline routing strictly BEFORE fg_guard.release()
+        // so background embeddings cannot preempt the single-GPU VRAM mid-batch.
+        if let Some(ref pb) = self.project_brain {
+            if let Err(e) = pb
+                .process_email_inline(&user_id, &id, effective_llm_provider_id.as_deref())
+                .await
+            {
+                tracing::warn!(
+                    email_id = %id,
+                    user_id = %user_id,
+                    error = %e,
+                    "ProjectBrain inline routing failed (non-fatal)"
+                );
+            }
         }
 
         // Emit completion & urgent notifications immediately before deferred background RAG indexing
