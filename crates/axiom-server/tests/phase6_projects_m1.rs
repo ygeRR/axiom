@@ -1,17 +1,23 @@
 use axiom_server::db::{now_iso, DbPool};
 use axiom_server::error::AppError;
+use axiom_server::routes::build_app_router;
 use axiom_server::services::projects::ProjectService;
 use axiom_server::services::settings::SettingsService;
 use axiom_server::services::ws::WsHub;
+use axiom_server::state::AppState;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use axiom_shared::projects::{
-    CreateMemoryFactRequest, CreateProjectRequest, CreateSubtaskRequest, DiscoveryStatusDto,
-    LinkSource, ManualLinkEmailRequest, MemoryFactType, ProjectStatus, ReviewStatus, SubtaskKind,
-    SubtaskStatus, UpdateMemoryFactRequest, UpdateProjectRequest, UpdateSubtaskRequest,
-    UpsertStakeholderRequest,
+    BulkApproveResponse, CreateMemoryFactRequest, CreateProjectRequest, CreateSubtaskRequest,
+    DiscoveryStatusDto, LinkSource, ManualLinkEmailRequest, MemoryFactType, ProjectDetailDto,
+    ProjectProposalDto, ProjectReviewQueueDto, ProjectStatus, ProjectSummaryDto, ProposalStatus,
+    ReviewStatus, SubtaskKind, SubtaskStatus, UpdateMemoryFactRequest, UpdateProjectRequest,
+    UpdateSubtaskRequest, UpsertStakeholderRequest,
 };
 use axiom_shared::Priority;
 use rusqlite::params;
-use serde_json::json;
+use serde_json::{json, Value};
+use tower::ServiceExt;
 
 struct TestHarness {
     _dir: tempfile::TempDir,
@@ -1046,4 +1052,882 @@ async fn complete_subtask_respects_deliverable_vs_workstream() {
             ("act_w1".to_string(), "done".to_string()),
         ]
     );
+}
+
+async fn setup_admin_http(app: &axum::Router) -> (String, String) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/setup")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "admin",
+                        "displayName": "Admin",
+                        "password": "Password123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    (
+        val["accessToken"].as_str().unwrap().to_string(),
+        val["user"]["id"].as_str().unwrap().to_string(),
+    )
+}
+
+async fn create_and_login_http(
+    app: &axum::Router,
+    admin_tok: &str,
+    username: &str,
+    role: &str,
+) -> (String, String) {
+    let resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/users",
+            admin_tok,
+            Some(json!({
+                "username": username,
+                "displayName": username,
+                "role": role,
+                "password": "Password123!"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let uval: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let uid = uval["id"].as_str().unwrap().to_string();
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "username": username, "password": "Password123!" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let lval: Value = serde_json::from_slice(
+        &axum::body::to_bytes(login.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    (lval["accessToken"].as_str().unwrap().to_string(), uid)
+}
+
+fn auth_req(method: &str, uri: &str, token: &str, body: Option<Value>) -> Request<Body> {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Authorization", format!("Bearer {token}"));
+    if body.is_some() {
+        b = b.header("Content-Type", "application/json");
+    }
+    b.body(
+        body.map(|v| Body::from(v.to_string()))
+            .unwrap_or_else(Body::empty),
+    )
+    .unwrap()
+}
+
+async fn send_json(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let resp = app
+        .clone()
+        .oneshot(auth_req(method, uri, token, body))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let val = if bytes.is_empty() {
+        json!(null)
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }))
+    };
+    (status, val)
+}
+
+#[tokio::test]
+async fn review_actions_write_learned_memory_and_apply_staged_proposals() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (tok, uid) = setup_admin_http(&app).await;
+    let mut ws_rx = state.ws.subscribe(&uid);
+    let ts = now_iso();
+
+    // Create ProjA & ProjB via HTTP API
+    let (st_a, val_a) = send_json(
+        &app,
+        "POST",
+        "/api/projects",
+        &tok,
+        Some(json!({ "name": "Criterion", "description": "Blockchain accelerator", "livingBrief": "Initial A brief" })),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::CREATED);
+    let proj_a: ProjectSummaryDto = serde_json::from_value(val_a).unwrap();
+
+    let (st_b, val_b) = send_json(
+        &app,
+        "POST",
+        "/api/projects",
+        &tok,
+        Some(json!({ "name": "Istanbul Roundtable", "description": "RT1 event", "livingBrief": "Initial B brief" })),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::CREATED);
+    let proj_b: ProjectSummaryDto = serde_json::from_value(val_b).unwrap();
+
+    let (st_sx, val_sx) = send_json(
+        &app,
+        "POST",
+        &format!("/api/projects/{}/subtasks", proj_a.id),
+        &tok,
+        Some(json!({
+            "title": "Architecture & Nodes",
+            "kind": "deliverable",
+            "status": "done",
+            "livingSummary": "Initial summary",
+            "nextStep": "None"
+        })),
+    )
+    .await;
+    assert_eq!(st_sx, StatusCode::CREATED);
+    let sub_x: ProjectSubtaskDtoWrapper = serde_json::from_value(val_sx).unwrap();
+
+    let (st_sy, val_sy) = send_json(
+        &app,
+        "POST",
+        &format!("/api/projects/{}/subtasks", proj_b.id),
+        &tok,
+        Some(json!({
+            "title": "Organize logistics for participants",
+            "kind": "deliverable",
+            "status": "active",
+            "livingSummary": "Unchanged logistics summary",
+            "nextStep": "Confirm hotel"
+        })),
+    )
+    .await;
+    assert_eq!(st_sy, StatusCode::CREATED);
+    let sub_y: ProjectSubtaskDtoWrapper = serde_json::from_value(val_sy).unwrap();
+
+    // Seed accounts, threads, emails, suggested projects/subtasks, links, stakeholder, proposals
+    state
+        .db
+        .call({
+            let uid = uid.clone();
+            let pa = proj_a.id.clone();
+            let pb = proj_b.id.clone();
+            let sx = sub_x.id.clone();
+            let sy = sub_y.id.clone();
+            let ts = ts.clone();
+            move |conn| {
+                seed_account(conn, "acc1", &uid, "alice@example.com", &ts);
+                seed_thread(conn, "thr1", &uid, "acc1", "Architecture Spec", &ts);
+                seed_email(conn, "eml-1", &uid, "acc1", "thr1", "dieter.sommer@dfinity.org", "Re: Architecture & Node Spec", "Body 1", 0, 0, &ts);
+                seed_email(conn, "eml-2", &uid, "acc1", "thr1", "vendor@agency.com", "RT1 Catering & Seating Budget", "Body 2", 0, 0, &ts);
+                seed_email(conn, "eml-3", &uid, "acc1", "thr1", "newsletter@promo.com", "Weekly Deal Offer", "Body 3", 0, 0, &ts);
+                seed_email(conn, "eml-4", &uid, "acc1", "thr1", "coord@criterion.org", "SDG Required Docs Update", "Body 4", 0, 0, &ts);
+                seed_email(conn, "eml-5", &uid, "acc1", "thr1", "catering@agency.com", "Colliding Link Seating Plan", "Body 5", 0, 0, &ts);
+                seed_email(conn, "eml-6", &uid, "acc1", "thr1", "panel@roundtable.org", "High Confidence Panelist Note", "Body 6", 0, 0, &ts);
+                seed_email(conn, "eml-7", &uid, "acc1", "thr1", "maybe@lowconf.org", "Low Confidence Noise", "Body 7", 0, 0, &ts);
+                seed_email(conn, "eml-trash", &uid, "acc1", "thr1", "trash@spam.org", "Trashed Pending Link", "Trash", 1, 0, &ts);
+
+                // Suggested projects & subtasks
+                conn.execute(
+                    "INSERT INTO projects (id, user_id, name, description, status, review_status, confidence, ai_rationale, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('proj-sugg', ?1, 'Usage & Rollout', 'Countrywide rollout', 'suggested', 'needs_review', 0.89, 'New topic cluster', 'ai', ?2, ?2, ?2)",
+                    params![uid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO projects (id, user_id, name, description, status, review_status, confidence, ai_rationale, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('proj-rej', ?1, 'Random Newsletter', 'Should be rejected', 'suggested', 'needs_review', 0.55, 'False positive', 'ai', ?2, ?2, ?2)",
+                    params![uid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_subtasks (id, project_id, user_id, title, kind, status, review_status, priority, confidence, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('sub-sugg', ?1, ?2, 'Pre-event Panel Briefing', 'deliverable', 'suggested', 'needs_review', 'medium', 0.87, 'ai', ?3, ?3, ?3)",
+                    params![pb, uid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_subtasks (id, project_id, user_id, title, kind, status, review_status, priority, confidence, created_by, last_activity_at, created_at, updated_at)
+                     VALUES ('sub-rej', ?1, ?2, 'Spurious Subtask', 'deliverable', 'suggested', 'needs_review', 'low', 0.42, 'ai', ?3, ?3, ?3)",
+                    params![pb, uid, ts],
+                )?;
+
+                // Links
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-app', ?1, ?2, ?3, 'eml-1', 'thr1', 'ai_auto', 'needs_review', 0.91, 'Sender matches architecture', ?4, ?4)",
+                    params![uid, pa, sx, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-mov', ?1, ?2, ?3, 'eml-2', 'thr1', 'ai_auto', 'needs_review', 0.72, 'Misfiled to A', ?4, ?4)",
+                    params![uid, pa, sx, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-same', ?1, ?2, NULL, 'eml-4', 'thr1', 'ai_auto', 'needs_review', 0.80, 'Unassigned in A', ?3, ?3)",
+                    params![uid, pa, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-col-a', ?1, ?2, ?3, 'eml-5', 'thr1', 'ai_auto', 'needs_review', 0.65, 'Src collision', ?4, ?4)",
+                    params![uid, pa, sx, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-col-b', ?1, ?2, NULL, 'eml-5', 'thr1', 'ai_auto', 'needs_review', 0.60, 'Existing on B', ?3, ?3)",
+                    params![uid, pb, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-rej', ?1, ?2, ?3, 'eml-3', 'thr1', 'ai_auto', 'needs_review', 0.45, 'False match', ?4, ?4)",
+                    params![uid, pa, sx, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-bulk-hi', ?1, ?2, ?3, 'eml-6', 'thr1', 'ai_auto', 'needs_review', 0.94, 'High conf', ?4, ?4)",
+                    params![uid, pb, sy, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-bulk-lo', ?1, ?2, ?3, 'eml-7', 'thr1', 'ai_auto', 'needs_review', 0.50, 'Low conf', ?4, ?4)",
+                    params![uid, pb, sy, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-trash', ?1, ?2, ?3, 'eml-trash', 'thr1', 'ai_auto', 'needs_review', 0.99, 'Trashed', ?4, ?4)",
+                    params![uid, pa, sx, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                     VALUES ('lnk-proj-sugg', ?1, 'proj-sugg', NULL, 'eml-4', 'thr1', 'ai_bootstrap', 'needs_review', 0.89, 'Link for suggested project', ?2, ?2)",
+                    params![uid, ts],
+                )?;
+
+                // Pending stakeholder
+                conn.execute(
+                    "INSERT INTO project_stakeholders (id, user_id, project_id, email_address, display_name, role_label, source, review_status, confidence, last_seen_at, created_at, updated_at)
+                     VALUES ('st-bulk-hi', ?1, ?2, 'events@agency.com', 'Events Co', 'Event Service Provider', 'ai', 'needs_review', 0.90, ?3, ?3, ?3)",
+                    params![uid, pb, ts],
+                )?;
+
+                // Proposals
+                conn.execute(
+                    "INSERT INTO project_proposals (id, user_id, project_id, subtask_id, trigger_email_id, proposal_type, title, rationale, confidence, payload_json, status, created_at, updated_at)
+                     VALUES ('prop-sub-app', ?1, ?2, ?3, 'eml-1', 'subtask_update', 'Reopen & update Architecture', 'New email arrived', 0.91, ?4, 'needs_review', ?5, ?5)",
+                    params![
+                        uid,
+                        pa,
+                        sx,
+                        json!({
+                            "proposedSummary": "Updated architecture summary",
+                            "proposedNextStep": "Review PR #42",
+                            "proposedDeadlineAt": "2026-12-30",
+                            "proposedStatus": "active"
+                        })
+                        .to_string(),
+                        ts
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_proposals (id, user_id, project_id, subtask_id, trigger_email_id, proposal_type, title, rationale, confidence, payload_json, status, created_at, updated_at)
+                     VALUES ('prop-sub-dis', ?1, ?2, ?3, 'eml-2', 'subtask_update', 'Dismissed update', 'Should dismiss', 0.70, ?4, 'needs_review', ?5, ?5)",
+                    params![
+                        uid,
+                        pb,
+                        sy,
+                        json!({
+                            "proposedSummary": "Should NOT apply",
+                            "proposedNextStep": "Nope"
+                        })
+                        .to_string(),
+                        ts
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_proposals (id, user_id, project_id, trigger_email_id, proposal_type, title, rationale, confidence, payload_json, status, created_at, updated_at)
+                     VALUES ('prop-brief-app', ?1, ?2, 'eml-2', 'project_brief_update', 'Refresh RT1 Brief', 'Budget finalized', 0.92, ?3, 'needs_review', ?4, ?4)",
+                    params![
+                        uid,
+                        pb,
+                        json!({ "proposedBrief": "Refreshed executive brief for RT1" }).to_string(),
+                        ts
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_proposals (id, user_id, project_id, trigger_email_id, proposal_type, title, rationale, confidence, payload_json, status, created_at, updated_at)
+                     VALUES ('prop-m2-draft', ?1, ?2, 'eml-2', 'draft_email', 'Draft reply', 'M2 only', 0.95, ?3, 'needs_review', ?4, ?4)",
+                    params![
+                        uid,
+                        pb,
+                        json!({ "subject": "Draft", "bodyMarkdown": "Hi", "to": [] }).to_string(),
+                        ts
+                    ],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    // Drain initial WS events
+    while ws_rx.try_recv().is_ok() {}
+
+    // 1. Inspect GET /api/projects/review-queue (trashed link excluded!)
+    let (rq_st, rq_val) = send_json(&app, "GET", "/api/projects/review-queue", &tok, None).await;
+    assert_eq!(rq_st, StatusCode::OK);
+    let rq: ProjectReviewQueueDto = serde_json::from_value(rq_val).unwrap();
+    assert!(!rq.pending_links.iter().any(|l| l.link_id == "lnk-trash"));
+    assert_eq!(rq.suggested_projects.len(), 2);
+    assert_eq!(rq.suggested_subtasks.len(), 2);
+    assert_eq!(rq.proposals.len(), 4);
+    assert_eq!(rq.pending_stakeholders.len(), 1);
+    assert_eq!(rq.pending_links.len(), 9);
+    assert_eq!(rq.total_count, 18);
+
+    // 2. Approve link -> writes routing_positive with sender & domain & subject cues
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/links/lnk-app/review",
+        &tok,
+        Some(json!({ "action": "approve" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, det_a_val) = send_json(&app, "GET", &format!("/api/projects/{}", proj_a.id), &tok, None).await;
+    let det_a: ProjectDetailDto = serde_json::from_value(det_a_val).unwrap();
+    let app_fact = det_a
+        .memory_facts
+        .iter()
+        .find(|f| {
+            f.fact_type == MemoryFactType::RoutingPositive
+                && f.created_from == "review_approve"
+                && f.subtask_id.as_deref() == Some(sub_x.id.as_str())
+        })
+        .expect("Approve link must write routing_positive memory fact");
+    assert!(
+        app_fact.structured_json["senders"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "dieter.sommer@dfinity.org")),
+        "structured_json must include sender address"
+    );
+    assert!(
+        app_fact.structured_json["domains"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "dfinity.org")),
+        "structured_json must include sender domain"
+    );
+    assert!(
+        app_fact.structured_json["keywords"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v.as_str().unwrap_or("").contains("architecture"))),
+        "structured_json must include subject keywords"
+    );
+
+    // 3. Move link from (ProjA, SubX) -> (ProjB, SubY)
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/links/lnk-mov/review",
+        &tok,
+        Some(json!({
+            "action": "move",
+            "targetProjectId": proj_b.id,
+            "targetSubtaskId": sub_y.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let old_mov_status: String = state
+        .db
+        .call(|conn| {
+            Ok(conn.query_row(
+                "SELECT review_status FROM project_email_links WHERE id = 'lnk-mov'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(old_mov_status, "rejected");
+
+    let (_, det_a_val) = send_json(&app, "GET", &format!("/api/projects/{}", proj_a.id), &tok, None).await;
+    let det_a: ProjectDetailDto = serde_json::from_value(det_a_val).unwrap();
+    let (_, det_b_val) = send_json(&app, "GET", &format!("/api/projects/{}", proj_b.id), &tok, None).await;
+    let det_b: ProjectDetailDto = serde_json::from_value(det_b_val).unwrap();
+
+    assert!(det_b
+        .subtasks
+        .iter()
+        .find(|s| s.id == sub_y.id)
+        .unwrap()
+        .linked_emails
+        .iter()
+        .any(|l| l.email_id == "eml-2" && l.review_status == ReviewStatus::Approved));
+    assert!(
+        det_a.memory_facts.iter().any(|f| {
+            f.fact_type == MemoryFactType::RoutingNegative
+                && f.created_from == "review_move"
+                && f.structured_json["senders"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "vendor@agency.com"))
+        }),
+        "Move must write routing_negative on old project"
+    );
+    assert!(
+        det_b.memory_facts.iter().any(|f| {
+            f.fact_type == MemoryFactType::RoutingPositive
+                && f.created_from == "review_move"
+                && f.subtask_id.as_deref() == Some(sub_y.id.as_str())
+                && f.structured_json["senders"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "vendor@agency.com"))
+        }),
+        "Move must write routing_positive on target project"
+    );
+
+    // 4. Move within same project (ProjA None -> ProjA SubX) & colliding move across projects
+    let (st_same, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/links/lnk-same/review",
+        &tok,
+        Some(json!({
+            "action": "move",
+            "targetProjectId": proj_a.id,
+            "targetSubtaskId": sub_x.id
+        })),
+    )
+    .await;
+    assert_eq!(st_same, StatusCode::OK);
+
+    let (st_col, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/links/lnk-col-a/review",
+        &tok,
+        Some(json!({
+            "action": "move",
+            "targetProjectId": proj_b.id,
+            "targetSubtaskId": sub_y.id
+        })),
+    )
+    .await;
+    assert_eq!(st_col, StatusCode::OK);
+
+    // 5. Reject link
+    let (st_rej, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/links/lnk-rej/review",
+        &tok,
+        Some(json!({ "action": "reject" })),
+    )
+    .await;
+    assert_eq!(st_rej, StatusCode::OK);
+    let (_, det_a_val) = send_json(&app, "GET", &format!("/api/projects/{}", proj_a.id), &tok, None).await;
+    let det_a: ProjectDetailDto = serde_json::from_value(det_a_val).unwrap();
+    assert!(det_a.memory_facts.iter().any(|f| {
+        f.fact_type == MemoryFactType::RoutingNegative
+            && f.created_from == "review_reject"
+            && f.structured_json["domains"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "promo.com"))
+    }));
+
+    // 6. Review Project (approve & reject) and Review Subtask (approve & reject)
+    let (st_pa, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/proj-sugg/review",
+        &tok,
+        Some(json!({ "action": "approve" })),
+    )
+    .await;
+    assert_eq!(st_pa, StatusCode::OK);
+    let (_, ps_val) = send_json(&app, "GET", "/api/projects/proj-sugg", &tok, None).await;
+    let ps_det: ProjectDetailDto = serde_json::from_value(ps_val).unwrap();
+    assert_eq!(ps_det.project.status, ProjectStatus::Active);
+    assert_eq!(ps_det.project.review_status, ReviewStatus::Approved);
+    assert!(ps_det
+        .memory_facts
+        .iter()
+        .any(|f| f.fact_type == MemoryFactType::RoutingPositive));
+
+    let (st_pr, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/proj-rej/review",
+        &tok,
+        Some(json!({ "action": "reject" })),
+    )
+    .await;
+    assert_eq!(st_pr, StatusCode::OK);
+    let (_, list_val) = send_json(&app, "GET", "/api/projects", &tok, None).await;
+    let listed: Vec<ProjectSummaryDto> = serde_json::from_value(list_val).unwrap();
+    assert!(!listed.iter().any(|p| p.id == "proj-rej"));
+    let neg_proj_cnt: i64 = state
+        .db
+        .call(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM project_memory_facts WHERE project_id = 'proj-rej' AND fact_type = 'routing_negative'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(neg_proj_cnt, 1);
+
+    let (st_sa, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/projects/{}/subtasks/sub-sugg/review", proj_b.id),
+        &tok,
+        Some(json!({ "action": "approve" })),
+    )
+    .await;
+    assert_eq!(st_sa, StatusCode::OK);
+    let (st_sr, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/projects/{}/subtasks/sub-rej/review", proj_b.id),
+        &tok,
+        Some(json!({ "action": "reject" })),
+    )
+    .await;
+    assert_eq!(st_sr, StatusCode::OK);
+
+    // 7. Apply M1 Proposals (subtask_update reopen + project_brief_update + dismiss + M2 rejection)
+    let (st_p1, val_p1) = send_json(
+        &app,
+        "POST",
+        "/api/projects/proposals/prop-sub-app/apply",
+        &tok,
+        Some(json!({ "action": "apply" })),
+    )
+    .await;
+    assert_eq!(st_p1, StatusCode::OK);
+    let p1: ProjectProposalDto = serde_json::from_value(val_p1).unwrap();
+    assert_eq!(p1.status, ProposalStatus::Executed);
+
+    let (_, det_a_val) = send_json(&app, "GET", &format!("/api/projects/{}", proj_a.id), &tok, None).await;
+    let det_a: ProjectDetailDto = serde_json::from_value(det_a_val).unwrap();
+    let updated_sub_x = det_a.subtasks.iter().find(|s| s.id == sub_x.id).unwrap();
+    assert_eq!(updated_sub_x.living_summary, "Updated architecture summary");
+    assert_eq!(updated_sub_x.next_step, "Review PR #42");
+    assert_eq!(updated_sub_x.deadline_at.as_deref(), Some("2026-12-30"));
+    assert_eq!(updated_sub_x.status, SubtaskStatus::Active);
+    assert_eq!(updated_sub_x.completed_at, None);
+
+    let (st_p2, val_p2) = send_json(
+        &app,
+        "POST",
+        "/api/projects/proposals/prop-brief-app/apply",
+        &tok,
+        Some(json!({ "action": "apply" })),
+    )
+    .await;
+    assert_eq!(st_p2, StatusCode::OK);
+    let p2: ProjectProposalDto = serde_json::from_value(val_p2).unwrap();
+    assert_eq!(p2.status, ProposalStatus::Executed);
+
+    let (st_p3, val_p3) = send_json(
+        &app,
+        "POST",
+        "/api/projects/proposals/prop-sub-dis/apply",
+        &tok,
+        Some(json!({ "action": "dismiss" })),
+    )
+    .await;
+    assert_eq!(st_p3, StatusCode::OK);
+    let p3: ProjectProposalDto = serde_json::from_value(val_p3).unwrap();
+    assert_eq!(p3.status, ProposalStatus::Dismissed);
+
+    let (_, det_b_val) = send_json(&app, "GET", &format!("/api/projects/{}", proj_b.id), &tok, None).await;
+    let det_b: ProjectDetailDto = serde_json::from_value(det_b_val).unwrap();
+    assert_eq!(det_b.project.living_brief, "Refreshed executive brief for RT1");
+    let sub_y_after = det_b.subtasks.iter().find(|s| s.id == sub_y.id).unwrap();
+    assert_eq!(sub_y_after.living_summary, "Unchanged logistics summary");
+
+    let (st_m2_err, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/proposals/prop-m2-draft/apply",
+        &tok,
+        Some(json!({ "action": "apply" })),
+    )
+    .await;
+    assert_eq!(st_m2_err, StatusCode::BAD_REQUEST);
+
+    // 8. Bulk Approve High-Confidence (>= 0.85): approves lnk-bulk-hi, lnk-proj-sugg, st-bulk-hi; leaves lnk-bulk-lo & prop-m2-draft
+    let (st_bulk, val_bulk) = send_json(
+        &app,
+        "POST",
+        "/api/projects/review-queue/bulk-approve",
+        &tok,
+        Some(json!({ "minConfidence": 0.85 })),
+    )
+    .await;
+    assert_eq!(st_bulk, StatusCode::OK);
+    let bulk_res: BulkApproveResponse = serde_json::from_value(val_bulk).unwrap();
+    assert_eq!(bulk_res.approved_links, 2);
+    assert_eq!(bulk_res.approved_stakeholders, 1);
+    assert_eq!(bulk_res.total_approved, 3);
+
+    let (_, rq_after_val) = send_json(&app, "GET", "/api/projects/review-queue", &tok, None).await;
+    let rq_after: ProjectReviewQueueDto = serde_json::from_value(rq_after_val).unwrap();
+    assert_eq!(rq_after.pending_links.len(), 1);
+    assert_eq!(rq_after.pending_links[0].link_id, "lnk-bulk-lo");
+    assert_eq!(rq_after.proposals.len(), 1);
+    assert_eq!(rq_after.proposals[0].id, "prop-m2-draft");
+
+    // Verify WS project:updated events emitted
+    let evt = ws_rx.try_recv().expect("expected project:updated ws event");
+    assert_eq!(evt.event, "project:updated");
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectSubtaskDtoWrapper {
+    id: String,
+}
+
+#[tokio::test]
+async fn projects_routes_enforce_viewer_readonly_and_user_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+
+    let (admin_tok, admin_id) = setup_admin_http(&app).await;
+    let (user_b_tok, _user_b_id) = create_and_login_http(&app, &admin_tok, "userb", "member").await;
+    let (viewer_tok, viewer_id) = create_and_login_http(&app, &admin_tok, "viewer", "viewer").await;
+
+    let ts = now_iso();
+    let (_, proj_val) = send_json(
+        &app,
+        "POST",
+        "/api/projects",
+        &admin_tok,
+        Some(json!({ "name": "Admin Secret Project" })),
+    )
+    .await;
+    let proj: ProjectSummaryDto = serde_json::from_value(proj_val).unwrap();
+
+    let (_, proj2_val) = send_json(
+        &app,
+        "POST",
+        "/api/projects",
+        &admin_tok,
+        Some(json!({ "name": "Admin Merge Target" })),
+    )
+    .await;
+    let proj2: ProjectSummaryDto = serde_json::from_value(proj2_val).unwrap();
+
+    let (_, sub_val) = send_json(
+        &app,
+        "POST",
+        &format!("/api/projects/{}/subtasks", proj.id),
+        &admin_tok,
+        Some(json!({ "title": "Admin Subtask" })),
+    )
+    .await;
+    let sub: ProjectSubtaskDtoWrapper = serde_json::from_value(sub_val).unwrap();
+
+    let (_, st_val) = send_json(
+        &app,
+        "POST",
+        &format!("/api/projects/{}/stakeholders", proj.id),
+        &admin_tok,
+        Some(json!({ "emailAddress": "lead@secret.org", "roleLabel": "Lead" })),
+    )
+    .await;
+    let stakeholder_id = st_val["id"].as_str().unwrap().to_string();
+
+    let (_, mem_val) = send_json(
+        &app,
+        "POST",
+        &format!("/api/projects/{}/memory", proj.id),
+        &admin_tok,
+        Some(json!({
+            "factType": "decision",
+            "patternSummary": "Keep private"
+        })),
+    )
+    .await;
+    let memory_id = mem_val["id"].as_str().unwrap().to_string();
+
+    // Seed an email + link + proposal for admin, plus one project owned by viewer for GET check
+    state
+        .db
+        .call({
+            let admin_id = admin_id.clone();
+            let viewer_id = viewer_id.clone();
+            let pid = proj.id.clone();
+            let sid = sub.id.clone();
+            let ts = ts.clone();
+            move |conn| {
+                seed_account(conn, "acc-adm", &admin_id, "adm@example.com", &ts);
+                seed_thread(conn, "thr-adm", &admin_id, "acc-adm", "Secret", &ts);
+                seed_email(conn, "eml-adm", &admin_id, "acc-adm", "thr-adm", "x@y.com", "Secret", "Body", 0, 0, &ts);
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, subtask_id, email_id, thread_id, link_source, review_status, confidence, created_at, updated_at)
+                     VALUES ('lnk-adm', ?1, ?2, ?3, 'eml-adm', 'thr-adm', 'ai_auto', 'needs_review', 0.8, ?4, ?4)",
+                    params![admin_id, pid, sid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_proposals (id, user_id, project_id, subtask_id, proposal_type, title, payload_json, status, created_at, updated_at)
+                     VALUES ('prop-adm', ?1, ?2, ?3, 'subtask_update', 'Update', '{\"proposedNextStep\":\"Wait\"}', 'needs_review', ?4, ?4)",
+                    params![admin_id, pid, sid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO projects (id, user_id, name, status, review_status, last_activity_at, created_at, updated_at)
+                     VALUES ('proj-view', ?1, 'Viewer Readable Project', 'active', 'approved', ?2, ?2, ?2)",
+                    params![viewer_id, ts],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    // Viewer: GET succeeds
+    for get_uri in [
+        "/api/projects",
+        "/api/projects/review-queue",
+        "/api/projects/proj-view",
+    ] {
+        let (st, _) = send_json(&app, "GET", get_uri, &viewer_tok, None).await;
+        assert_eq!(st, StatusCode::OK, "Viewer GET {get_uri} must succeed");
+    }
+
+    // Viewer: ALL write endpoints return 403 Forbidden
+    let viewer_writes: Vec<(&str, String, Option<Value>)> = vec![
+        ("POST", "/api/projects".to_string(), Some(json!({ "name": "Blocked" }))),
+        ("PUT", "/api/projects/proj-view".to_string(), Some(json!({ "name": "Renamed" }))),
+        ("DELETE", "/api/projects/proj-view".to_string(), None),
+        ("POST", "/api/projects/proj-view/merge".to_string(), Some(json!({ "targetProjectId": "x" }))),
+        ("POST", "/api/projects/proj-view/review".to_string(), Some(json!({ "action": "approve" }))),
+        ("POST", "/api/projects/proj-view/subtasks".to_string(), Some(json!({ "title": "Sub" }))),
+        ("PUT", "/api/projects/proj-view/subtasks/s1".to_string(), Some(json!({ "title": "Sub2" }))),
+        ("POST", "/api/projects/proj-view/subtasks/s1/complete".to_string(), Some(json!({ "completeLinkedActions": true }))),
+        ("POST", "/api/projects/proj-view/subtasks/s1/merge".to_string(), Some(json!({ "targetSubtaskId": "s2" }))),
+        ("POST", "/api/projects/proj-view/subtasks/s1/review".to_string(), Some(json!({ "action": "approve" }))),
+        ("DELETE", "/api/projects/proj-view/subtasks/s1".to_string(), None),
+        ("POST", "/api/projects/proj-view/links".to_string(), Some(json!({ "emailId": "e1" }))),
+        ("POST", "/api/projects/links/lnk-adm/review".to_string(), Some(json!({ "action": "approve" }))),
+        ("POST", "/api/projects/proj-view/stakeholders".to_string(), Some(json!({ "emailAddress": "a@b.com" }))),
+        ("PUT", "/api/projects/stakeholders/st1".to_string(), Some(json!({ "emailAddress": "a@b.com" }))),
+        ("DELETE", "/api/projects/stakeholders/st1".to_string(), None),
+        ("POST", "/api/projects/proj-view/memory".to_string(), Some(json!({ "factType": "decision", "patternSummary": "x" }))),
+        ("POST", "/api/projects/memory".to_string(), Some(json!({ "factType": "user_preference", "patternSummary": "x" }))),
+        ("PUT", "/api/projects/memory/m1".to_string(), Some(json!({ "patternSummary": "y" }))),
+        ("DELETE", "/api/projects/memory/m1".to_string(), None),
+        ("POST", "/api/projects/proposals/prop-adm/apply".to_string(), Some(json!({ "action": "apply" }))),
+        ("POST", "/api/projects/review-queue/bulk-approve".to_string(), Some(json!({ "minConfidence": 0.9 }))),
+    ];
+    for (method, uri, body) in viewer_writes {
+        let (st, _) = send_json(&app, method, &uri, &viewer_tok, body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "Viewer {method} {uri} must return 403");
+    }
+
+    // User B (Member): cross-user access to Admin's IDs returns 404 NotFound
+    let (_, b_proj_val) = send_json(
+        &app,
+        "POST",
+        "/api/projects",
+        &user_b_tok,
+        Some(json!({ "name": "User B Project" })),
+    )
+    .await;
+    let b_proj: ProjectSummaryDto = serde_json::from_value(b_proj_val).unwrap();
+    let user_b_id = _user_b_id;
+    state
+        .db
+        .call({
+            let uid = user_b_id.clone();
+            let bpid = b_proj.id.clone();
+            let ts = ts.clone();
+            move |conn| {
+                seed_account(conn, "acc-b", &uid, "b@example.com", &ts);
+                seed_thread(conn, "thr-b", &uid, "acc-b", "B Thread", &ts);
+                seed_email(conn, "eml-b", &uid, "acc-b", "thr-b", "b@x.com", "B Subj", "Body", 0, 0, &ts);
+                conn.execute(
+                    "INSERT INTO project_email_links (id, user_id, project_id, email_id, thread_id, link_source, review_status, confidence, created_at, updated_at)
+                     VALUES ('lnk-b-own', ?1, ?2, 'eml-b', 'thr-b', 'ai_auto', 'needs_review', 0.8, ?3, ?3)",
+                    params![uid, bpid, ts],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let cross_user_checks: Vec<(&str, String, Option<Value>)> = vec![
+        ("GET", format!("/api/projects/{}", proj.id), None),
+        ("PUT", format!("/api/projects/{}", proj.id), Some(json!({ "name": "Pwned" }))),
+        ("DELETE", format!("/api/projects/{}", proj.id), None),
+        ("POST", format!("/api/projects/{}/merge", proj.id), Some(json!({ "targetProjectId": b_proj.id }))),
+        ("POST", format!("/api/projects/{}/merge", b_proj.id), Some(json!({ "targetProjectId": proj2.id }))),
+        ("POST", format!("/api/projects/{}/review", proj.id), Some(json!({ "action": "approve" }))),
+        ("POST", format!("/api/projects/{}/subtasks", proj.id), Some(json!({ "title": "Injected" }))),
+        ("PUT", format!("/api/projects/{}/subtasks/{}", proj.id, sub.id), Some(json!({ "title": "Hack" }))),
+        ("POST", format!("/api/projects/{}/subtasks/{}/complete", proj.id, sub.id), Some(json!({ "completeLinkedActions": true }))),
+        ("POST", format!("/api/projects/{}/subtasks/{}/review", proj.id, sub.id), Some(json!({ "action": "approve" }))),
+        ("DELETE", format!("/api/projects/{}/subtasks/{}", proj.id, sub.id), None),
+        ("POST", "/api/projects/links/lnk-adm/review".to_string(), Some(json!({ "action": "approve" }))),
+        ("POST", "/api/projects/links/lnk-b-own/review".to_string(), Some(json!({ "action": "move", "targetProjectId": proj.id }))),
+        ("POST", format!("/api/projects/{}/stakeholders", proj.id), Some(json!({ "emailAddress": "x@y.com" }))),
+        ("PUT", format!("/api/projects/stakeholders/{stakeholder_id}"), Some(json!({ "emailAddress": "x@y.com" }))),
+        ("DELETE", format!("/api/projects/stakeholders/{stakeholder_id}"), None),
+        ("POST", format!("/api/projects/{}/memory", proj.id), Some(json!({ "factType": "decision", "patternSummary": "x" }))),
+        ("PUT", format!("/api/projects/memory/{memory_id}"), Some(json!({ "patternSummary": "x" }))),
+        ("DELETE", format!("/api/projects/memory/{memory_id}"), None),
+        ("POST", "/api/projects/proposals/prop-adm/apply".to_string(), Some(json!({ "action": "apply" }))),
+    ];
+    for (method, uri, body) in cross_user_checks {
+        let (st, _) = send_json(&app, method, &uri, &user_b_tok, body).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "Cross-user {method} {uri} must return 404");
+    }
 }

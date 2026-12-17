@@ -12,6 +12,7 @@ use crate::services::ocr::{OcrService, VisionOcrProvider};
 use crate::services::outbound::OutboundService;
 use crate::services::parser::ParserService;
 use crate::services::pipeline::PipelineService;
+use crate::services::projects::ProjectService;
 use crate::services::settings::SettingsService;
 use crate::services::sla::SlaService;
 use crate::services::ssrf::SsrfGuard;
@@ -149,6 +150,7 @@ pub struct AppState {
     pub notifications: NotificationDispatcher,
     pub pipeline: PipelineService,
     pub outbound: OutboundService,
+    pub projects: ProjectService,
     pub chat_agent: ChatAgentService,
     pub sla: SlaService,
     pub digest: DigestService,
@@ -249,6 +251,7 @@ impl AppState {
             ws.clone(),
             pipeline.clone(),
         );
+        let projects = ProjectService::new(db.clone(), settings.clone(), ws.clone());
         let shutdown_token = CancellationToken::new();
         let chat_agent = ChatAgentService::new(
             db.clone(),
@@ -324,6 +327,7 @@ impl AppState {
             notifications,
             pipeline,
             outbound,
+            projects,
             chat_agent,
             sla,
             digest,

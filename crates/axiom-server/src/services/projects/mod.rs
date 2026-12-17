@@ -9,9 +9,10 @@ use axiom_shared::projects::{
     ProjectProposalDto, ProjectSkillDto, ProjectStakeholderDto, ProjectSubtaskDto,
     ProjectSummaryDto,
 };
+use axiom_shared::{normalize_subject_for_thread, truncate_utf8_safe};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -51,15 +52,16 @@ SELECT
     (SELECT COUNT(*) FROM project_subtasks ps
      WHERE ps.user_id = p.user_id AND ps.project_id = p.id AND ps.status != 'archived') AS subtask_count,
     (SELECT COUNT(*) FROM project_email_links pel
-     JOIN emails e ON e.id = pel.email_id
+     JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
      WHERE pel.user_id = p.user_id AND pel.project_id = p.id
        AND pel.review_status != 'rejected' AND e.is_trashed = 0) AS email_count,
     (
         (CASE WHEN p.review_status = 'needs_review' THEN 1 ELSE 0 END)
         + (SELECT COUNT(*) FROM project_subtasks ps
-           WHERE ps.user_id = p.user_id AND ps.project_id = p.id AND ps.review_status = 'needs_review')
+           WHERE ps.user_id = p.user_id AND ps.project_id = p.id
+             AND ps.status != 'archived' AND ps.review_status = 'needs_review')
         + (SELECT COUNT(*) FROM project_email_links pel
-           JOIN emails e ON e.id = pel.email_id
+           JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
            WHERE pel.user_id = p.user_id AND pel.project_id = p.id
              AND pel.review_status = 'needs_review' AND e.is_trashed = 0)
         + (SELECT COUNT(*) FROM project_stakeholders pst
@@ -169,7 +171,8 @@ pub(crate) fn count_needs_review_sync(conn: &Connection, user_id: &str) -> rusql
              WHERE p.user_id = ?1 AND p.status != 'archived' AND p.review_status = 'needs_review')
             + (SELECT COUNT(*) FROM project_subtasks ps
                JOIN projects p ON p.id = ps.project_id AND p.user_id = ps.user_id
-               WHERE ps.user_id = ?1 AND p.status != 'archived' AND ps.review_status = 'needs_review')
+               WHERE ps.user_id = ?1 AND p.status != 'archived'
+                 AND ps.status != 'archived' AND ps.review_status = 'needs_review')
             + (SELECT COUNT(*) FROM project_email_links pel
                JOIN projects p ON p.id = pel.project_id AND p.user_id = pel.user_id
                JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
@@ -244,11 +247,12 @@ pub(crate) fn insert_memory_fact_sync(
     })
 }
 
-pub(crate) fn fetch_attachments_for_project_sync(
+pub(crate) fn fetch_attachments_sync(
     conn: &Connection,
     user_id: &str,
-    project_id: &str,
+    project_id: Option<&str>,
     subtask_filter: Option<&str>,
+    only_needs_review: bool,
 ) -> rusqlite::Result<HashMap<String, Vec<ProjectLinkedAttachmentDto>>> {
     let mut sql = String::from(
         "SELECT ea.id, ea.email_id, ea.sha256, ea.original_filename, ea.mime_type,
@@ -260,19 +264,28 @@ pub(crate) fn fetch_attachments_for_project_sync(
          LEFT JOIN cas_blobs cb ON cb.sha256 = ea.sha256
          LEFT JOIN user_cas_overlays uco ON uco.sha256 = ea.sha256 AND uco.user_id = ea.user_id
          WHERE pel.user_id = ?1
-           AND pel.project_id = ?2
-           AND pel.review_status != 'rejected'
            AND e.is_trashed = 0
            AND ea.superseded_by_id IS NULL",
     );
-    if subtask_filter.is_some() {
-        sql.push_str(" AND pel.subtask_id = ?3");
+    if only_needs_review {
+        sql.push_str(" AND pel.review_status = 'needs_review'");
+    } else {
+        sql.push_str(" AND pel.review_status != 'rejected'");
+    }
+    let mut bind: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(user_id.to_string())];
+    if let Some(pid) = project_id {
+        bind.push(rusqlite::types::Value::Text(pid.to_string()));
+        sql.push_str(&format!(" AND pel.project_id = ?{}", bind.len()));
+    }
+    if let Some(sid) = subtask_filter {
+        bind.push(rusqlite::types::Value::Text(sid.to_string()));
+        sql.push_str(&format!(" AND pel.subtask_id = ?{}", bind.len()));
     }
     sql.push_str(" ORDER BY ea.created_at ASC");
 
     let mut stmt = conn.prepare(&sql)?;
     let mut map: HashMap<String, Vec<ProjectLinkedAttachmentDto>> = HashMap::new();
-    let row_mapper = |r: &Row<'_>| -> rusqlite::Result<ProjectLinkedAttachmentDto> {
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind), |r| {
         Ok(ProjectLinkedAttachmentDto {
             id: r.get(0)?,
             email_id: r.get(1)?,
@@ -285,22 +298,58 @@ pub(crate) fn fetch_attachments_for_project_sync(
             ocr_text: r.get(8)?,
             ai_summary: r.get(9)?,
         })
-    };
-
-    if let Some(sid) = subtask_filter {
-        let rows = stmt.query_map(params![user_id, project_id, sid], row_mapper)?;
-        for row in rows {
-            let att = row?;
-            map.entry(att.email_id.clone()).or_default().push(att);
-        }
-    } else {
-        let rows = stmt.query_map(params![user_id, project_id], row_mapper)?;
-        for row in rows {
-            let att = row?;
-            map.entry(att.email_id.clone()).or_default().push(att);
-        }
+    })?;
+    for row in rows {
+        let att = row?;
+        map.entry(att.email_id.clone()).or_default().push(att);
     }
     Ok(map)
+}
+
+const LINKED_EMAIL_SELECT: &str = "
+SELECT
+    pel.id, pel.project_id, p.name, pel.subtask_id, ps.title,
+    pel.email_id, pel.thread_id, e.account_id,
+    pel.link_source, pel.review_status, pel.confidence, pel.rationale,
+    e.subject, e.from_address, e.from_name, e.snippet, e.ai_summary,
+    e.body_plain, e.body_html_sanitized, e.received_at, e.is_sent_by_me,
+    e.has_attachments, pel.created_at, pel.updated_at
+FROM project_email_links pel
+JOIN projects p ON p.id = pel.project_id AND p.user_id = pel.user_id
+JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
+LEFT JOIN project_subtasks ps ON ps.id = pel.subtask_id AND ps.user_id = pel.user_id";
+
+fn map_linked_email_row(r: &Row<'_>) -> rusqlite::Result<ProjectLinkedEmailDto> {
+    let src_s: String = r.get(8)?;
+    let rev_s: String = r.get(9)?;
+    let email_id: String = r.get(5)?;
+    Ok(ProjectLinkedEmailDto {
+        link_id: r.get(0)?,
+        project_id: r.get(1)?,
+        project_name: r.get(2)?,
+        subtask_id: r.get(3)?,
+        subtask_title: r.get(4)?,
+        email_id,
+        thread_id: r.get(6)?,
+        account_id: r.get(7)?,
+        link_source: parse_enum(&src_s, 8, "link source")?,
+        review_status: parse_enum(&rev_s, 9, "review status")?,
+        confidence: r.get(10)?,
+        rationale: r.get(11)?,
+        subject: r.get(12)?,
+        from_address: r.get(13)?,
+        from_name: r.get(14)?,
+        snippet: r.get(15)?,
+        ai_summary: r.get(16)?,
+        body_plain: r.get(17)?,
+        body_html_sanitized: r.get(18)?,
+        received_at: r.get(19)?,
+        is_sent_by_me: r.get::<_, i64>(20)? != 0,
+        has_attachments: r.get::<_, i64>(21)? != 0,
+        attachments: Vec::new(),
+        created_at: r.get(22)?,
+        updated_at: r.get(23)?,
+    })
 }
 
 pub(crate) fn fetch_linked_emails_sync(
@@ -310,89 +359,66 @@ pub(crate) fn fetch_linked_emails_sync(
     subtask_filter: Option<&str>,
 ) -> rusqlite::Result<Vec<ProjectLinkedEmailDto>> {
     let mut att_map =
-        fetch_attachments_for_project_sync(conn, user_id, project_id, subtask_filter)?;
+        fetch_attachments_sync(conn, user_id, Some(project_id), subtask_filter, false)?;
 
-    let mut sql = String::from(
-        "SELECT
-            pel.id, pel.project_id, p.name, pel.subtask_id, ps.title,
-            pel.email_id, pel.thread_id, e.account_id,
-            pel.link_source, pel.review_status, pel.confidence, pel.rationale,
-            e.subject, e.from_address, e.from_name, e.snippet, e.ai_summary,
-            e.body_plain, e.body_html_sanitized, e.received_at, e.is_sent_by_me,
-            e.has_attachments, pel.created_at, pel.updated_at
-         FROM project_email_links pel
-         JOIN projects p ON p.id = pel.project_id AND p.user_id = pel.user_id
-         JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
-         LEFT JOIN project_subtasks ps ON ps.id = pel.subtask_id AND ps.user_id = pel.user_id
+    let mut sql = format!(
+        "{LINKED_EMAIL_SELECT}
          WHERE pel.user_id = ?1
            AND pel.project_id = ?2
            AND pel.review_status != 'rejected'
-           AND e.is_trashed = 0",
+           AND e.is_trashed = 0"
     );
-    if subtask_filter.is_some() {
-        sql.push_str(" AND pel.subtask_id = ?3");
+    let mut bind: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Text(user_id.to_string()),
+        rusqlite::types::Value::Text(project_id.to_string()),
+    ];
+    if let Some(sid) = subtask_filter {
+        bind.push(rusqlite::types::Value::Text(sid.to_string()));
+        sql.push_str(&format!(" AND pel.subtask_id = ?{}", bind.len()));
     }
     sql.push_str(" ORDER BY e.received_at DESC, pel.created_at DESC");
 
     let mut stmt = conn.prepare(&sql)?;
-    let row_mapper = |r: &Row<'_>| -> rusqlite::Result<ProjectLinkedEmailDto> {
-        let src_s: String = r.get(8)?;
-        let rev_s: String = r.get(9)?;
-        let email_id: String = r.get(5)?;
-        Ok(ProjectLinkedEmailDto {
-            link_id: r.get(0)?,
-            project_id: r.get(1)?,
-            project_name: r.get(2)?,
-            subtask_id: r.get(3)?,
-            subtask_title: r.get(4)?,
-            email_id,
-            thread_id: r.get(6)?,
-            account_id: r.get(7)?,
-            link_source: parse_enum(&src_s, 8, "link source")?,
-            review_status: parse_enum(&rev_s, 9, "review status")?,
-            confidence: r.get(10)?,
-            rationale: r.get(11)?,
-            subject: r.get(12)?,
-            from_address: r.get(13)?,
-            from_name: r.get(14)?,
-            snippet: r.get(15)?,
-            ai_summary: r.get(16)?,
-            body_plain: r.get(17)?,
-            body_html_sanitized: r.get(18)?,
-            received_at: r.get(19)?,
-            is_sent_by_me: r.get::<_, i64>(20)? != 0,
-            has_attachments: r.get::<_, i64>(21)? != 0,
-            attachments: Vec::new(),
-            created_at: r.get(22)?,
-            updated_at: r.get(23)?,
-        })
-    };
-
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind), map_linked_email_row)?;
     let mut out = Vec::new();
-    if let Some(sid) = subtask_filter {
-        let rows = stmt.query_map(params![user_id, project_id, sid], row_mapper)?;
-        for row in rows {
-            let mut dto = row?;
-            if let Some(atts) = att_map.remove(&dto.email_id) {
-                if !atts.is_empty() {
-                    dto.has_attachments = true;
-                }
-                dto.attachments = atts;
+    for row in rows {
+        let mut dto = row?;
+        if let Some(atts) = att_map.remove(&dto.email_id) {
+            if !atts.is_empty() {
+                dto.has_attachments = true;
             }
-            out.push(dto);
+            dto.attachments = atts;
         }
-    } else {
-        let rows = stmt.query_map(params![user_id, project_id], row_mapper)?;
-        for row in rows {
-            let mut dto = row?;
-            if let Some(atts) = att_map.remove(&dto.email_id) {
-                if !atts.is_empty() {
-                    dto.has_attachments = true;
-                }
-                dto.attachments = atts;
+        out.push(dto);
+    }
+    Ok(out)
+}
+
+pub(crate) fn fetch_pending_links_for_review_queue_sync(
+    conn: &Connection,
+    user_id: &str,
+) -> rusqlite::Result<Vec<ProjectLinkedEmailDto>> {
+    let mut att_map = fetch_attachments_sync(conn, user_id, None, None, true)?;
+    let sql = format!(
+        "{LINKED_EMAIL_SELECT}
+         WHERE pel.user_id = ?1
+           AND p.status != 'archived'
+           AND pel.review_status = 'needs_review'
+           AND e.is_trashed = 0
+         ORDER BY pel.confidence DESC, e.received_at DESC, pel.created_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![user_id], map_linked_email_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let mut dto = row?;
+        if let Some(atts) = att_map.remove(&dto.email_id) {
+            if !atts.is_empty() {
+                dto.has_attachments = true;
             }
-            out.push(dto);
+            dto.attachments = atts;
         }
+        out.push(dto);
     }
     Ok(out)
 }
@@ -403,11 +429,26 @@ pub(crate) fn fetch_linked_email_by_id_sync(
     project_id: &str,
     email_id: &str,
 ) -> AppResult<ProjectLinkedEmailDto> {
-    let mut all = fetch_linked_emails_sync(conn, user_id, project_id, None)?;
-    all.retain(|e| e.email_id == email_id);
-    all.into_iter()
-        .next()
-        .ok_or_else(|| AppError::NotFound("Project email link not found".to_string()))
+    let mut att_map = fetch_attachments_sync(conn, user_id, Some(project_id), None, false)?;
+    let sql = format!(
+        "{LINKED_EMAIL_SELECT}
+         WHERE pel.user_id = ?1
+           AND pel.project_id = ?2
+           AND pel.email_id = ?3
+           AND pel.review_status != 'rejected'
+           AND e.is_trashed = 0"
+    );
+    let mut dto = conn
+        .query_row(&sql, params![user_id, project_id, email_id], map_linked_email_row)
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Project email link not found".to_string()))?;
+    if let Some(atts) = att_map.remove(&dto.email_id) {
+        if !atts.is_empty() {
+            dto.has_attachments = true;
+        }
+        dto.attachments = atts;
+    }
+    Ok(dto)
 }
 
 fn map_subtask_row(r: &Row<'_>) -> rusqlite::Result<ProjectSubtaskDto> {
@@ -659,7 +700,35 @@ pub(crate) fn fetch_skills_for_project_sync(
     user_id: &str,
     project_id: &str,
 ) -> rusqlite::Result<Vec<ProjectSkillDto>> {
-    let mut stmt = conn.prepare(
+    fetch_skills_query_sync(
+        conn,
+        "WHERE psk.user_id = ?1 AND psk.project_id = ?2
+         ORDER BY CASE psk.status WHEN 'active' THEN 0 WHEN 'suggested' THEN 1 ELSE 2 END,
+                  psk.created_at DESC",
+        params![user_id, project_id],
+    )
+}
+
+pub(crate) fn fetch_suggested_skills_for_review_queue_sync(
+    conn: &Connection,
+    user_id: &str,
+) -> rusqlite::Result<Vec<ProjectSkillDto>> {
+    fetch_skills_query_sync(
+        conn,
+        "WHERE psk.user_id = ?1
+           AND psk.review_status = 'needs_review'
+           AND (psk.project_id IS NULL OR (p.id IS NOT NULL AND p.status != 'archived'))
+         ORDER BY psk.created_at DESC",
+        params![user_id],
+    )
+}
+
+fn fetch_skills_query_sync<P: rusqlite::Params>(
+    conn: &Connection,
+    where_clause: &str,
+    bind: P,
+) -> rusqlite::Result<Vec<ProjectSkillDto>> {
+    let sql = format!(
         "SELECT psk.id, psk.user_id, psk.project_id, p.name, psk.name,
                 psk.description, psk.trigger_criteria, psk.action_type,
                 psk.target_role_hint, psk.action_instructions, psk.status,
@@ -668,11 +737,10 @@ pub(crate) fn fetch_skills_for_project_sync(
                 psk.created_at, psk.updated_at
          FROM project_skills psk
          LEFT JOIN projects p ON p.id = psk.project_id AND p.user_id = psk.user_id
-         WHERE psk.user_id = ?1 AND psk.project_id = ?2
-         ORDER BY CASE psk.status WHEN 'active' THEN 0 WHEN 'suggested' THEN 1 ELSE 2 END,
-                  psk.created_at DESC",
-    )?;
-    let rows = stmt.query_map(params![user_id, project_id], |r| {
+         {where_clause}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(bind, |r| {
         let act_s: String = r.get(7)?;
         let st_s: String = r.get(10)?;
         let rev_s: String = r.get(11)?;
@@ -705,62 +773,292 @@ pub(crate) fn fetch_skills_for_project_sync(
     Ok(out)
 }
 
+const PROPOSAL_SELECT: &str = "
+SELECT pp.id, pp.user_id, pp.project_id, p.name,
+       pp.subtask_id, ps.title, pp.skill_id, psk.name,
+       pp.trigger_email_id, e.subject, e.from_address, e.snippet,
+       pp.proposal_type, pp.title, pp.rationale, pp.confidence,
+       pp.payload_json, pp.status, pp.executed_ref,
+       pp.created_at, pp.updated_at
+FROM project_proposals pp
+JOIN projects p ON p.id = pp.project_id AND p.user_id = pp.user_id
+LEFT JOIN project_subtasks ps ON ps.id = pp.subtask_id AND ps.user_id = pp.user_id
+LEFT JOIN project_skills psk ON psk.id = pp.skill_id AND psk.user_id = pp.user_id
+LEFT JOIN emails e ON e.id = pp.trigger_email_id AND e.user_id = pp.user_id AND e.is_trashed = 0";
+
+fn map_proposal_row(r: &Row<'_>) -> rusqlite::Result<ProjectProposalDto> {
+    let ptype_s: String = r.get(12)?;
+    let status_s: String = r.get(17)?;
+    let raw_payload: String = r.get(16)?;
+    let payload = serde_json::from_str::<Value>(&raw_payload).unwrap_or_else(|_| json!({}));
+    Ok(ProjectProposalDto {
+        id: r.get(0)?,
+        user_id: r.get(1)?,
+        project_id: r.get(2)?,
+        project_name: r.get(3)?,
+        subtask_id: r.get(4)?,
+        subtask_title: r.get(5)?,
+        skill_id: r.get(6)?,
+        skill_name: r.get(7)?,
+        trigger_email_id: r.get(8)?,
+        trigger_email_subject: r.get(9)?,
+        trigger_email_from: r.get(10)?,
+        trigger_email_snippet: r.get(11)?,
+        proposal_type: parse_enum(&ptype_s, 12, "proposal type")?,
+        title: r.get(13)?,
+        rationale: r.get(14)?,
+        confidence: r.get(15)?,
+        payload,
+        status: parse_enum(&status_s, 17, "proposal status")?,
+        executed_ref: r.get(18)?,
+        created_at: r.get(19)?,
+        updated_at: r.get(20)?,
+    })
+}
+
+pub(crate) fn fetch_proposal_by_id_sync(
+    conn: &Connection,
+    user_id: &str,
+    proposal_id: &str,
+) -> AppResult<ProjectProposalDto> {
+    let sql = format!("{PROPOSAL_SELECT} WHERE pp.id = ?1 AND pp.user_id = ?2");
+    conn.query_row(&sql, params![proposal_id, user_id], map_proposal_row)
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Proposal not found".to_string()))
+}
+
 pub(crate) fn fetch_pending_proposals_for_project_sync(
     conn: &Connection,
     user_id: &str,
     project_id: &str,
 ) -> rusqlite::Result<Vec<ProjectProposalDto>> {
-    let mut stmt = conn.prepare(
-        "SELECT pp.id, pp.user_id, pp.project_id, p.name,
-                pp.subtask_id, ps.title, pp.skill_id, psk.name,
-                pp.trigger_email_id, e.subject, e.from_address, e.snippet,
-                pp.proposal_type, pp.title, pp.rationale, pp.confidence,
-                pp.payload_json, pp.status, pp.executed_ref,
-                pp.created_at, pp.updated_at
-         FROM project_proposals pp
-         JOIN projects p ON p.id = pp.project_id AND p.user_id = pp.user_id
-         LEFT JOIN project_subtasks ps ON ps.id = pp.subtask_id AND ps.user_id = pp.user_id
-         LEFT JOIN project_skills psk ON psk.id = pp.skill_id AND psk.user_id = pp.user_id
-         LEFT JOIN emails e ON e.id = pp.trigger_email_id AND e.user_id = pp.user_id AND e.is_trashed = 0
+    let sql = format!(
+        "{PROPOSAL_SELECT}
          WHERE pp.user_id = ?1
            AND pp.project_id = ?2
            AND pp.status IN ('needs_review', 'approved')
-         ORDER BY pp.created_at DESC",
-    )?;
-    let rows = stmt.query_map(params![user_id, project_id], |r| {
-        let ptype_s: String = r.get(12)?;
-        let status_s: String = r.get(17)?;
-        let raw_payload: String = r.get(16)?;
-        let payload = serde_json::from_str::<Value>(&raw_payload).unwrap_or_else(|_| json!({}));
-        Ok(ProjectProposalDto {
-            id: r.get(0)?,
-            user_id: r.get(1)?,
-            project_id: r.get(2)?,
-            project_name: r.get(3)?,
-            subtask_id: r.get(4)?,
-            subtask_title: r.get(5)?,
-            skill_id: r.get(6)?,
-            skill_name: r.get(7)?,
-            trigger_email_id: r.get(8)?,
-            trigger_email_subject: r.get(9)?,
-            trigger_email_from: r.get(10)?,
-            trigger_email_snippet: r.get(11)?,
-            proposal_type: parse_enum(&ptype_s, 12, "proposal type")?,
-            title: r.get(13)?,
-            rationale: r.get(14)?,
-            confidence: r.get(15)?,
-            payload,
-            status: parse_enum(&status_s, 17, "proposal status")?,
-            executed_ref: r.get(18)?,
-            created_at: r.get(19)?,
-            updated_at: r.get(20)?,
-        })
-    })?;
+         ORDER BY pp.created_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![user_id, project_id], map_proposal_row)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
     }
     Ok(out)
+}
+
+pub(crate) fn fetch_pending_proposals_for_review_queue_sync(
+    conn: &Connection,
+    user_id: &str,
+) -> rusqlite::Result<Vec<ProjectProposalDto>> {
+    let sql = format!(
+        "{PROPOSAL_SELECT}
+         WHERE pp.user_id = ?1
+           AND p.status != 'archived'
+           AND pp.status = 'needs_review'
+         ORDER BY CASE pp.proposal_type
+             WHEN 'draft_email' THEN 0
+             WHEN 'alert' THEN 1
+             WHEN 'skill_update' THEN 2
+             WHEN 'subtask_update' THEN 3
+             ELSE 4
+         END ASC, pp.created_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![user_id], map_proposal_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn fetch_suggested_projects_for_review_queue_sync(
+    conn: &Connection,
+    user_id: &str,
+    now: &str,
+) -> rusqlite::Result<Vec<ProjectSummaryDto>> {
+    let sql = format!(
+        "{PROJECT_SUMMARY_SELECT}
+         WHERE p.user_id = ?2 AND p.status != 'archived' AND p.review_status = 'needs_review'
+         ORDER BY p.confidence DESC, p.created_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![now, user_id], map_project_summary_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn fetch_suggested_subtasks_for_review_queue_sync(
+    conn: &Connection,
+    user_id: &str,
+) -> rusqlite::Result<Vec<ProjectSubtaskDto>> {
+    let mut stmt = conn.prepare(
+        "SELECT ps.id, ps.project_id, ps.user_id, p.name, ps.title,
+                ps.kind, ps.status, ps.review_status, ps.priority,
+                ps.deadline_at, ps.living_summary, ps.next_step, ps.confidence,
+                ps.ai_rationale, ps.sort_order, ps.created_by, ps.last_activity_at,
+                ps.completed_at, ps.created_at, ps.updated_at
+         FROM project_subtasks ps
+         JOIN projects p ON p.id = ps.project_id AND p.user_id = ps.user_id
+         WHERE ps.user_id = ?1
+           AND p.status != 'archived'
+           AND ps.status != 'archived'
+           AND ps.review_status = 'needs_review'
+         ORDER BY ps.confidence DESC, ps.created_at DESC",
+    )?;
+    let rows = stmt.query_map(params![user_id], map_subtask_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let mut dto = row?;
+        let email_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM project_email_links pel
+             JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
+             WHERE pel.user_id = ?1 AND pel.project_id = ?2 AND pel.subtask_id = ?3
+               AND pel.review_status != 'rejected' AND e.is_trashed = 0",
+            params![user_id, dto.project_id, dto.id],
+            |r| r.get(0),
+        )?;
+        dto.email_count = email_count;
+        out.push(dto);
+    }
+    Ok(out)
+}
+
+pub(crate) fn fetch_pending_stakeholders_for_review_queue_sync(
+    conn: &Connection,
+    user_id: &str,
+) -> rusqlite::Result<Vec<ProjectStakeholderDto>> {
+    let mut stmt = conn.prepare(
+        "SELECT pst.id, pst.user_id, pst.project_id, p.name, pst.email_address,
+                pst.display_name, pst.organization, pst.role_label, pst.notes,
+                pst.reference_thread_id, et.subject, pst.review_status, pst.source,
+                pst.confidence, pst.last_seen_at, pst.created_at, pst.updated_at
+         FROM project_stakeholders pst
+         JOIN projects p ON p.id = pst.project_id AND p.user_id = pst.user_id
+         LEFT JOIN email_threads et ON et.id = pst.reference_thread_id AND et.user_id = pst.user_id
+         WHERE pst.user_id = ?1 AND p.status != 'archived' AND pst.review_status = 'needs_review'
+         ORDER BY pst.confidence DESC, pst.last_seen_at DESC",
+    )?;
+    let rows = stmt.query_map(params![user_id], map_stakeholder_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(crate) struct RoutingCues {
+    pub senders: Vec<String>,
+    pub domains: Vec<String>,
+    pub subject_phrases: Vec<String>,
+    pub keywords: Vec<String>,
+    pub primary_sender: Option<String>,
+    pub cleaned_subject: String,
+}
+
+fn push_keywords_from_text(
+    raw: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+    max_len: usize,
+) {
+    const STOPWORDS: &[&str] = &[
+        "the", "and", "for", "with", "from", "this", "that", "your", "our", "are", "was", "were",
+        "has", "have", "had", "not", "but", "you", "all", "can", "will", "about", "into", "over",
+        "under", "per", "via", "new", "msg", "mail", "email", "fwd", "ile", "bir", "icin", "olan",
+        "gibi", "daha",
+    ];
+    for tok in raw.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_') {
+        if out.len() >= max_len {
+            break;
+        }
+        let low = tok
+            .trim_matches(|c: char| c == '-' || c == '_')
+            .to_lowercase();
+        if low.chars().count() < 3 || STOPWORDS.contains(&low.as_str()) {
+            continue;
+        }
+        if seen.insert(low.clone()) {
+            out.push(low);
+        }
+    }
+}
+
+pub(crate) fn extract_routing_cues(
+    emails: &[(&str, &str)],
+    extra_title: Option<&str>,
+) -> RoutingCues {
+    let mut seen_senders = HashSet::new();
+    let mut seen_domains = HashSet::new();
+    let mut seen_phrases = HashSet::new();
+    let mut seen_keywords = HashSet::new();
+
+    let mut senders = Vec::new();
+    let mut domains = Vec::new();
+    let mut subject_phrases = Vec::new();
+    let mut keywords = Vec::new();
+    let mut first_cleaned_subject = String::new();
+
+    for (from_raw, subj_raw) in emails {
+        let trimmed_from = from_raw.trim();
+        let addr = if let (Some(l), Some(r)) = (trimmed_from.rfind('<'), trimmed_from.rfind('>')) {
+            if l < r {
+                trimmed_from[l + 1..r].trim().to_ascii_lowercase()
+            } else {
+                trimmed_from.to_ascii_lowercase()
+            }
+        } else {
+            trimmed_from.to_ascii_lowercase()
+        };
+        if !addr.is_empty() && addr.contains('@') && !addr.chars().any(char::is_whitespace) {
+            if seen_senders.insert(addr.clone()) {
+                senders.push(addr.clone());
+            }
+            if let Some((_, dom)) = addr.split_once('@') {
+                let dom_clean = dom.trim().to_string();
+                if !dom_clean.is_empty() && seen_domains.insert(dom_clean.clone()) {
+                    domains.push(dom_clean);
+                }
+            }
+        }
+
+        let cleaned = normalize_subject_for_thread(subj_raw);
+        if first_cleaned_subject.is_empty() && !cleaned.is_empty() {
+            first_cleaned_subject = cleaned.clone();
+        }
+        if !cleaned.is_empty() {
+            let phrase_low = truncate_utf8_safe(&cleaned, 120).to_lowercase();
+            if seen_phrases.insert(phrase_low.clone()) {
+                subject_phrases.push(phrase_low.clone());
+            }
+            if seen_keywords.insert(phrase_low.clone()) {
+                keywords.push(phrase_low);
+            }
+            push_keywords_from_text(&cleaned, &mut seen_keywords, &mut keywords, 24);
+        }
+    }
+
+    if let Some(title) = extra_title {
+        let cleaned_title = title.trim();
+        if !cleaned_title.is_empty() {
+            push_keywords_from_text(cleaned_title, &mut seen_keywords, &mut keywords, 24);
+        }
+    }
+
+    let primary_sender = senders.first().cloned();
+    RoutingCues {
+        senders,
+        domains,
+        subject_phrases,
+        keywords,
+        primary_sender,
+        cleaned_subject: first_cleaned_subject,
+    }
 }
 
 pub(crate) fn current_ts() -> String {

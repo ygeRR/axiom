@@ -11,6 +11,7 @@ pub mod contacts;
 pub mod emails;
 pub mod i18n;
 pub mod my_day;
+pub mod projects;
 pub mod providers;
 pub mod reports;
 pub mod rules;
@@ -86,6 +87,7 @@ pub fn build_app_router(state: AppState) -> Router {
         .nest("/templates", templates::router())
         .nest("/actions", actions::router())
         .nest("/my-day", my_day::router())
+        .nest("/projects", projects::router())
         .nest("/channels", channels::router())
         .nest("/stats", stats::router())
         .nest("/chat", chat::router())

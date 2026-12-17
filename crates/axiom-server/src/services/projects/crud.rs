@@ -1,24 +1,31 @@
 use super::{
-    count_needs_review_sync, current_ts, ensure_project_owned, fetch_linked_email_by_id_sync,
-    fetch_linked_emails_sync, fetch_memory_fact_by_id_sync, fetch_memory_facts_for_project_sync,
-    fetch_open_action_counts_by_subtask_sync, fetch_pending_proposals_for_project_sync,
-    fetch_project_summary_sync, fetch_skills_for_project_sync, fetch_stakeholder_by_id_sync,
+    count_needs_review_sync, current_ts, ensure_project_owned, extract_routing_cues,
+    fetch_linked_email_by_id_sync, fetch_linked_emails_sync, fetch_memory_fact_by_id_sync,
+    fetch_memory_facts_for_project_sync, fetch_open_action_counts_by_subtask_sync,
+    fetch_pending_links_for_review_queue_sync, fetch_pending_proposals_for_project_sync,
+    fetch_pending_proposals_for_review_queue_sync,
+    fetch_pending_stakeholders_for_review_queue_sync, fetch_project_summary_sync,
+    fetch_proposal_by_id_sync, fetch_skills_for_project_sync, fetch_stakeholder_by_id_sync,
     fetch_stakeholders_for_project_sync, fetch_subtask_by_id_sync, fetch_subtasks_for_project_sync,
+    fetch_suggested_projects_for_review_queue_sync,
+    fetch_suggested_skills_for_review_queue_sync, fetch_suggested_subtasks_for_review_queue_sync,
     insert_memory_fact_sync, map_project_summary_row, normalize_email_address,
-    NewMemoryFactParams, ProjectService, PROJECT_SUMMARY_SELECT,
+    NewMemoryFactParams, ProjectService, RoutingCues, PROJECT_SUMMARY_SELECT,
 };
 use crate::error::{AppError, AppResult};
 use axiom_shared::projects::{
-    CreateMemoryFactRequest, CreateProjectRequest, CreateSubtaskRequest, ManualLinkEmailRequest,
-    MemoryFactType, ProjectDetailDto, ProjectLinkedEmailDto, ProjectMemoryFactDto,
-    ProjectStakeholderDto, ProjectStatus, ProjectSubtaskDto, ProjectSummaryDto, SubtaskKind,
-    SubtaskStatus, UpdateMemoryFactRequest, UpdateProjectRequest, UpdateSubtaskRequest,
-    UpsertStakeholderRequest,
+    BulkApproveResponse, BulkApproveReviewRequest, CreateMemoryFactRequest, CreateProjectRequest,
+    CreateSubtaskRequest, ManualLinkEmailRequest, MemoryFactType, ProjectBriefUpdateProposalPayload,
+    ProjectDetailDto, ProjectLinkedEmailDto, ProjectMemoryFactDto, ProjectProposalDto,
+    ProjectReviewQueueDto, ProjectStakeholderDto, ProjectStatus, ProjectSubtaskDto,
+    ProjectSummaryDto, ProposalM1Action, ProposalStatus, ProposalType, ReviewDecisionAction,
+    ReviewLinkAction, ReviewLinkRequest, SubtaskKind, SubtaskStatus, SubtaskUpdateProposalPayload,
+    UpdateMemoryFactRequest, UpdateProjectRequest, UpdateSubtaskRequest, UpsertStakeholderRequest,
 };
 use axiom_shared::Priority;
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use serde_json::json;
-use std::collections::HashMap;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -1626,6 +1633,7 @@ impl ProjectService {
                         }
                     }
                 };
+                let was_needs_review = old_rev == "needs_review";
                 let next_rev = match req.approve {
                     Some(true) => "approved".to_string(),
                     Some(false) => "needs_review".to_string(),
@@ -1651,6 +1659,29 @@ impl ProjectService {
                         uid,
                     ],
                 )?;
+
+                if was_needs_review && next_rev == "approved" && !next_role.trim().is_empty() {
+                    let summary_txt = format!("{next_email} = {next_role}");
+                    let structured = json!({
+                        "senders": [next_email],
+                        "roleLabel": next_role,
+                        "kind": "stakeholder_approve",
+                    });
+                    insert_memory_fact_sync(
+                        &tx,
+                        NewMemoryFactParams {
+                            user_id: &uid,
+                            project_id: Some(&project_id),
+                            subtask_id: None,
+                            fact_type: MemoryFactType::StakeholderRule,
+                            pattern_summary: &summary_txt,
+                            structured_json: &structured,
+                            weight: 1.0,
+                            created_from: "review_approve",
+                            ts: &ts,
+                        },
+                    )?;
+                }
 
                 let out = fetch_stakeholder_by_id_sync(&tx, &uid, &st_id)?;
                 tx.commit()?;
@@ -1879,4 +1910,1537 @@ impl ProjectService {
         self.db_app(move |conn| Ok(count_needs_review_sync(conn, &uid)?))
             .await
     }
+
+    pub async fn review_email_link(
+        &self,
+        user_id: &str,
+        link_id: &str,
+        req: ReviewLinkRequest,
+    ) -> AppResult<()> {
+        let uid = user_id.to_string();
+        let lid = link_id.to_string();
+        let ts = current_ts();
+
+        let affected_project_id = self
+            .db_app(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let pid = match req.action {
+                    ReviewLinkAction::Approve => approve_email_link_sync(&tx, &uid, &lid, &ts)?,
+                    ReviewLinkAction::Move => move_email_link_sync(
+                        &tx,
+                        &uid,
+                        &lid,
+                        req.target_project_id.as_deref(),
+                        req.target_subtask_id.as_deref(),
+                        &ts,
+                    )?,
+                    ReviewLinkAction::Reject => reject_email_link_sync(&tx, &uid, &lid, &ts)?,
+                };
+                tx.commit()?;
+                Ok(pid)
+            })
+            .await?;
+
+        self.emit_project_updated(user_id, Some(&affected_project_id))
+            .await;
+        Ok(())
+    }
+
+    pub async fn review_project(
+        &self,
+        user_id: &str,
+        project_id: &str,
+        action: ReviewDecisionAction,
+    ) -> AppResult<()> {
+        let uid = user_id.to_string();
+        let pid = project_id.to_string();
+        let ts = current_ts();
+
+        self.db_app(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            match action {
+                ReviewDecisionAction::Approve => approve_project_sync(&tx, &uid, &pid, &ts)?,
+                ReviewDecisionAction::Reject => reject_project_sync(&tx, &uid, &pid, &ts)?,
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+
+        self.emit_project_updated(user_id, Some(project_id)).await;
+        Ok(())
+    }
+
+    pub async fn review_subtask(
+        &self,
+        user_id: &str,
+        project_id: &str,
+        subtask_id: &str,
+        action: ReviewDecisionAction,
+    ) -> AppResult<()> {
+        let uid = user_id.to_string();
+        let pid = project_id.to_string();
+        let sid = subtask_id.to_string();
+        let ts = current_ts();
+
+        self.db_app(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            match action {
+                ReviewDecisionAction::Approve => {
+                    approve_subtask_sync(&tx, &uid, &pid, &sid, &ts)?
+                }
+                ReviewDecisionAction::Reject => reject_subtask_sync(&tx, &uid, &pid, &sid, &ts)?,
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+
+        self.emit_project_updated(user_id, Some(project_id)).await;
+        Ok(())
+    }
+
+    pub async fn apply_m1_proposal(
+        &self,
+        user_id: &str,
+        proposal_id: &str,
+        action: ProposalM1Action,
+    ) -> AppResult<ProjectProposalDto> {
+        let uid = user_id.to_string();
+        let prop_id = proposal_id.to_string();
+        let ts = current_ts();
+
+        let dto = self
+            .db_app(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let out = apply_m1_proposal_sync(&tx, &uid, &prop_id, action, &ts)?;
+                tx.commit()?;
+                Ok(out)
+            })
+            .await?;
+
+        self.emit_project_updated(user_id, Some(&dto.project_id))
+            .await;
+        Ok(dto)
+    }
+
+    pub async fn get_review_queue(&self, user_id: &str) -> AppResult<ProjectReviewQueueDto> {
+        let uid = user_id.to_string();
+        let now = current_ts();
+        self.db_app(move |conn| {
+            let proposals = fetch_pending_proposals_for_review_queue_sync(conn, &uid)?;
+            let suggested_projects =
+                fetch_suggested_projects_for_review_queue_sync(conn, &uid, &now)?;
+            let suggested_subtasks = fetch_suggested_subtasks_for_review_queue_sync(conn, &uid)?;
+            let pending_links = fetch_pending_links_for_review_queue_sync(conn, &uid)?;
+            let pending_stakeholders =
+                fetch_pending_stakeholders_for_review_queue_sync(conn, &uid)?;
+            let suggested_skills = fetch_suggested_skills_for_review_queue_sync(conn, &uid)?;
+
+            let total_count = (proposals.len()
+                + suggested_projects.len()
+                + suggested_subtasks.len()
+                + pending_links.len()
+                + pending_stakeholders.len()
+                + suggested_skills.len()) as i64;
+
+            Ok(ProjectReviewQueueDto {
+                total_count,
+                proposals,
+                suggested_projects,
+                suggested_subtasks,
+                pending_links,
+                pending_stakeholders,
+                suggested_skills,
+            })
+        })
+        .await
+    }
+
+    pub async fn bulk_approve_review_queue(
+        &self,
+        user_id: &str,
+        req: BulkApproveReviewRequest,
+    ) -> AppResult<BulkApproveResponse> {
+        if let Some(min_c) = req.min_confidence {
+            if !min_c.is_finite() || !(0.0..=1.0).contains(&min_c) {
+                return Err(AppError::BadRequest(
+                    "minConfidence must be between 0.0 and 1.0".to_string(),
+                ));
+            }
+        }
+
+        let has_explicit_ids = !req.project_ids.is_empty()
+            || !req.subtask_ids.is_empty()
+            || !req.link_ids.is_empty()
+            || !req.stakeholder_ids.is_empty()
+            || !req.skill_ids.is_empty()
+            || !req.proposal_ids.is_empty();
+
+        if !has_explicit_ids && req.min_confidence.is_none() {
+            return Err(AppError::BadRequest(
+                "Provide minConfidence or explicit item IDs to bulk approve".to_string(),
+            ));
+        }
+
+        let uid = user_id.to_string();
+        let ts = current_ts();
+
+        let res = self
+            .db_app(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut out = if has_explicit_ids {
+                    bulk_approve_explicit_sync(&tx, &uid, &req, &ts)?
+                } else {
+                    bulk_approve_threshold_sync(&tx, &uid, req.min_confidence.unwrap_or(1.0), &ts)?
+                };
+                out.total_approved = out.approved_projects
+                    + out.approved_subtasks
+                    + out.approved_links
+                    + out.approved_stakeholders
+                    + out.approved_skills
+                    + out.applied_proposals;
+
+                tx.commit()?;
+                Ok(out)
+            })
+            .await?;
+
+        self.emit_project_updated(user_id, None).await;
+        Ok(res)
+    }
+}
+
+fn bulk_approve_explicit_sync(
+    tx: &Connection,
+    uid: &str,
+    req: &BulkApproveReviewRequest,
+    ts: &str,
+) -> AppResult<BulkApproveResponse> {
+    let mut out = BulkApproveResponse::default();
+    let min_conf = req.min_confidence;
+
+    for pid in dedup_non_empty(&req.project_ids) {
+        let conf_opt: Option<f64> = tx
+            .query_row(
+                "SELECT confidence FROM projects
+                 WHERE id = ?1 AND user_id = ?2
+                   AND status != 'archived' AND review_status = 'needs_review'",
+                params![pid, uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(c) = conf_opt {
+            if min_conf.is_none_or(|m| c >= m) {
+                approve_project_sync(tx, uid, &pid, ts)?;
+                out.approved_projects += 1;
+            }
+        }
+    }
+
+    for sid in dedup_non_empty(&req.subtask_ids) {
+        let row: Option<(String, f64)> = tx
+            .query_row(
+                "SELECT ps.project_id, ps.confidence
+                 FROM project_subtasks ps
+                 JOIN projects p ON p.id = ps.project_id AND p.user_id = ps.user_id
+                 WHERE ps.id = ?1 AND ps.user_id = ?2
+                   AND p.status != 'archived' AND ps.status != 'archived'
+                   AND ps.review_status = 'needs_review'",
+                params![sid, uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((pid, c)) = row {
+            if min_conf.is_none_or(|m| c >= m) {
+                approve_subtask_sync(tx, uid, &pid, &sid, ts)?;
+                out.approved_subtasks += 1;
+            }
+        }
+    }
+
+    for lid in dedup_non_empty(&req.link_ids) {
+        let conf_opt: Option<f64> = tx
+            .query_row(
+                "SELECT pel.confidence
+                 FROM project_email_links pel
+                 JOIN projects p ON p.id = pel.project_id AND p.user_id = pel.user_id
+                 JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
+                 WHERE pel.id = ?1 AND pel.user_id = ?2
+                   AND p.status != 'archived' AND e.is_trashed = 0
+                   AND pel.review_status = 'needs_review'",
+                params![lid, uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(c) = conf_opt {
+            if min_conf.is_none_or(|m| c >= m) {
+                approve_email_link_sync(tx, uid, &lid, ts)?;
+                out.approved_links += 1;
+            }
+        }
+    }
+
+    for stid in dedup_non_empty(&req.stakeholder_ids) {
+        let conf_opt: Option<f64> = tx
+            .query_row(
+                "SELECT pst.confidence
+                 FROM project_stakeholders pst
+                 JOIN projects p ON p.id = pst.project_id AND p.user_id = pst.user_id
+                 WHERE pst.id = ?1 AND pst.user_id = ?2
+                   AND p.status != 'archived' AND pst.review_status = 'needs_review'",
+                params![stid, uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(c) = conf_opt {
+            if min_conf.is_none_or(|m| c >= m) {
+                approve_stakeholder_sync(tx, uid, &stid, ts)?;
+                out.approved_stakeholders += 1;
+            }
+        }
+    }
+
+    for skid in dedup_non_empty(&req.skill_ids) {
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM project_skills psk
+                 LEFT JOIN projects p ON p.id = psk.project_id AND p.user_id = psk.user_id
+                 WHERE psk.id = ?1 AND psk.user_id = ?2
+                   AND psk.review_status = 'needs_review'
+                   AND (psk.project_id IS NULL OR (p.id IS NOT NULL AND p.status != 'archived'))",
+                params![skid, uid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            approve_skill_sync(tx, uid, &skid, ts)?;
+            out.approved_skills += 1;
+        }
+    }
+
+    for prop_id in dedup_non_empty(&req.proposal_ids) {
+        let row: Option<(String, f64)> = tx
+            .query_row(
+                "SELECT pp.status, pp.confidence
+                 FROM project_proposals pp
+                 JOIN projects p ON p.id = pp.project_id AND p.user_id = pp.user_id
+                 WHERE pp.id = ?1 AND pp.user_id = ?2 AND p.status != 'archived'",
+                params![prop_id, uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((status, c)) = row {
+            if (status == "needs_review" || status == "approved")
+                && min_conf.is_none_or(|m| c >= m)
+            {
+                apply_m1_proposal_sync(tx, uid, &prop_id, ProposalM1Action::Apply, ts)?;
+                out.applied_proposals += 1;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn bulk_approve_threshold_sync(
+    tx: &Connection,
+    uid: &str,
+    threshold: f64,
+    ts: &str,
+) -> AppResult<BulkApproveResponse> {
+    let mut out = BulkApproveResponse::default();
+
+    let proj_ids = collect_ids_f64(
+        tx,
+        "SELECT id FROM projects
+         WHERE user_id = ?1 AND status != 'archived'
+           AND review_status = 'needs_review' AND confidence >= ?2",
+        params![uid, threshold],
+    )?;
+    for pid in proj_ids {
+        approve_project_sync(tx, uid, &pid, ts)?;
+        out.approved_projects += 1;
+    }
+
+    let sub_rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT ps.project_id, ps.id
+             FROM project_subtasks ps
+             JOIN projects p ON p.id = ps.project_id AND p.user_id = ps.user_id
+             WHERE ps.user_id = ?1 AND p.status != 'archived'
+               AND ps.status != 'archived' AND ps.review_status = 'needs_review'
+               AND ps.confidence >= ?2",
+        )?;
+        let rows = stmt.query_map(params![uid, threshold], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut v = Vec::new();
+        for r in rows {
+            v.push(r?);
+        }
+        v
+    };
+    for (pid, sid) in sub_rows {
+        approve_subtask_sync(tx, uid, &pid, &sid, ts)?;
+        out.approved_subtasks += 1;
+    }
+
+    let link_ids = collect_ids_f64(
+        tx,
+        "SELECT pel.id
+         FROM project_email_links pel
+         JOIN projects p ON p.id = pel.project_id AND p.user_id = pel.user_id
+         JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
+         WHERE pel.user_id = ?1 AND p.status != 'archived' AND e.is_trashed = 0
+           AND pel.review_status = 'needs_review' AND pel.confidence >= ?2",
+        params![uid, threshold],
+    )?;
+    for lid in link_ids {
+        approve_email_link_sync(tx, uid, &lid, ts)?;
+        out.approved_links += 1;
+    }
+
+    let stakeholder_ids = collect_ids_f64(
+        tx,
+        "SELECT pst.id
+         FROM project_stakeholders pst
+         JOIN projects p ON p.id = pst.project_id AND p.user_id = pst.user_id
+         WHERE pst.user_id = ?1 AND p.status != 'archived'
+           AND pst.review_status = 'needs_review' AND pst.confidence >= ?2",
+        params![uid, threshold],
+    )?;
+    for stid in stakeholder_ids {
+        approve_stakeholder_sync(tx, uid, &stid, ts)?;
+        out.approved_stakeholders += 1;
+    }
+
+    let prop_ids = collect_ids_f64(
+        tx,
+        "SELECT pp.id
+         FROM project_proposals pp
+         JOIN projects p ON p.id = pp.project_id AND p.user_id = pp.user_id
+         WHERE pp.user_id = ?1 AND p.status != 'archived'
+           AND pp.status = 'needs_review'
+           AND pp.proposal_type IN ('subtask_update', 'project_brief_update')
+           AND pp.confidence >= ?2",
+        params![uid, threshold],
+    )?;
+    for prop_id in prop_ids {
+        apply_m1_proposal_sync(tx, uid, &prop_id, ProposalM1Action::Apply, ts)?;
+        out.applied_proposals += 1;
+    }
+
+    Ok(out)
+}
+
+fn dedup_non_empty(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn collect_ids_f64<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    bind: P,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(bind, |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn routing_cues_json(cues: &RoutingCues, mut extra: Value) -> Value {
+    if let Some(obj) = extra.as_object_mut() {
+        obj.insert("senders".to_string(), json!(cues.senders));
+        obj.insert("domains".to_string(), json!(cues.domains));
+        obj.insert("subjectPhrases".to_string(), json!(cues.subject_phrases));
+        obj.insert("keywords".to_string(), json!(cues.keywords));
+    }
+    extra
+}
+
+fn format_routing_subject_suffix(cues: &RoutingCues) -> String {
+    if cues.cleaned_subject.is_empty() {
+        String::new()
+    } else {
+        format!(" about \"{}\"", cues.cleaned_subject)
+    }
+}
+
+fn approve_email_link_sync(
+    conn: &Connection,
+    user_id: &str,
+    link_id: &str,
+    ts: &str,
+) -> AppResult<String> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        i64,
+    )> = conn
+        .query_row(
+            "SELECT pel.project_id, pel.subtask_id, pel.email_id, pel.thread_id,
+                    p.name, ps.title, e.from_address, e.subject, e.is_trashed
+             FROM project_email_links pel
+             JOIN projects p ON p.id = pel.project_id AND p.user_id = pel.user_id
+             LEFT JOIN project_subtasks ps ON ps.id = pel.subtask_id AND ps.user_id = pel.user_id
+             JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
+             WHERE pel.id = ?1 AND pel.user_id = ?2",
+            params![link_id, user_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        proj_id,
+        sub_id,
+        email_id,
+        thread_id,
+        proj_name,
+        sub_title,
+        from_address,
+        subject,
+        is_trashed,
+    )) = row
+    else {
+        return Err(AppError::NotFound("Email link not found".to_string()));
+    };
+
+    if is_trashed != 0 {
+        return Err(AppError::BadRequest(
+            "Cannot approve link for a trashed email".to_string(),
+        ));
+    }
+
+    conn.execute(
+        "UPDATE project_email_links
+         SET review_status = 'approved', updated_at = ?1
+         WHERE id = ?2 AND user_id = ?3",
+        params![ts, link_id, user_id],
+    )?;
+
+    conn.execute(
+        "UPDATE projects SET last_activity_at = ?1, updated_at = ?1
+         WHERE id = ?2 AND user_id = ?3",
+        params![ts, proj_id, user_id],
+    )?;
+    if let Some(ref sid) = sub_id {
+        conn.execute(
+            "UPDATE project_subtasks SET last_activity_at = ?1, updated_at = ?1
+             WHERE id = ?2 AND project_id = ?3 AND user_id = ?4",
+            params![ts, sid, proj_id, user_id],
+        )?;
+    }
+
+    let cues = extract_routing_cues(&[(&from_address, &subject)], None);
+    let sender_label = cues.primary_sender.as_deref().unwrap_or("unknown sender");
+    let target_label = match sub_title {
+        Some(ref st) if !st.trim().is_empty() => format!("{proj_name} › {st}"),
+        _ => proj_name.clone(),
+    };
+    let summary_txt = format!(
+        "Emails from {sender_label}{} belong to \"{target_label}\"",
+        format_routing_subject_suffix(&cues)
+    );
+    let structured = routing_cues_json(
+        &cues,
+        json!({
+            "emailId": email_id,
+            "threadId": thread_id,
+            "kind": "link_approve",
+        }),
+    );
+
+    insert_memory_fact_sync(
+        conn,
+        NewMemoryFactParams {
+            user_id,
+            project_id: Some(&proj_id),
+            subtask_id: sub_id.as_deref(),
+            fact_type: MemoryFactType::RoutingPositive,
+            pattern_summary: &summary_txt,
+            structured_json: &structured,
+            weight: 1.0,
+            created_from: "review_approve",
+            ts,
+        },
+    )?;
+
+    Ok(proj_id)
+}
+
+fn move_email_link_sync(
+    conn: &Connection,
+    user_id: &str,
+    link_id: &str,
+    target_project_id_raw: Option<&str>,
+    target_subtask_id_raw: Option<&str>,
+    ts: &str,
+) -> AppResult<String> {
+    let target_pid = target_project_id_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("targetProjectId is required for move action".to_string()))?
+        .to_string();
+
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+    )> = conn
+        .query_row(
+            "SELECT pel.project_id, pel.subtask_id, pel.email_id, pel.thread_id,
+                    pel.rationale, p.name, e.from_address, e.subject, e.is_trashed
+             FROM project_email_links pel
+             JOIN projects p ON p.id = pel.project_id AND p.user_id = pel.user_id
+             JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
+             WHERE pel.id = ?1 AND pel.user_id = ?2",
+            params![link_id, user_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        old_proj_id,
+        old_sub_id,
+        email_id,
+        thread_id,
+        old_rationale,
+        old_proj_name,
+        from_address,
+        subject,
+        is_trashed,
+    )) = row
+    else {
+        return Err(AppError::NotFound("Email link not found".to_string()));
+    };
+
+    if is_trashed != 0 {
+        return Err(AppError::BadRequest(
+            "Cannot move link for a trashed email".to_string(),
+        ));
+    }
+
+    let (target_proj_name, target_proj_status, _) =
+        ensure_project_owned(conn, user_id, &target_pid)?;
+    if target_proj_status == "archived" {
+        return Err(AppError::BadRequest(
+            "Cannot move link into an archived project".to_string(),
+        ));
+    }
+
+    let target_sid = target_subtask_id_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let target_sub_title: Option<String> = if let Some(ref sid) = target_sid {
+        let sub_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT title, status FROM project_subtasks
+                 WHERE id = ?1 AND project_id = ?2 AND user_id = ?3",
+                params![sid, target_pid, user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((title, st)) = sub_row else {
+            return Err(AppError::NotFound("Target subtask not found".to_string()));
+        };
+        if st == "archived" {
+            return Err(AppError::BadRequest(
+                "Cannot move link into an archived subtask".to_string(),
+            ));
+        }
+        Some(title)
+    } else {
+        None
+    };
+
+    let cues = extract_routing_cues(&[(&from_address, &subject)], None);
+    let sender_label = cues.primary_sender.as_deref().unwrap_or("unknown sender");
+    let subj_suffix = format_routing_subject_suffix(&cues);
+    let target_label = match target_sub_title {
+        Some(ref st) if !st.trim().is_empty() => format!("{target_proj_name} › {st}"),
+        _ => target_proj_name.clone(),
+    };
+
+    if target_pid == old_proj_id {
+        // Moving within the same project updates subtask_id cleanly without violating UNIQUE(user_id, project_id, email_id).
+        conn.execute(
+            "UPDATE project_email_links
+             SET subtask_id = ?1, link_source = 'user', review_status = 'approved',
+                 confidence = 1.0, updated_at = ?2
+             WHERE id = ?3 AND user_id = ?4",
+            params![target_sid, ts, link_id, user_id],
+        )?;
+
+        conn.execute(
+            "UPDATE projects SET last_activity_at = ?1, updated_at = ?1
+             WHERE id = ?2 AND user_id = ?3",
+            params![ts, target_pid, user_id],
+        )?;
+        if let Some(ref sid) = target_sid {
+            conn.execute(
+                "UPDATE project_subtasks SET last_activity_at = ?1, updated_at = ?1
+                 WHERE id = ?2 AND project_id = ?3 AND user_id = ?4",
+                params![ts, sid, target_pid, user_id],
+            )?;
+        }
+
+        let summary_pos = format!(
+            "Emails from {sender_label}{subj_suffix} belong to \"{target_label}\""
+        );
+        let structured_pos = routing_cues_json(
+            &cues,
+            json!({
+                "emailId": email_id,
+                "threadId": thread_id,
+                "previousSubtaskId": old_sub_id,
+                "kind": "link_move_subtask",
+            }),
+        );
+        insert_memory_fact_sync(
+            conn,
+            NewMemoryFactParams {
+                user_id,
+                project_id: Some(&target_pid),
+                subtask_id: target_sid.as_deref(),
+                fact_type: MemoryFactType::RoutingPositive,
+                pattern_summary: &summary_pos,
+                structured_json: &structured_pos,
+                weight: 1.0,
+                created_from: "review_move",
+                ts,
+            },
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE project_email_links
+             SET review_status = 'rejected', updated_at = ?1
+             WHERE id = ?2 AND user_id = ?3",
+            params![ts, link_id, user_id],
+        )?;
+
+        let new_link_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO project_email_links (
+                id, user_id, project_id, subtask_id, email_id, thread_id,
+                link_source, review_status, confidence, rationale, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'user', 'approved', 1.0, ?7, ?8, ?8)
+             ON CONFLICT(user_id, project_id, email_id) DO UPDATE SET
+                subtask_id = excluded.subtask_id,
+                link_source = 'user',
+                review_status = 'approved',
+                confidence = 1.0,
+                updated_at = excluded.updated_at",
+            params![
+                new_link_id,
+                user_id,
+                target_pid,
+                target_sid,
+                email_id,
+                thread_id,
+                old_rationale,
+                ts,
+            ],
+        )?;
+
+        conn.execute(
+            "UPDATE projects SET last_activity_at = ?1, updated_at = ?1
+             WHERE id = ?2 AND user_id = ?3",
+            params![ts, target_pid, user_id],
+        )?;
+        if let Some(ref sid) = target_sid {
+            conn.execute(
+                "UPDATE project_subtasks SET last_activity_at = ?1, updated_at = ?1
+                 WHERE id = ?2 AND project_id = ?3 AND user_id = ?4",
+                params![ts, sid, target_pid, user_id],
+            )?;
+        }
+
+        let summary_neg = format!(
+            "Emails from {sender_label}{subj_suffix} do not belong to \"{old_proj_name}\" (moved to \"{target_label}\")"
+        );
+        let structured_neg = routing_cues_json(
+            &cues,
+            json!({
+                "emailId": email_id,
+                "threadId": thread_id,
+                "movedToProjectId": target_pid,
+                "kind": "link_move_out",
+            }),
+        );
+        insert_memory_fact_sync(
+            conn,
+            NewMemoryFactParams {
+                user_id,
+                project_id: Some(&old_proj_id),
+                subtask_id: old_sub_id.as_deref(),
+                fact_type: MemoryFactType::RoutingNegative,
+                pattern_summary: &summary_neg,
+                structured_json: &structured_neg,
+                weight: 1.0,
+                created_from: "review_move",
+                ts,
+            },
+        )?;
+
+        let summary_pos = format!(
+            "Emails from {sender_label}{subj_suffix} belong to \"{target_label}\""
+        );
+        let structured_pos = routing_cues_json(
+            &cues,
+            json!({
+                "emailId": email_id,
+                "threadId": thread_id,
+                "movedFromProjectId": old_proj_id,
+                "kind": "link_move_in",
+            }),
+        );
+        insert_memory_fact_sync(
+            conn,
+            NewMemoryFactParams {
+                user_id,
+                project_id: Some(&target_pid),
+                subtask_id: target_sid.as_deref(),
+                fact_type: MemoryFactType::RoutingPositive,
+                pattern_summary: &summary_pos,
+                structured_json: &structured_pos,
+                weight: 1.0,
+                created_from: "review_move",
+                ts,
+            },
+        )?;
+    }
+
+    Ok(target_pid)
+}
+
+fn reject_email_link_sync(
+    conn: &Connection,
+    user_id: &str,
+    link_id: &str,
+    ts: &str,
+) -> AppResult<String> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, Option<String>, String, String, String, String, String)> = conn
+        .query_row(
+            "SELECT pel.project_id, pel.subtask_id, pel.email_id, pel.thread_id,
+                    p.name, e.from_address, e.subject
+             FROM project_email_links pel
+             JOIN projects p ON p.id = pel.project_id AND p.user_id = pel.user_id
+             JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
+             WHERE pel.id = ?1 AND pel.user_id = ?2",
+            params![link_id, user_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((proj_id, sub_id, email_id, thread_id, proj_name, from_address, subject)) = row
+    else {
+        return Err(AppError::NotFound("Email link not found".to_string()));
+    };
+
+    conn.execute(
+        "UPDATE project_email_links
+         SET review_status = 'rejected', updated_at = ?1
+         WHERE id = ?2 AND user_id = ?3",
+        params![ts, link_id, user_id],
+    )?;
+
+    let cues = extract_routing_cues(&[(&from_address, &subject)], None);
+    let sender_label = cues.primary_sender.as_deref().unwrap_or("unknown sender");
+    let summary_txt = format!(
+        "Emails from {sender_label}{} do not belong to \"{proj_name}\"",
+        format_routing_subject_suffix(&cues)
+    );
+    let structured = routing_cues_json(
+        &cues,
+        json!({
+            "emailId": email_id,
+            "threadId": thread_id,
+            "kind": "link_reject",
+        }),
+    );
+
+    insert_memory_fact_sync(
+        conn,
+        NewMemoryFactParams {
+            user_id,
+            project_id: Some(&proj_id),
+            subtask_id: sub_id.as_deref(),
+            fact_type: MemoryFactType::RoutingNegative,
+            pattern_summary: &summary_txt,
+            structured_json: &structured,
+            weight: 1.0,
+            created_from: "review_reject",
+            ts,
+        },
+    )?;
+
+    Ok(proj_id)
+}
+
+fn collect_project_email_pairs(
+    conn: &Connection,
+    user_id: &str,
+    project_id: &str,
+    subtask_id: Option<&str>,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut sql = String::from(
+        "SELECT e.from_address, e.subject
+         FROM project_email_links pel
+         JOIN emails e ON e.id = pel.email_id AND e.user_id = pel.user_id
+         WHERE pel.user_id = ?1 AND pel.project_id = ?2
+           AND pel.review_status != 'rejected' AND e.is_trashed = 0",
+    );
+    let mut bind: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Text(user_id.to_string()),
+        rusqlite::types::Value::Text(project_id.to_string()),
+    ];
+    if let Some(sid) = subtask_id {
+        bind.push(rusqlite::types::Value::Text(sid.to_string()));
+        sql.push_str(&format!(" AND pel.subtask_id = ?{}", bind.len()));
+    }
+    sql.push_str(" ORDER BY e.received_at DESC LIMIT 12");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn approve_project_sync(
+    conn: &Connection,
+    user_id: &str,
+    project_id: &str,
+    ts: &str,
+) -> AppResult<()> {
+    let (proj_name, proj_status, _) = ensure_project_owned(conn, user_id, project_id)?;
+    let next_status = if proj_status == "suggested" {
+        "active"
+    } else {
+        proj_status.as_str()
+    };
+
+    conn.execute(
+        "UPDATE projects
+         SET status = ?1, review_status = 'approved',
+             last_activity_at = ?2, updated_at = ?2
+         WHERE id = ?3 AND user_id = ?4",
+        params![next_status, ts, project_id, user_id],
+    )?;
+
+    let pairs = collect_project_email_pairs(conn, user_id, project_id, None)?;
+    let pair_refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(f, s)| (f.as_str(), s.as_str()))
+        .collect();
+    let cues = extract_routing_cues(&pair_refs, Some(&proj_name));
+    let summary_txt = format!("Project \"{proj_name}\" approved");
+    let structured = routing_cues_json(
+        &cues,
+        json!({
+            "projectName": proj_name,
+            "kind": "project_approve",
+        }),
+    );
+
+    insert_memory_fact_sync(
+        conn,
+        NewMemoryFactParams {
+            user_id,
+            project_id: Some(project_id),
+            subtask_id: None,
+            fact_type: MemoryFactType::RoutingPositive,
+            pattern_summary: &summary_txt,
+            structured_json: &structured,
+            weight: 1.0,
+            created_from: "review_approve",
+            ts,
+        },
+    )?;
+    Ok(())
+}
+
+fn reject_project_sync(
+    conn: &Connection,
+    user_id: &str,
+    project_id: &str,
+    ts: &str,
+) -> AppResult<()> {
+    let (proj_name, _, _) = ensure_project_owned(conn, user_id, project_id)?;
+    let pairs = collect_project_email_pairs(conn, user_id, project_id, None)?;
+
+    conn.execute(
+        "UPDATE projects
+         SET status = 'archived', review_status = 'approved', updated_at = ?1
+         WHERE id = ?2 AND user_id = ?3",
+        params![ts, project_id, user_id],
+    )?;
+    conn.execute(
+        "UPDATE project_subtasks
+         SET status = 'archived', review_status = 'approved', updated_at = ?1
+         WHERE project_id = ?2 AND user_id = ?3 AND status = 'suggested'",
+        params![ts, project_id, user_id],
+    )?;
+    conn.execute(
+        "UPDATE project_email_links
+         SET review_status = 'rejected', updated_at = ?1
+         WHERE project_id = ?2 AND user_id = ?3 AND review_status = 'needs_review'",
+        params![ts, project_id, user_id],
+    )?;
+    conn.execute(
+        "UPDATE project_proposals
+         SET status = 'dismissed', updated_at = ?1
+         WHERE project_id = ?2 AND user_id = ?3 AND status IN ('needs_review', 'approved')",
+        params![ts, project_id, user_id],
+    )?;
+    conn.execute(
+        "DELETE FROM project_stakeholders
+         WHERE project_id = ?1 AND user_id = ?2 AND review_status = 'needs_review'",
+        params![project_id, user_id],
+    )?;
+
+    let pair_refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(f, s)| (f.as_str(), s.as_str()))
+        .collect();
+    let cues = extract_routing_cues(&pair_refs, Some(&proj_name));
+    let summary_txt = format!("Suggested project \"{proj_name}\" rejected");
+    let structured = routing_cues_json(
+        &cues,
+        json!({
+            "projectName": proj_name,
+            "kind": "project_reject",
+        }),
+    );
+
+    insert_memory_fact_sync(
+        conn,
+        NewMemoryFactParams {
+            user_id,
+            project_id: Some(project_id),
+            subtask_id: None,
+            fact_type: MemoryFactType::RoutingNegative,
+            pattern_summary: &summary_txt,
+            structured_json: &structured,
+            weight: 1.0,
+            created_from: "review_reject",
+            ts,
+        },
+    )?;
+    Ok(())
+}
+
+fn approve_subtask_sync(
+    conn: &Connection,
+    user_id: &str,
+    project_id: &str,
+    subtask_id: &str,
+    ts: &str,
+) -> AppResult<()> {
+    ensure_project_owned(conn, user_id, project_id)?;
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT title, status FROM project_subtasks
+             WHERE id = ?1 AND project_id = ?2 AND user_id = ?3",
+            params![subtask_id, project_id, user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((title, old_status)) = row else {
+        return Err(AppError::NotFound("Subtask not found".to_string()));
+    };
+
+    let next_status = if old_status == "suggested" {
+        "active"
+    } else {
+        old_status.as_str()
+    };
+
+    conn.execute(
+        "UPDATE project_subtasks
+         SET status = ?1, review_status = 'approved',
+             last_activity_at = ?2, updated_at = ?2
+         WHERE id = ?3 AND project_id = ?4 AND user_id = ?5",
+        params![next_status, ts, subtask_id, project_id, user_id],
+    )?;
+    conn.execute(
+        "UPDATE projects SET last_activity_at = ?1, updated_at = ?1
+         WHERE id = ?2 AND user_id = ?3",
+        params![ts, project_id, user_id],
+    )?;
+
+    let pairs = collect_project_email_pairs(conn, user_id, project_id, Some(subtask_id))?;
+    let pair_refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(f, s)| (f.as_str(), s.as_str()))
+        .collect();
+    let cues = extract_routing_cues(&pair_refs, Some(&title));
+    let summary_txt = format!("Subtask \"{title}\" approved");
+    let structured = routing_cues_json(
+        &cues,
+        json!({
+            "subtaskTitle": title,
+            "kind": "subtask_approve",
+        }),
+    );
+
+    insert_memory_fact_sync(
+        conn,
+        NewMemoryFactParams {
+            user_id,
+            project_id: Some(project_id),
+            subtask_id: Some(subtask_id),
+            fact_type: MemoryFactType::RoutingPositive,
+            pattern_summary: &summary_txt,
+            structured_json: &structured,
+            weight: 1.0,
+            created_from: "review_approve",
+            ts,
+        },
+    )?;
+    Ok(())
+}
+
+fn reject_subtask_sync(
+    conn: &Connection,
+    user_id: &str,
+    project_id: &str,
+    subtask_id: &str,
+    ts: &str,
+) -> AppResult<()> {
+    ensure_project_owned(conn, user_id, project_id)?;
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT title, status FROM project_subtasks
+             WHERE id = ?1 AND project_id = ?2 AND user_id = ?3",
+            params![subtask_id, project_id, user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((title, old_status)) = row else {
+        return Err(AppError::NotFound("Subtask not found".to_string()));
+    };
+
+    let pairs = collect_project_email_pairs(conn, user_id, project_id, Some(subtask_id))?;
+
+    conn.execute(
+        "UPDATE project_email_links
+         SET review_status = CASE WHEN review_status = 'needs_review' THEN 'rejected' ELSE review_status END,
+             subtask_id = NULL,
+             updated_at = ?1
+         WHERE user_id = ?2 AND project_id = ?3 AND subtask_id = ?4",
+        params![ts, user_id, project_id, subtask_id],
+    )?;
+    conn.execute(
+        "UPDATE project_proposals
+         SET status = 'dismissed', subtask_id = NULL, updated_at = ?1
+         WHERE user_id = ?2 AND project_id = ?3 AND subtask_id = ?4
+           AND status IN ('needs_review', 'approved')",
+        params![ts, user_id, project_id, subtask_id],
+    )?;
+
+    let fact_sub_id = if old_status == "suggested" {
+        conn.execute(
+            "DELETE FROM project_subtasks
+             WHERE id = ?1 AND project_id = ?2 AND user_id = ?3",
+            params![subtask_id, project_id, user_id],
+        )?;
+        None
+    } else {
+        conn.execute(
+            "UPDATE project_subtasks
+             SET status = 'archived', review_status = 'approved', updated_at = ?1
+             WHERE id = ?2 AND project_id = ?3 AND user_id = ?4",
+            params![ts, subtask_id, project_id, user_id],
+        )?;
+        Some(subtask_id)
+    };
+
+    let pair_refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(f, s)| (f.as_str(), s.as_str()))
+        .collect();
+    let cues = extract_routing_cues(&pair_refs, Some(&title));
+    let summary_txt = format!("Suggested subtask \"{title}\" rejected");
+    let structured = routing_cues_json(
+        &cues,
+        json!({
+            "subtaskTitle": title,
+            "rejectedSubtaskId": subtask_id,
+            "kind": "subtask_reject",
+        }),
+    );
+
+    insert_memory_fact_sync(
+        conn,
+        NewMemoryFactParams {
+            user_id,
+            project_id: Some(project_id),
+            subtask_id: fact_sub_id,
+            fact_type: MemoryFactType::RoutingNegative,
+            pattern_summary: &summary_txt,
+            structured_json: &structured,
+            weight: 1.0,
+            created_from: "review_reject",
+            ts,
+        },
+    )?;
+    Ok(())
+}
+
+fn approve_stakeholder_sync(
+    conn: &Connection,
+    user_id: &str,
+    stakeholder_id: &str,
+    ts: &str,
+) -> AppResult<String> {
+    let row: Option<(String, String, String, String)> = conn
+        .query_row(
+            "SELECT project_id, email_address, role_label, review_status
+             FROM project_stakeholders WHERE id = ?1 AND user_id = ?2",
+            params![stakeholder_id, user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((project_id, email_address, role_label, old_rev)) = row else {
+        return Err(AppError::NotFound("Stakeholder not found".to_string()));
+    };
+
+    conn.execute(
+        "UPDATE project_stakeholders
+         SET review_status = 'approved', updated_at = ?1
+         WHERE id = ?2 AND user_id = ?3",
+        params![ts, stakeholder_id, user_id],
+    )?;
+
+    if old_rev == "needs_review" && !role_label.trim().is_empty() {
+        let summary_txt = format!("{email_address} = {role_label}");
+        let structured = json!({
+            "senders": [email_address],
+            "roleLabel": role_label,
+            "kind": "stakeholder_approve",
+        });
+        insert_memory_fact_sync(
+            conn,
+            NewMemoryFactParams {
+                user_id,
+                project_id: Some(&project_id),
+                subtask_id: None,
+                fact_type: MemoryFactType::StakeholderRule,
+                pattern_summary: &summary_txt,
+                structured_json: &structured,
+                weight: 1.0,
+                created_from: "review_approve",
+                ts,
+            },
+        )?;
+    }
+    Ok(project_id)
+}
+
+fn approve_skill_sync(
+    conn: &Connection,
+    user_id: &str,
+    skill_id: &str,
+    ts: &str,
+) -> AppResult<Option<String>> {
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT project_id, status FROM project_skills WHERE id = ?1 AND user_id = ?2",
+            params![skill_id, user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((project_id, old_status)) = row else {
+        return Err(AppError::NotFound("Skill not found".to_string()));
+    };
+    let next_status = if old_status == "suggested" {
+        "active"
+    } else {
+        old_status.as_str()
+    };
+    conn.execute(
+        "UPDATE project_skills
+         SET status = ?1, review_status = 'approved', updated_at = ?2
+         WHERE id = ?3 AND user_id = ?4",
+        params![next_status, ts, skill_id, user_id],
+    )?;
+    Ok(project_id)
+}
+
+fn apply_m1_proposal_sync(
+    conn: &Connection,
+    user_id: &str,
+    proposal_id: &str,
+    action: ProposalM1Action,
+    ts: &str,
+) -> AppResult<ProjectProposalDto> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+    )> = conn
+        .query_row(
+            "SELECT project_id, subtask_id, skill_id, proposal_type, payload_json, status
+             FROM project_proposals WHERE id = ?1 AND user_id = ?2",
+            params![proposal_id, user_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((project_id, subtask_id, skill_id, ptype_s, payload_json, status_s)) = row else {
+        return Err(AppError::NotFound("Proposal not found".to_string()));
+    };
+
+    let ptype = ProposalType::from_str(&ptype_s)
+        .map_err(|e| AppError::Internal(format!("Invalid proposal type: {e}")))?;
+    if !matches!(
+        ptype,
+        ProposalType::SubtaskUpdate | ProposalType::ProjectBriefUpdate
+    ) {
+        return Err(AppError::BadRequest(format!(
+            "Proposal type '{}' cannot be applied via Milestone 1 endpoint",
+            ptype.as_str()
+        )));
+    }
+
+    let status = ProposalStatus::from_str(&status_s)
+        .map_err(|e| AppError::Internal(format!("Invalid proposal status: {e}")))?;
+    if !matches!(status, ProposalStatus::NeedsReview | ProposalStatus::Approved) {
+        return Err(AppError::BadRequest(format!(
+            "Proposal has already been {}",
+            status.as_str()
+        )));
+    }
+
+    match action {
+        ProposalM1Action::Dismiss => {
+            conn.execute(
+                "UPDATE project_proposals
+                 SET status = 'dismissed', updated_at = ?1
+                 WHERE id = ?2 AND user_id = ?3",
+                params![ts, proposal_id, user_id],
+            )?;
+            if let Some(ref skid) = skill_id {
+                conn.execute(
+                    "UPDATE project_skills
+                     SET times_rejected = times_rejected + 1, updated_at = ?1
+                     WHERE id = ?2 AND user_id = ?3",
+                    params![ts, skid, user_id],
+                )?;
+            }
+        }
+        ProposalM1Action::Apply => {
+            let exec_ref = match ptype {
+                ProposalType::SubtaskUpdate => {
+                    let payload: SubtaskUpdateProposalPayload =
+                        serde_json::from_str(&payload_json).map_err(|e| {
+                            AppError::BadRequest(format!("Invalid subtask_update payload: {e}"))
+                        })?;
+                    let sid = subtask_id.as_deref().ok_or_else(|| {
+                        AppError::BadRequest(
+                            "subtask_update proposal is missing subtaskId".to_string(),
+                        )
+                    })?;
+
+                    #[allow(clippy::type_complexity)]
+                    let sub_row: Option<(
+                        String,
+                        String,
+                        Option<String>,
+                        String,
+                        Option<String>,
+                    )> = conn
+                        .query_row(
+                            "SELECT living_summary, next_step, deadline_at, status, completed_at
+                             FROM project_subtasks
+                             WHERE id = ?1 AND project_id = ?2 AND user_id = ?3",
+                            params![sid, project_id, user_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        )
+                        .optional()?;
+                    let Some((old_summary, old_next, old_deadline, old_status, old_completed)) =
+                        sub_row
+                    else {
+                        return Err(AppError::NotFound("Target subtask not found".to_string()));
+                    };
+
+                    let next_summary = payload
+                        .proposed_summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or(old_summary);
+                    let next_step = payload
+                        .proposed_next_step
+                        .as_deref()
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or(old_next);
+                    let next_deadline = match payload.proposed_deadline_at {
+                        Some(ref d) => {
+                            let trimmed = d.trim();
+                            if trimmed.is_empty() {
+                                old_deadline
+                            } else {
+                                Some(trimmed.to_string())
+                            }
+                        }
+                        None => old_deadline,
+                    };
+                    let next_status = payload
+                        .proposed_status
+                        .map(|s| s.as_str().to_string())
+                        .unwrap_or(old_status);
+                    let next_completed = if next_status == "done" {
+                        Some(old_completed.unwrap_or_else(|| ts.to_string()))
+                    } else {
+                        None
+                    };
+
+                    conn.execute(
+                        "UPDATE project_subtasks
+                         SET living_summary = ?1, next_step = ?2, deadline_at = ?3,
+                             status = ?4, completed_at = ?5,
+                             last_activity_at = ?6, updated_at = ?6
+                         WHERE id = ?7 AND project_id = ?8 AND user_id = ?9",
+                        params![
+                            next_summary,
+                            next_step,
+                            next_deadline,
+                            next_status,
+                            next_completed,
+                            ts,
+                            sid,
+                            project_id,
+                            user_id,
+                        ],
+                    )?;
+                    conn.execute(
+                        "UPDATE projects SET last_activity_at = ?1, updated_at = ?1
+                         WHERE id = ?2 AND user_id = ?3",
+                        params![ts, project_id, user_id],
+                    )?;
+                    sid.to_string()
+                }
+                ProposalType::ProjectBriefUpdate => {
+                    let payload: ProjectBriefUpdateProposalPayload =
+                        serde_json::from_str(&payload_json).map_err(|e| {
+                            AppError::BadRequest(format!(
+                                "Invalid project_brief_update payload: {e}"
+                            ))
+                        })?;
+                    let next_brief = payload.proposed_brief.trim().to_string();
+                    if next_brief.is_empty() {
+                        return Err(AppError::BadRequest(
+                            "proposedBrief cannot be empty".to_string(),
+                        ));
+                    }
+                    conn.execute(
+                        "UPDATE projects
+                         SET living_brief = ?1, last_activity_at = ?2, updated_at = ?2
+                         WHERE id = ?3 AND user_id = ?4",
+                        params![next_brief, ts, project_id, user_id],
+                    )?;
+                    project_id.clone()
+                }
+                _ => unreachable!("guarded above"),
+            };
+
+            conn.execute(
+                "UPDATE project_proposals
+                 SET status = 'executed', executed_ref = ?1, updated_at = ?2
+                 WHERE id = ?3 AND user_id = ?4",
+                params![exec_ref, ts, proposal_id, user_id],
+            )?;
+            if let Some(ref skid) = skill_id {
+                conn.execute(
+                    "UPDATE project_skills
+                     SET times_approved = times_approved + 1, updated_at = ?1
+                     WHERE id = ?2 AND user_id = ?3",
+                    params![ts, skid, user_id],
+                )?;
+            }
+        }
+    }
+
+    fetch_proposal_by_id_sync(conn, user_id, proposal_id)
 }
