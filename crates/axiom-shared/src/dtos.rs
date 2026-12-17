@@ -1658,7 +1658,9 @@ pub struct UpdateTemplateRequest {
 
 // ── Agentic RAG Chat & Reports (M4) ────────────────────────────────────────────
 
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
@@ -1714,6 +1716,8 @@ pub struct ChatSessionDto {
     pub title: String,
     #[serde(default)]
     pub account_scope_id: Option<String>,
+    #[serde(default)]
+    pub project_scope_id: Option<String>,
     pub is_pinned: bool,
     #[serde(default)]
     pub message_count: usize,
@@ -1756,6 +1760,8 @@ pub struct CreateChatSessionRequest {
     pub title: Option<String>,
     #[serde(default, alias = "accountScope")]
     pub account_scope_id: Option<String>,
+    #[serde(default, alias = "projectScope")]
+    pub project_scope_id: Option<String>,
     #[serde(default)]
     pub branch_from_session_id: Option<String>,
     #[serde(default)]
@@ -2297,6 +2303,14 @@ pub struct MyDayResponseDto {
     pub daily_plan: Option<DailyPlanDto>,
     #[serde(default)]
     pub today_meetings: Vec<CalendarEventDto>,
+    #[serde(default)]
+    pub has_projects: bool,
+    #[serde(default)]
+    pub group_by_project: bool,
+    #[serde(default)]
+    pub overdue_project_groups: Vec<crate::projects::MyDayProjectGroupDto>,
+    #[serde(default)]
+    pub focus_project_groups: Vec<crate::projects::MyDayProjectGroupDto>,
 }
 
 #[cfg(test)]
@@ -2320,6 +2334,8 @@ mod tests {
         assert_eq!(val["language"], "en");
         assert_eq!(val["enableEveningWrapup"], true);
         assert_eq!(val["eveningWrapupHour"], 18);
+        assert_eq!(val["enableProjectsAutoLearn"], false);
+        assert_eq!(val["groupMyDayByProject"], false);
 
         let status = SetupStatusResponse {
             needs_setup: true,
@@ -2402,5 +2418,139 @@ mod tests {
         // Editing an already-default provider when custom mailbox overrides exist preserves them unless opted in
         assert!(!default_apply_to_all_mailboxes_on_edit(true, 1));
         assert!(!default_apply_to_all_mailboxes_on_edit(true, 3));
+    }
+
+    #[test]
+    fn project_dtos_roundtrip_camel_case_and_enum_parsing() {
+        use crate::projects::{
+            LinkSource, MemoryFactType, ProjectProposalDto, ProjectStatus, ProjectSummaryDto,
+            ProposalStatus, ProposalType, ReviewStatus, SkillActionType, SkillStatus, SubtaskKind,
+            SubtaskStatus,
+        };
+        use std::str::FromStr;
+
+        assert_eq!(ProjectStatus::from_str("active").unwrap(), ProjectStatus::Active);
+        assert_eq!(SubtaskKind::from_str("workstream").unwrap(), SubtaskKind::Workstream);
+        assert_eq!(SubtaskStatus::from_str("waiting").unwrap(), SubtaskStatus::Waiting);
+        assert_eq!(ReviewStatus::from_str("needs_review").unwrap(), ReviewStatus::NeedsReview);
+        assert_eq!(LinkSource::from_str("ai_bootstrap").unwrap(), LinkSource::AiBootstrap);
+        assert_eq!(
+            MemoryFactType::from_str("stakeholder_rule").unwrap(),
+            MemoryFactType::StakeholderRule
+        );
+        assert_eq!(SkillActionType::from_str("draft_email").unwrap(), SkillActionType::DraftEmail);
+        assert_eq!(SkillStatus::from_str("suggested").unwrap(), SkillStatus::Suggested);
+        assert_eq!(
+            ProposalType::from_str("project_brief_update").unwrap(),
+            ProposalType::ProjectBriefUpdate
+        );
+        assert_eq!(ProposalStatus::from_str("executed").unwrap(), ProposalStatus::Executed);
+
+        let summary = ProjectSummaryDto {
+            id: "proj-1".to_string(),
+            user_id: "user-1".to_string(),
+            name: "Criterion".to_string(),
+            description: "Accelerator workstream".to_string(),
+            living_brief: "Active milestone".to_string(),
+            status: ProjectStatus::Active,
+            review_status: ReviewStatus::Approved,
+            confidence: 0.95,
+            ai_rationale: "Matched threads".to_string(),
+            color: "#6366f1".to_string(),
+            created_by: "user".to_string(),
+            last_activity_at: "2026-12-17T10:00:00Z".to_string(),
+            created_at: "2026-12-17T09:00:00Z".to_string(),
+            updated_at: "2026-12-17T10:00:00Z".to_string(),
+            subtask_count: 3,
+            email_count: 12,
+            needs_review_count: 2,
+            overdue_subtask_count: 1,
+        };
+        let sum_val = serde_json::to_value(&summary).unwrap();
+        assert_eq!(sum_val["livingBrief"], "Active milestone");
+        assert_eq!(sum_val["reviewStatus"], "approved");
+        assert_eq!(sum_val["subtaskCount"], 3);
+        assert_eq!(sum_val["needsReviewCount"], 2);
+        let sum_back: ProjectSummaryDto = serde_json::from_value(sum_val).unwrap();
+        assert_eq!(sum_back, summary);
+
+        let proposal = ProjectProposalDto {
+            id: "prop-1".to_string(),
+            user_id: "user-1".to_string(),
+            project_id: "proj-1".to_string(),
+            project_name: Some("Istanbul Roundtable Meeting".to_string()),
+            subtask_id: Some("sub-1".to_string()),
+            subtask_title: Some("Organize logistics".to_string()),
+            skill_id: Some("skill-1".to_string()),
+            skill_name: Some("Notify Service Provider".to_string()),
+            trigger_email_id: Some("email-1".to_string()),
+            trigger_email_subject: Some("Participant change".to_string()),
+            trigger_email_from: Some("guest@org.org".to_string()),
+            trigger_email_snippet: Some("One panelist cancelled".to_string()),
+            proposal_type: ProposalType::DraftEmail,
+            title: "Notify Event Service Provider".to_string(),
+            rationale: "Participant swap detected".to_string(),
+            confidence: 0.91,
+            payload: serde_json::json!({
+                "mode": "reply",
+                "subject": "Re: Budget",
+                "bodyMarkdown": "Please update name tags."
+            }),
+            status: ProposalStatus::NeedsReview,
+            executed_ref: None,
+            created_at: "2026-12-17T11:00:00Z".to_string(),
+            updated_at: "2026-12-17T11:00:00Z".to_string(),
+        };
+        let prop_val = serde_json::to_value(&proposal).unwrap();
+        assert_eq!(prop_val["proposalType"], "draft_email");
+        assert_eq!(prop_val["status"], "needs_review");
+        assert_eq!(prop_val["triggerEmailId"], "email-1");
+        assert_eq!(prop_val["payload"]["subject"], "Re: Budget");
+        let prop_back: ProjectProposalDto = serde_json::from_value(prop_val).unwrap();
+        assert_eq!(prop_back, proposal);
+
+        // Verify double-option & camelCase request DTOs and MyDay/Chat backward compatibility
+        use crate::projects::{
+            ExecuteProposalMode, ExecuteProposalRequest, ReviewLinkAction, ReviewLinkRequest,
+            UpdateSubtaskRequest,
+        };
+
+        let sub_null: UpdateSubtaskRequest =
+            serde_json::from_str(r#"{"deadlineAt": null}"#).unwrap();
+        assert_eq!(sub_null.deadline_at, Some(None));
+        let sub_missing: UpdateSubtaskRequest =
+            serde_json::from_str(r#"{"title": "Renamed"}"#).unwrap();
+        assert_eq!(sub_missing.deadline_at, None);
+        assert_eq!(sub_missing.title.as_deref(), Some("Renamed"));
+
+        let link_rev: ReviewLinkRequest = serde_json::from_str(
+            r#"{"action":"move","targetProjectId":"p2","targetSubtaskId":"s2"}"#,
+        )
+        .unwrap();
+        assert_eq!(link_rev.action, ReviewLinkAction::Move);
+        assert_eq!(link_rev.target_project_id.as_deref(), Some("p2"));
+
+        let exec_req: ExecuteProposalRequest = serde_json::from_str(
+            r#"{"mode":"save_draft","updatedSkillInstructions":"Always include dietary notes."}"#,
+        )
+        .unwrap();
+        assert_eq!(exec_req.mode, ExecuteProposalMode::SaveDraft);
+        assert_eq!(
+            exec_req.updated_skill_instructions.as_deref(),
+            Some("Always include dietary notes.")
+        );
+
+        let chat_req: CreateChatSessionRequest =
+            serde_json::from_str(r#"{"title":"RT1","projectScope":"proj-1"}"#).unwrap();
+        assert_eq!(chat_req.project_scope_id.as_deref(), Some("proj-1"));
+
+        let my_day_legacy: MyDayResponseDto = serde_json::from_str(
+            r#"{"localDate":"2026-12-17","unreadCount":0,"todayReceivedCount":0,"pendingAnalysisCount":0,"failedAnalysisCount":0,"overdueActions":[],"focusTodayActions":[],"waitingFollowUps":[],"quickReplyEmails":[],"accounts":[],"dailyPlan":null}"#,
+        )
+        .unwrap();
+        assert!(!my_day_legacy.has_projects);
+        assert!(!my_day_legacy.group_by_project);
+        assert!(my_day_legacy.overdue_project_groups.is_empty());
+        assert!(my_day_legacy.focus_project_groups.is_empty());
     }
 }

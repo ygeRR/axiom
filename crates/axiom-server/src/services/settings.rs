@@ -210,6 +210,55 @@ impl SettingsService {
             .await
             .map_err(Into::into)
     }
+
+    pub async fn get_enable_projects_auto_learn(&self, user_id: &str) -> Result<bool, AppError> {
+        self.get_bool_setting(
+            user_id,
+            "enableProjectsAutoLearn",
+            "enable_projects_auto_learn",
+            false,
+        )
+        .await
+    }
+
+    pub async fn get_group_my_day_by_project(&self, user_id: &str) -> Result<bool, AppError> {
+        self.get_bool_setting(
+            user_id,
+            "groupMyDayByProject",
+            "group_my_day_by_project",
+            false,
+        )
+        .await
+    }
+
+    async fn get_bool_setting(
+        &self,
+        user_id: &str,
+        camel_key: &'static str,
+        snake_key: &'static str,
+        default_val: bool,
+    ) -> Result<bool, AppError> {
+        let uid = user_id.to_string();
+        self.db
+            .call(move |conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT value_json FROM user_settings
+                         WHERE user_id = ?1 AND key IN (?2, ?3)
+                         ORDER BY CASE WHEN key = ?2 THEN 0 ELSE 1 END
+                         LIMIT 1",
+                        params![uid, camel_key, snake_key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(raw
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(default_val))
+            })
+            .await
+            .map_err(Into::into)
+    }
 }
 
 fn normalize_setting_key(raw: &str) -> Option<String> {
@@ -255,6 +304,12 @@ fn normalize_setting_key(raw: &str) -> Option<String> {
         }
         "embeddingProviderId" | "embedding_provider_id" => {
             Some("embeddingProviderId".to_string())
+        }
+        "enableProjectsAutoLearn" | "enable_projects_auto_learn" => {
+            Some("enableProjectsAutoLearn".to_string())
+        }
+        "groupMyDayByProject" | "group_my_day_by_project" => {
+            Some("groupMyDayByProject".to_string())
         }
         "theme" => Some("theme".to_string()),
         "language" => Some("language".to_string()),
@@ -310,7 +365,9 @@ fn validate_setting_entry(key: &str, v: &Value) -> Result<Value, AppError> {
         | "muteMarketingNotifications"
         | "enableDesktopNotifications"
         | "enableEveningWrapup"
-        | "enableSentViaAxiom" => {
+        | "enableSentViaAxiom"
+        | "enableProjectsAutoLearn"
+        | "groupMyDayByProject" => {
             let b = v.as_bool().ok_or_else(|| {
                 AppError::BadRequest(format!("{key} must be a boolean"))
             })?;

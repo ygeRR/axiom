@@ -430,6 +430,10 @@ async fn get_my_day(
         accounts,
         daily_plan,
         today_meetings,
+        has_projects: false,
+        group_by_project: false,
+        overdue_project_groups: Vec::new(),
+        focus_project_groups: Vec::new(),
     }))
 }
 

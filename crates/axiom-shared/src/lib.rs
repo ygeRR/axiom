@@ -2,12 +2,14 @@ pub mod dtos;
 pub mod mermaid;
 pub mod models;
 pub mod outbound_format;
+pub mod projects;
 pub mod prompts;
 pub mod text;
 
 pub use dtos::*;
 pub use models::*;
 pub use outbound_format::*;
+pub use projects::*;
 pub use prompts::*;
 pub use text::*;
 

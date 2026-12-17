@@ -114,6 +114,7 @@ impl ChatContext {
             let req = CreateChatSessionRequest {
                 title,
                 account_scope_id: scope,
+                project_scope_id: None,
                 branch_from_session_id: None,
                 branch_up_to_message_id: None,
             };
@@ -147,6 +148,7 @@ impl ChatContext {
                     let req = CreateChatSessionRequest {
                         title: None,
                         account_scope_id: ctx.new_session_account_scope.get_untracked(),
+                        project_scope_id: None,
                         branch_from_session_id: None,
                         branch_up_to_message_id: None,
                     };
@@ -393,6 +395,7 @@ impl ChatContext {
             let req = CreateChatSessionRequest {
                 title: Some(title),
                 account_scope_id: scope,
+                project_scope_id: None,
                 branch_from_session_id: Some(sid),
                 branch_up_to_message_id: Some(message_id),
             };

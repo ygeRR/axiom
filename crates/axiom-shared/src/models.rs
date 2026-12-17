@@ -828,6 +828,10 @@ pub struct UserSettingsDto {
     pub enable_sent_via_axiom: bool,
     #[serde(default)]
     pub embedding_provider_id: Option<String>,
+    #[serde(default)]
+    pub enable_projects_auto_learn: bool,
+    #[serde(default)]
+    pub group_my_day_by_project: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_language")]
@@ -854,6 +858,8 @@ impl Default for UserSettingsDto {
             evening_wrapup_hour: default_evening_wrapup_hour(),
             enable_sent_via_axiom: default_enable_sent_via_axiom(),
             embedding_provider_id: None,
+            enable_projects_auto_learn: false,
+            group_my_day_by_project: false,
             theme: default_theme(),
             language: default_language(),
         }
