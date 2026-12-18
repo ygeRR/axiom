@@ -138,14 +138,14 @@ pub fn ChatPage() -> impl IntoView {
         }
     });
 
-    // Auto-select first session if none selected (unless a ?project=<id> deep-link is pending)
+    // Auto-select first session if none selected (unless a ?project=<id> deep-link is active)
     Effect::new(move |_| {
         let qm = query_map.get();
         let has_proj_param = qm
             .get("project")
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
-        if has_proj_param && handled_project_query.get().is_none() {
+        if has_proj_param {
             return;
         }
         let list = chat.sessions.get();

@@ -1994,14 +1994,9 @@ pub fn ProjectDetailPanel(
                                 }.into_any()
                             }
 
-                            DetailSubTab::Skills => view! {
-                                <ProjectSkillsTab
-                                    project_id=project_id
-                                    skills=detail_skills_sig
-                                    stakeholders=detail_stakeholders_sig
-                                    on_mutated=on_mutated
-                                />
-                            }.into_any(),
+                            // Mounted outside the detail.get() closure below so background
+                            // project:updated refreshes never unmount ProjectSkillsTab or close its modal.
+                            DetailSubTab::Skills => view! { <span /> }.into_any(),
 
                             DetailSubTab::MemoryRules => {
                                 let facts = memory_facts.clone();
@@ -2172,6 +2167,21 @@ pub fn ProjectDetailPanel(
                     </div>
                 }.into_any()
             }}
+
+            // Skills Sub-Tab mounted outside the detail.get() teardown closure so background
+            // WebSocket project:updated reloads update skills reactively without closing the modal.
+            <Show when=move || {
+                project_id.get().is_some()
+                    && detail.get().is_some()
+                    && sub_tab.get() == DetailSubTab::Skills
+            }>
+                <ProjectSkillsTab
+                    project_id=project_id
+                    skills=detail_skills_sig
+                    stakeholders=detail_stakeholders_sig
+                    on_mutated=on_mutated
+                />
+            </Show>
 
             // Edit Project Modal
             <Show when=move || edit_proj_open.get()>
