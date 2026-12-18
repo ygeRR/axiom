@@ -2993,3 +2993,41 @@ h3 { font-size: 1.1rem; line-height: 1.45rem; }
   background: var(--bg-glass-hover);
   border-color: var(--accent-primary);
 }
+
+/* Axiom brand logo (theme-aware light / dark wordmark variants) */
+.axiom-brand-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+
+.axiom-brand-logo img {
+  display: block;
+  width: auto;
+  height: 100%;
+  max-width: 100%;
+  object-fit: contain;
+}
+
+.axiom-brand-logo .axiom-logo-light {
+  display: none;
+}
+
+.axiom-brand-logo .axiom-logo-dark {
+  display: block;
+}
+
+[data-theme="light"] .axiom-brand-logo .axiom-logo-light,
+[data-theme="solarized"] .axiom-brand-logo .axiom-logo-light,
+[data-theme="solarized-light"] .axiom-brand-logo .axiom-logo-light,
+[data-theme="colorful"] .axiom-brand-logo .axiom-logo-light {
+  display: block;
+}
+
+[data-theme="light"] .axiom-brand-logo .axiom-logo-dark,
+[data-theme="solarized"] .axiom-brand-logo .axiom-logo-dark,
+[data-theme="solarized-light"] .axiom-brand-logo .axiom-logo-dark,
+[data-theme="colorful"] .axiom-brand-logo .axiom-logo-dark {
+  display: none;
+}

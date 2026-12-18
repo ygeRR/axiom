@@ -114,12 +114,15 @@ pub fn LoginPage() -> impl IntoView {
                 </div>
 
                 <div style="text-align: center; margin-bottom: 1.5rem;">
-                    <div class="inline-flex items-center justify-center mb-3" style="width: 52px; height: 52px; border-radius: var(--radius-lg); background: var(--accent-glow); color: var(--accent-primary);">
-                        <Icon kind=IconKind::Mail size=26 />
+                    <div class="axiom-brand-logo mb-3" style="height: 48px;">
+                        <img src="/axiom-logo-light.png" alt="Axiom" class="axiom-logo-light" />
+                        <img src="/axiom-logo-dark.png" alt="Axiom" class="axiom-logo-dark" />
                     </div>
-                    <h1 class="m-0 mb-1">
-                        {move || if auth.needs_setup.get() { i18n.t("login.setupTitle") } else { i18n.t("login.title") }}
-                    </h1>
+                    <Show when=move || auth.needs_setup.get()>
+                        <h1 class="m-0 mb-1" style="font-size: 1.35rem;">
+                            {tr!(i18n, "login.setupTitle")}
+                        </h1>
+                    </Show>
                     <p class="text-secondary text-sm m-0">
                         {move || if auth.needs_setup.get() { i18n.t("login.setupSubtitle") } else { i18n.t("login.signInSubtitle") }}
                     </p>

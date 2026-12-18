@@ -1453,18 +1453,14 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                     view! {
                         <div class="flex-col gap-4">
                             <div class="glass-panel p-6 flex-col items-center text-center gap-4">
-                                <div
-                                    style="width: 68px; height: 68px; border-radius: 16px; display: flex; align-items: center; justify-content: center; background: color-mix(in srgb, var(--accent-primary) 14%, var(--bg-tertiary)); border: 1px solid color-mix(in srgb, var(--accent-primary) 35%, var(--border-color)); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);"
-                                >
-                                    <Icon kind=IconKind::Mail size=34 style="color: var(--accent-primary);" />
+                                <div class="axiom-brand-logo mt-1" style="height: 54px;">
+                                    <img src="/axiom-logo-light.png" alt="Axiom" class="axiom-logo-light" />
+                                    <img src="/axiom-logo-dark.png" alt="Axiom" class="axiom-logo-dark" />
                                 </div>
                                 <div>
-                                    <h2 class="m-0" style="font-size: 1.55rem; letter-spacing: -0.02em;">{"Axiom"}</h2>
-                                    <div class="mt-2">
-                                        <span class="badge badge-muted font-mono">
-                                            {i18n.tf("settings.versionBadge", &[("version", &ver_tag)])}
-                                        </span>
-                                    </div>
+                                    <span class="badge badge-muted font-mono">
+                                        {i18n.tf("settings.versionBadge", &[("version", &ver_tag)])}
+                                    </span>
                                 </div>
                                 <p class="text-secondary text-sm m-0" style="max-width: 560px; line-height: 1.55;">
                                     {tr!(i18n, "settings.aboutDescription")}
