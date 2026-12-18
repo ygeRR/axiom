@@ -1,5 +1,6 @@
 pub mod brain;
 pub mod crud;
+pub mod skills;
 
 pub use brain::{EmailRoutingInput, ProjectBrainService, ScoredProjectCandidate};
 
@@ -819,6 +820,33 @@ pub(crate) fn fetch_skills_for_project_sync(
     )
 }
 
+pub(crate) fn fetch_global_skills_sync(
+    conn: &Connection,
+    user_id: &str,
+) -> rusqlite::Result<Vec<ProjectSkillDto>> {
+    fetch_skills_query_sync(
+        conn,
+        "WHERE psk.user_id = ?1 AND psk.project_id IS NULL
+         ORDER BY CASE psk.status WHEN 'active' THEN 0 WHEN 'suggested' THEN 1 ELSE 2 END,
+                  psk.created_at DESC",
+        params![user_id],
+    )
+}
+
+pub(crate) fn fetch_skill_by_id_sync(
+    conn: &Connection,
+    user_id: &str,
+    skill_id: &str,
+) -> AppResult<ProjectSkillDto> {
+    let mut rows = fetch_skills_query_sync(
+        conn,
+        "WHERE psk.id = ?1 AND psk.user_id = ?2",
+        params![skill_id, user_id],
+    )?;
+    rows.pop()
+        .ok_or_else(|| AppError::NotFound("Skill not found".to_string()))
+}
+
 pub(crate) fn fetch_suggested_skills_for_review_queue_sync(
     conn: &Connection,
     user_id: &str,
@@ -833,7 +861,7 @@ pub(crate) fn fetch_suggested_skills_for_review_queue_sync(
     )
 }
 
-fn fetch_skills_query_sync<P: rusqlite::Params>(
+pub(crate) fn fetch_skills_query_sync<P: rusqlite::Params>(
     conn: &Connection,
     where_clause: &str,
     bind: P,
@@ -883,7 +911,7 @@ fn fetch_skills_query_sync<P: rusqlite::Params>(
     Ok(out)
 }
 
-const PROPOSAL_SELECT: &str = "
+pub(crate) const PROPOSAL_SELECT: &str = "
 SELECT pp.id, pp.user_id, pp.project_id, p.name,
        pp.subtask_id, ps.title, pp.skill_id, psk.name,
        pp.trigger_email_id, e.subject, e.from_address, e.snippet,
@@ -896,7 +924,7 @@ LEFT JOIN project_subtasks ps ON ps.id = pp.subtask_id AND ps.user_id = pp.user_
 LEFT JOIN project_skills psk ON psk.id = pp.skill_id AND psk.user_id = pp.user_id
 LEFT JOIN emails e ON e.id = pp.trigger_email_id AND e.user_id = pp.user_id AND e.is_trashed = 0";
 
-fn map_proposal_row(r: &Row<'_>) -> rusqlite::Result<ProjectProposalDto> {
+pub(crate) fn map_proposal_row(r: &Row<'_>) -> rusqlite::Result<ProjectProposalDto> {
     let ptype_s: String = r.get(12)?;
     let status_s: String = r.get(17)?;
     let raw_payload: String = r.get(16)?;

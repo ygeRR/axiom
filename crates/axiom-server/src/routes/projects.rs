@@ -7,11 +7,12 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use axiom_shared::projects::{
     ApplyProposalRequest, BulkApproveResponse, BulkApproveReviewRequest, CompleteSubtaskRequest,
-    CreateMemoryFactRequest, CreateProjectRequest, CreateSubtaskRequest, DiscoverProjectsRequest,
-    DiscoveryStatusDto, ManualLinkEmailRequest, MergeProjectRequest, MergeSubtaskRequest,
-    ProjectDetailDto, ProjectLinkedEmailDto, ProjectMemoryFactDto, ProjectProposalDto,
-    ProjectReviewQueueDto, ProjectStakeholderDto, ProjectSubtaskDto, ProjectSummaryDto,
-    ReviewDecisionRequest, ReviewLinkRequest, UpdateMemoryFactRequest, UpdateProjectRequest,
+    CreateMemoryFactRequest, CreateProjectRequest, CreateSkillRequest, CreateSubtaskRequest,
+    DiscoverProjectsRequest, DiscoveryStatusDto, ManualLinkEmailRequest, MergeProjectRequest,
+    MergeSubtaskRequest, ProjectDetailDto, ProjectLinkedEmailDto, ProjectMemoryFactDto,
+    ProjectProposalDto, ProjectReviewQueueDto, ProjectSkillDto, ProjectStakeholderDto,
+    ProjectSubtaskDto, ProjectSummaryDto, ReviewDecisionRequest, ReviewLinkRequest,
+    ReviewSkillRequest, UpdateMemoryFactRequest, UpdateProjectRequest, UpdateSkillRequest,
     UpdateSubtaskRequest, UpsertStakeholderRequest,
 };
 use serde::Deserialize;
@@ -37,6 +38,13 @@ pub fn router() -> Router<AppState> {
             "/memory/{mid}",
             put(update_memory_fact).delete(delete_memory_fact),
         )
+        .route("/skills", get(list_global_skills).post(create_global_skill))
+        .route(
+            "/skills/{skill_id}",
+            put(update_skill).delete(delete_skill),
+        )
+        .route("/skills/{skill_id}/review", post(review_skill))
+        .route("/proposals", get(list_proposals))
         .route("/proposals/{prop_id}/apply", post(apply_m1_proposal))
         .route(
             "/{id}",
@@ -57,6 +65,10 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/links", post(link_email_manual))
         .route("/{id}/stakeholders", post(upsert_stakeholder))
         .route("/{id}/memory", post(create_memory_fact))
+        .route(
+            "/{id}/skills",
+            get(list_project_skills).post(create_project_skill),
+        )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -64,6 +76,17 @@ pub fn router() -> Router<AppState> {
 struct ListProjectsQuery {
     #[serde(default, alias = "include_archived")]
     include_archived: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListProposalsQuery {
+    #[serde(default, alias = "project_id")]
+    project_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default, alias = "proposal_type", alias = "type")]
+    proposal_type: Option<String>,
 }
 
 fn require_write(user: &AuthUser) -> AppResult<()> {
@@ -499,4 +522,169 @@ async fn apply_m1_proposal(
         )
         .await;
     Ok(Json(dto))
+}
+
+async fn list_global_skills(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<ProjectSkillDto>>> {
+    let items = state.projects.list_skills(&user.id, None).await?;
+    Ok(Json(items))
+}
+
+async fn create_global_skill(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<CreateSkillRequest>,
+) -> AppResult<(StatusCode, Json<ProjectSkillDto>)> {
+    require_write(&user)?;
+    let dto = state
+        .projects
+        .create_skill(&user.id, None, req, "user")
+        .await?;
+    state
+        .audit
+        .record(
+            Some(&user.id),
+            "PROJECT_SKILL_CREATED",
+            "project_skill",
+            Some(&dto.id),
+            json!({
+                "projectId": dto.project_id,
+                "name": dto.name,
+                "actionType": dto.action_type.as_str(),
+            }),
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(dto)))
+}
+
+async fn list_project_skills(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<Vec<ProjectSkillDto>>> {
+    let items = state.projects.list_skills(&user.id, Some(&id)).await?;
+    Ok(Json(items))
+}
+
+async fn create_project_skill(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CreateSkillRequest>,
+) -> AppResult<(StatusCode, Json<ProjectSkillDto>)> {
+    require_write(&user)?;
+    let dto = state
+        .projects
+        .create_skill(&user.id, Some(&id), req, "user")
+        .await?;
+    state
+        .audit
+        .record(
+            Some(&user.id),
+            "PROJECT_SKILL_CREATED",
+            "project_skill",
+            Some(&dto.id),
+            json!({
+                "projectId": dto.project_id,
+                "name": dto.name,
+                "actionType": dto.action_type.as_str(),
+            }),
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(dto)))
+}
+
+async fn update_skill(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(skill_id): Path<String>,
+    Json(req): Json<UpdateSkillRequest>,
+) -> AppResult<Json<ProjectSkillDto>> {
+    require_write(&user)?;
+    let dto = state
+        .projects
+        .update_skill(&user.id, &skill_id, req)
+        .await?;
+    state
+        .audit
+        .record(
+            Some(&user.id),
+            "PROJECT_SKILL_UPDATED",
+            "project_skill",
+            Some(&dto.id),
+            json!({
+                "name": dto.name,
+                "status": dto.status.as_str(),
+            }),
+        )
+        .await;
+    Ok(Json(dto))
+}
+
+async fn delete_skill(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(skill_id): Path<String>,
+) -> AppResult<Json<Value>> {
+    require_write(&user)?;
+    state.projects.delete_skill(&user.id, &skill_id).await?;
+    state
+        .audit
+        .record(
+            Some(&user.id),
+            "PROJECT_SKILL_DELETED",
+            "project_skill",
+            Some(&skill_id),
+            json!({}),
+        )
+        .await;
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn review_skill(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(skill_id): Path<String>,
+    Json(req): Json<ReviewSkillRequest>,
+) -> AppResult<Json<ProjectSkillDto>> {
+    require_write(&user)?;
+    let action_s = req.action.as_str().to_string();
+    let dto = state
+        .projects
+        .review_skill(&user.id, &skill_id, req.action)
+        .await?;
+    state
+        .audit
+        .record(
+            Some(&user.id),
+            "PROJECT_SKILL_REVIEWED",
+            "project_skill",
+            Some(&dto.id),
+            json!({
+                "action": action_s,
+                "status": dto.status.as_str(),
+                "reviewStatus": dto.review_status.as_str(),
+            }),
+        )
+        .await;
+    Ok(Json(dto))
+}
+
+async fn list_proposals(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<ListProposalsQuery>,
+) -> AppResult<Json<Vec<ProjectProposalDto>>> {
+    let items = state
+        .projects
+        .list_proposals_filtered(
+            &user.id,
+            q.project_id.as_deref(),
+            q.status.as_deref(),
+            q.proposal_type.as_deref(),
+        )
+        .await?;
+    Ok(Json(items))
 }
