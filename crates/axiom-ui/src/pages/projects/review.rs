@@ -3,6 +3,9 @@ use crate::components::select::{CustomSelect, SelectOption};
 use crate::context::use_auth;
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
+use crate::pages::projects::skills::{
+    skill_action_type_label, Milestone2ProposalCard, ProposalDraftReviewModal,
+};
 use crate::pages::projects::{
     format_confidence_pct, link_source_label, priority_badge_class, priority_label,
     subtask_kind_label, InlineEmailPreviewBody,
@@ -10,10 +13,11 @@ use crate::pages::projects::{
 use axiom_shared::projects::{
     ApplyProposalRequest, BulkApproveResponse, BulkApproveReviewRequest, MergeProjectRequest,
     MergeSubtaskRequest, ProjectBriefUpdateProposalPayload, ProjectDetailDto, ProjectProposalDto,
-    ProjectReviewQueueDto, ProjectStakeholderDto, ProjectStatus, ProjectSubtaskDto,
-    ProjectSummaryDto, ProposalM1Action, ProposalType, ReviewDecisionAction, ReviewDecisionRequest,
-    ReviewLinkAction, ReviewLinkRequest, SubtaskStatus, SubtaskUpdateProposalPayload,
-    UpdateProjectRequest, UpdateSubtaskRequest, UpsertStakeholderRequest,
+    ProjectReviewQueueDto, ProjectSkillDto, ProjectStakeholderDto, ProjectStatus,
+    ProjectSubtaskDto, ProjectSummaryDto, ProposalM1Action, ProposalType, ReviewDecisionAction,
+    ReviewDecisionRequest, ReviewLinkAction, ReviewLinkRequest, ReviewSkillAction,
+    ReviewSkillRequest, SubtaskStatus, SubtaskUpdateProposalPayload, UpdateProjectRequest,
+    UpdateSubtaskRequest, UpsertStakeholderRequest,
 };
 use leptos::prelude::*;
 use serde_json::Value;
@@ -56,6 +60,9 @@ pub fn ReviewQueuePanel(
     let sh_edit_name = RwSignal::new(String::new());
     let sh_edit_org = RwSignal::new(String::new());
     let sh_edit_role = RwSignal::new(String::new());
+
+    // Proposal Draft Review Modal state
+    let active_draft_proposal = RwSignal::new(Option::<ProjectProposalDto>::None);
 
     // Load subtasks when move target project changes
     Effect::new(move |_| {
@@ -512,6 +519,36 @@ pub fn ReviewQueuePanel(
         });
     };
 
+    let review_skill = move |skill_id: String, action: ReviewSkillAction| {
+        if !auth.can_write() || busy.get() {
+            return;
+        }
+        busy.set(true);
+        local_error.set(None);
+        spawn_local(async move {
+            let req = ReviewSkillRequest { action };
+            match api_post_json::<ProjectSkillDto, _>(
+                &format!("/projects/skills/{skill_id}/review"),
+                &req,
+            )
+            .await
+            {
+                Ok(_) => {
+                    if busy.try_get_untracked().is_some() {
+                        busy.set(false);
+                        on_mutated.run(Some(i18n.t("projects.skillReviewedToast")));
+                    }
+                }
+                Err(e) => {
+                    if busy.try_get_untracked().is_some() {
+                        busy.set(false);
+                        local_error.set(Some(e));
+                    }
+                }
+            }
+        });
+    };
+
     view! {
         <div class="flex-col gap-4">
             // Top Summary & Bulk Approve High-Confidence Bar
@@ -550,13 +587,22 @@ pub fn ReviewQueuePanel(
 
             {move || {
                 let q = queue.get();
-                let m1_proposals: Vec<ProjectProposalDto> = q
-                    .proposals
-                    .into_iter()
-                    .filter(|p| matches!(p.proposal_type, ProposalType::SubtaskUpdate | ProposalType::ProjectBriefUpdate))
-                    .collect();
+                let mut m2_proposals: Vec<ProjectProposalDto> = Vec::new();
+                let mut m1_proposals: Vec<ProjectProposalDto> = Vec::new();
+                for prop in q.proposals {
+                    match prop.proposal_type {
+                        ProposalType::DraftEmail
+                        | ProposalType::Alert
+                        | ProposalType::SkillUpdate => m2_proposals.push(prop),
+                        ProposalType::SubtaskUpdate | ProposalType::ProjectBriefUpdate => {
+                            m1_proposals.push(prop)
+                        }
+                    }
+                }
 
-                if q.suggested_projects.is_empty()
+                if m2_proposals.is_empty()
+                    && q.suggested_skills.is_empty()
+                    && q.suggested_projects.is_empty()
                     && q.suggested_subtasks.is_empty()
                     && m1_proposals.is_empty()
                     && q.pending_links.is_empty()
@@ -575,6 +621,127 @@ pub fn ReviewQueuePanel(
 
                 view! {
                     <div class="flex-col gap-5">
+                        // Section 0 (Top Priority): Proposed Actions & Drafts (Milestone 2)
+                        {(!m2_proposals.is_empty()).then(|| view! {
+                            <div
+                                class="glass-panel p-4 flex-col gap-3"
+                                style="border-left: 3px solid var(--accent-primary);"
+                            >
+                                <h4 class="m-0 text-sm font-semibold flex items-center gap-2">
+                                    <Icon kind=IconKind::Zap size=15 style="color: var(--accent-primary);" />
+                                    {tr!(i18n, "projects.reviewSectionActionsDrafts")}
+                                    <span class="badge badge-warning">{m2_proposals.len()}</span>
+                                </h4>
+                                {m2_proposals.into_iter().map(|prop| view! {
+                                    <Milestone2ProposalCard
+                                        proposal=prop
+                                        show_project_badge=true
+                                        on_review_draft=Callback::new(move |p| active_draft_proposal.set(Some(p)))
+                                        on_mutated=on_mutated
+                                        on_open_project=on_open_project
+                                    />
+                                }).collect_view()}
+                            </div>
+                        })}
+
+                        // Section 0b: Suggested Skills (Milestone 2)
+                        {(!q.suggested_skills.is_empty()).then(|| view! {
+                            <div class="glass-panel p-4 flex-col gap-3">
+                                <h4 class="m-0 text-sm font-semibold flex items-center gap-2">
+                                    <Icon kind=IconKind::Sparkles size=15 style="color: var(--accent-primary);" />
+                                    {tr!(i18n, "projects.reviewSectionSkills")}
+                                    <span class="badge badge-warning">{q.suggested_skills.len()}</span>
+                                </h4>
+                                {q.suggested_skills.into_iter().map(|sk| {
+                                    let sid_app = StoredValue::new(sk.id.clone());
+                                    let sid_rej = StoredValue::new(sk.id.clone());
+                                    let pid_open = sk.project_id.clone();
+                                    let action_lbl = skill_action_type_label(i18n, sk.action_type);
+                                    let min_pct = (sk.min_confidence.clamp(0.0, 1.0) * 100.0).round() as i64;
+
+                                    view! {
+                                        <div
+                                            class="p-3 flex-col gap-2"
+                                            style="border-radius: var(--radius-md); background: var(--bg-tertiary); border: 1px solid var(--border-color);"
+                                        >
+                                            <div class="flex items-start justify-between gap-2 flex-wrap">
+                                                <div class="flex-col gap-1 min-w-0" style="flex: 1;">
+                                                    <div class="flex items-center gap-2 flex-wrap">
+                                                        {sk.project_name.clone().map(|pn| {
+                                                            let pid_c = pid_open.clone();
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="badge badge-accent"
+                                                                    style="border: none; cursor: pointer;"
+                                                                    on:click=move |_| {
+                                                                        if let Some(pid) = pid_c.clone() {
+                                                                            on_open_project.run(pid);
+                                                                        }
+                                                                    }
+                                                                >
+                                                                    {pn}
+                                                                </button>
+                                                            }
+                                                        })}
+                                                        <strong class="text-sm">{sk.name}</strong>
+                                                        <span class="badge badge-accent">{action_lbl}</span>
+                                                        {sk.target_role_hint.clone().filter(|r| !r.trim().is_empty()).map(|role| view! {
+                                                            <span class="badge badge-info">
+                                                                {tr!(i18n, "projects.skillTargetRoleLabel")}{": "}{role}
+                                                            </span>
+                                                        })}
+                                                        <span class="badge badge-muted">
+                                                            {i18n.tf("projects.skillMinConfBadge", &[("pct", &min_pct.to_string())])}
+                                                        </span>
+                                                    </div>
+                                                    {(!sk.description.trim().is_empty()).then(|| view! {
+                                                        <p class="text-xs text-secondary m-0">{sk.description}</p>
+                                                    })}
+                                                </div>
+
+                                                <Show when=move || auth.can_write()>
+                                                    <div class="flex items-center gap-1 flex-shrink-0">
+                                                        <button
+                                                            type="button"
+                                                            class="btn btn-primary btn-xs rounded-full"
+                                                            disabled=move || busy.get()
+                                                            on:click=move |_| review_skill(sid_app.get_value(), ReviewSkillAction::Activate)
+                                                        >
+                                                            <Icon kind=IconKind::Check size=11 />
+                                                            {tr!(i18n, "projects.skillApproveActivateBtn")}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="btn btn-outline-danger btn-xs rounded-full"
+                                                            disabled=move || busy.get()
+                                                            on:click=move |_| review_skill(sid_rej.get_value(), ReviewSkillAction::Reject)
+                                                        >
+                                                            {tr!(i18n, "common.dismiss")}
+                                                        </button>
+                                                    </div>
+                                                </Show>
+                                            </div>
+
+                                            <div
+                                                class="p-2 flex-col gap-1 text-xs"
+                                                style="border-radius: var(--radius-sm); background: var(--bg-secondary);"
+                                            >
+                                                <div>
+                                                    <strong class="text-secondary">{tr!(i18n, "projects.skillTriggerLabel")}{": "}</strong>
+                                                    <span class="text-primary" style="white-space: pre-wrap;">{sk.trigger_criteria}</span>
+                                                </div>
+                                                <div>
+                                                    <strong class="text-secondary">{tr!(i18n, "projects.skillInstructionsLabel")}{": "}</strong>
+                                                    <span class="text-secondary" style="white-space: pre-wrap;">{sk.action_instructions}</span>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        })}
+
                         // Section 1: Suggested Projects & Subtasks
                         {has_suggested.then(|| view! {
                             <div class="glass-panel p-4 flex-col gap-3">
@@ -1355,6 +1522,12 @@ pub fn ReviewQueuePanel(
                     </div>
                 }.into_any()
             }}
+
+            <ProposalDraftReviewModal
+                proposal=active_draft_proposal
+                on_mutated=on_mutated
+                on_open_project=on_open_project
+            />
         </div>
     }
 }

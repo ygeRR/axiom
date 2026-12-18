@@ -1,5 +1,6 @@
 pub mod detail;
 pub mod review;
+pub mod skills;
 
 use crate::api::{api_download_blob, api_get, api_post_json, api_put_json, format_tr_datetime};
 use crate::context::{use_auth, use_ws};

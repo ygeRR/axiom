@@ -10,11 +10,14 @@ use crate::components::select::{CustomSelect, SelectOption};
 use crate::context::{use_auth, use_chat};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
+use axiom_shared::projects::{ProjectStatus, ProjectSummaryDto};
 use axiom_shared::{
     ChatCitationDto, ChatMessageDto, ChatSearchResultDto, ChatSessionDto, EmailAccountDto,
 };
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Utc};
 use leptos::prelude::*;
+use leptos_router::components::A;
+use leptos_router::hooks::use_query_map;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -55,8 +58,12 @@ pub fn ChatPage() -> impl IntoView {
     let i18n = use_i18n();
     let auth = use_auth();
     let chat = use_chat();
+    let query_map = use_query_map();
 
     let accounts = RwSignal::new(Vec::<EmailAccountDto>::new());
+    let projects = RwSignal::new(Vec::<ProjectSummaryDto>::new());
+    let projects_loaded = RwSignal::new(false);
+    let handled_project_query = RwSignal::new(Option::<String>::None);
     let search_query = RwSignal::new(String::new());
     let server_search_results = RwSignal::new(Vec::<ChatSearchResultDto>::new());
     let sidebar_open = RwSignal::new(true);
@@ -80,11 +87,67 @@ pub fn ChatPage() -> impl IntoView {
                     accounts.set(accts);
                 }
             }
+            if let Ok(projs) = api_get::<Vec<ProjectSummaryDto>>("/projects").await {
+                if projects.try_get_untracked().is_some() {
+                    projects.set(projs);
+                }
+            }
+            if projects_loaded.try_get_untracked().is_some() {
+                projects_loaded.set(true);
+            }
         });
     });
 
-    // Auto-select first session if none selected
+    // Handle /chat?project=<id> deep-link: select existing Project-scoped session or create one
     Effect::new(move |_| {
+        let qm = query_map.get();
+        let target_pid = qm
+            .get("project")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let Some(pid) = target_pid else {
+            handled_project_query.set(None);
+            return;
+        };
+
+        if !chat.sessions_loaded.get() || !projects_loaded.get() {
+            return;
+        }
+        if handled_project_query.get_untracked().as_deref() == Some(pid.as_str()) {
+            return;
+        }
+        handled_project_query.set(Some(pid.clone()));
+        chat.new_session_account_scope.set(None);
+        chat.new_session_project_scope.set(Some(pid.clone()));
+
+        if let Some(existing) = chat
+            .sessions
+            .get_untracked()
+            .into_iter()
+            .find(|s| s.project_scope_id.as_deref() == Some(pid.as_str()))
+        {
+            chat.select_session(existing.id);
+        } else if auth.can_write() {
+            let title = projects
+                .get_untracked()
+                .into_iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.name);
+            chat.create_new_session_scoped(title, None, Some(pid));
+        }
+    });
+
+    // Auto-select first session if none selected (unless a ?project=<id> deep-link is pending)
+    Effect::new(move |_| {
+        let qm = query_map.get();
+        let has_proj_param = qm
+            .get("project")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if has_proj_param && handled_project_query.get().is_none() {
+            return;
+        }
         let list = chat.sessions.get();
         if chat.active_session_id.get().is_none() {
             if let Some(first) = list.first() {
@@ -232,33 +295,65 @@ pub fn ChatPage() -> impl IntoView {
                     </div>
 
                     <div class="chat-scope-picker">
-                        <label class="text-xs text-muted">{tr!(i18n, "chat.accountScopeLabel")}</label>
+                        <label class="text-xs text-muted">{tr!(i18n, "chat.scopeLabel")}</label>
                         <CustomSelect
                             compact=true
-                            icon=IconKind::Mail
+                            icon=IconKind::Filter
                             options=Signal::derive(move || {
-                                let mut opts = vec![SelectOption::new("", i18n.t("chat.accountScopeAll"))];
+                                let mut opts = vec![SelectOption::new("", i18n.t("chat.scopeAllMail"))];
+                                let acct_badge = i18n.t("chat.scopeBadgeAccount");
                                 for a in accounts.get() {
-                                    opts.push(SelectOption::new(
-                                        a.id,
+                                    opts.push(SelectOption::with_badge(
+                                        format!("acct:{}", a.id),
                                         format!("{} ({})", a.display_name, a.email_address),
+                                        acct_badge.clone(),
+                                    ));
+                                }
+                                let proj_badge = i18n.t("chat.scopeBadgeProject");
+                                for p in projects
+                                    .get()
+                                    .into_iter()
+                                    .filter(|p| p.status != ProjectStatus::Archived)
+                                {
+                                    opts.push(SelectOption::with_badge(
+                                        format!("proj:{}", p.id),
+                                        p.name,
+                                        proj_badge.clone(),
                                     ));
                                 }
                                 opts
                             })
                             value=Signal::derive(move || {
-                                active_session
-                                    .get()
-                                    .and_then(|s| s.account_scope_id)
-                                    .or_else(|| chat.new_session_account_scope.get())
-                                    .unwrap_or_default()
+                                if let Some(sess) = active_session.get() {
+                                    if let Some(pid) = sess.project_scope_id {
+                                        return format!("proj:{pid}");
+                                    }
+                                    if let Some(aid) = sess.account_scope_id {
+                                        return format!("acct:{aid}");
+                                    }
+                                    return String::new();
+                                }
+                                if let Some(pid) = chat.new_session_project_scope.get() {
+                                    return format!("proj:{pid}");
+                                }
+                                if let Some(aid) = chat.new_session_account_scope.get() {
+                                    return format!("acct:{aid}");
+                                }
+                                String::new()
                             })
                             on_change=Callback::new(move |val: String| {
-                                let next = if val.trim().is_empty() { None } else { Some(val) };
-                                chat.new_session_account_scope.set(next.clone());
+                                let (next_acct, next_proj) = if let Some(pid) = val.strip_prefix("proj:") {
+                                    (None, Some(pid.to_string()))
+                                } else if let Some(aid) = val.strip_prefix("acct:") {
+                                    (Some(aid.to_string()), None)
+                                } else {
+                                    (None, None)
+                                };
+                                chat.new_session_account_scope.set(next_acct.clone());
+                                chat.new_session_project_scope.set(next_proj.clone());
                                 if let Some(sid) = chat.active_session_id.get_untracked() {
                                     if auth.can_write() {
-                                        chat.update_session_scope(sid, next);
+                                        chat.update_session_scopes(sid, next_acct, next_proj);
                                     }
                                 }
                             })
@@ -290,6 +385,7 @@ pub fn ChatPage() -> impl IntoView {
                                         render_session_row(
                                             s,
                                             chat,
+                                            projects,
                                             auth.can_write(),
                                             editing_session_id,
                                             editing_session_title,
@@ -346,6 +442,7 @@ pub fn ChatPage() -> impl IntoView {
                                             render_session_row(
                                                 s,
                                                 chat,
+                                                projects,
                                                 auth.can_write(),
                                                 editing_session_id,
                                                 editing_session_title,
@@ -386,6 +483,25 @@ pub fn ChatPage() -> impl IntoView {
                                 .unwrap_or(scope_id);
                             Some(view! {
                                 <span class="badge badge-info text-xs">{acct_label}</span>
+                            })
+                        }}
+                        {move || {
+                            let proj_id = active_session.get().and_then(|s| s.project_scope_id)?;
+                            let proj_name = projects
+                                .get()
+                                .into_iter()
+                                .find(|p| p.id == proj_id)
+                                .map(|p| p.name)
+                                .unwrap_or_else(|| i18n.t("chat.scopeBadgeProject"));
+                            Some(view! {
+                                <A
+                                    href=format!("/projects/{proj_id}")
+                                    attr:class="badge badge-accent text-xs flex items-center gap-1"
+                                    attr:style="text-decoration: none;"
+                                >
+                                    <Icon kind=IconKind::Folder size=11 />
+                                    <span>{proj_name}</span>
+                                </A>
                             })
                         }}
                     </div>
@@ -593,9 +709,11 @@ pub fn ChatPage() -> impl IntoView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_session_row(
     s: ChatSessionDto,
     chat: crate::chat_ctx::ChatContext,
+    projects: RwSignal<Vec<ProjectSummaryDto>>,
     can_write: bool,
     editing_session_id: RwSignal<Option<String>>,
     editing_session_title: RwSignal<String>,
@@ -612,6 +730,7 @@ fn render_session_row(
     let title_orig = s.title.clone();
     let title_for_edit = s.title.clone();
     let is_pinned = s.is_pinned;
+    let project_scope_id = StoredValue::new(s.project_scope_id.clone());
     let preview = s
         .last_message
         .as_ref()
@@ -701,6 +820,23 @@ fn render_session_row(
                                 }}
                                 <span class="truncate">{title_orig.clone()}</span>
                             </div>
+                            {move || {
+                                let pid = project_scope_id.get_value()?;
+                                let pname = projects
+                                    .get()
+                                    .into_iter()
+                                    .find(|p| p.id == pid)
+                                    .map(|p| p.name)
+                                    .unwrap_or_else(|| i18n.t("chat.scopeBadgeProject"));
+                                Some(view! {
+                                    <div class="mt-0.5">
+                                        <span class="badge badge-accent inline-flex items-center gap-1" style="font-size: 0.65rem; max-width: 100%;">
+                                            <Icon kind=IconKind::Folder size=10 />
+                                            <span class="truncate">{pname}</span>
+                                        </span>
+                                    </div>
+                                })
+                            }}
                             <div class="chat-session-preview">{preview.clone()}</div>
                         </button>
                         {if can_write {

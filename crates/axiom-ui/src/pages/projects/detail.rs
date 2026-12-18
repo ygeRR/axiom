@@ -5,6 +5,9 @@ use crate::components::select::{CustomSelect, SelectOption};
 use crate::context::use_auth;
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
+use crate::pages::projects::skills::{
+    Milestone2ProposalCard, ProjectSkillsTab, ProposalDraftReviewModal,
+};
 use crate::pages::projects::{
     format_confidence_pct, link_source_label, memory_fact_type_label, memory_source_label,
     priority_badge_class, priority_label, project_status_badge_class, project_status_label,
@@ -16,13 +19,15 @@ use axiom_shared::projects::{
     MemoryFactType, MergeProjectRequest, MergeSubtaskRequest, ProjectBriefUpdateProposalPayload,
     ProjectDetailDto, ProjectLinkedEmailDto, ProjectMemoryFactDto, ProjectProposalDto,
     ProjectStakeholderDto, ProjectStatus, ProjectSubtaskDto, ProjectSummaryDto, ProposalM1Action,
-    ProposalType, ReviewDecisionAction, ReviewDecisionRequest, ReviewLinkAction, ReviewLinkRequest,
-    ReviewStatus, SubtaskKind, SubtaskStatus, SubtaskUpdateProposalPayload,
-    UpdateMemoryFactRequest, UpdateProjectRequest, UpdateSubtaskRequest, UpsertStakeholderRequest,
+    ProposalStatus, ProposalType, ReviewDecisionAction, ReviewDecisionRequest, ReviewLinkAction,
+    ReviewLinkRequest, ReviewStatus, SkillStatus, SubtaskKind, SubtaskStatus,
+    SubtaskUpdateProposalPayload, UpdateMemoryFactRequest, UpdateProjectRequest,
+    UpdateSubtaskRequest, UpsertStakeholderRequest,
 };
 use axiom_shared::Priority;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
+use leptos_router::components::A;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -32,6 +37,7 @@ use wasm_bindgen_futures::spawn_local;
 enum DetailSubTab {
     WorkstreamsMail,
     Stakeholders,
+    Skills,
     MemoryRules,
 }
 
@@ -58,6 +64,14 @@ pub fn ProjectDetailPanel(
     let expanded_emails = RwSignal::new(HashSet::<String>::new());
     let modal_email_id = RwSignal::new(Option::<String>::None);
     let compose_launch = RwSignal::new(Option::<ComposeLaunchPayload>::None);
+    let active_draft_proposal = RwSignal::new(Option::<ProjectProposalDto>::None);
+
+    let detail_skills_sig = Signal::derive(move || {
+        detail.get().map(|d| d.skills).unwrap_or_default()
+    });
+    let detail_stakeholders_sig = Signal::derive(move || {
+        detail.get().map(|d| d.stakeholders).unwrap_or_default()
+    });
 
     // Edit Project header modal
     let edit_proj_open = RwSignal::new(false);
@@ -1343,7 +1357,24 @@ pub fn ProjectDetailPanel(
                 let brief_proposals: Vec<ProjectProposalDto> = d
                     .proposals
                     .iter()
-                    .filter(|p| p.proposal_type == ProposalType::ProjectBriefUpdate)
+                    .filter(|p| {
+                        p.proposal_type == ProposalType::ProjectBriefUpdate
+                            && p.status == ProposalStatus::NeedsReview
+                    })
+                    .cloned()
+                    .collect();
+                let m2_pending_proposals: Vec<ProjectProposalDto> = d
+                    .proposals
+                    .iter()
+                    .filter(|p| {
+                        p.status == ProposalStatus::NeedsReview
+                            && matches!(
+                                p.proposal_type,
+                                ProposalType::DraftEmail
+                                    | ProposalType::Alert
+                                    | ProposalType::SkillUpdate
+                            )
+                    })
                     .cloned()
                     .collect();
 
@@ -1364,7 +1395,17 @@ pub fn ProjectDetailPanel(
                 let stakeholders = d.stakeholders.clone();
                 let memory_facts = d.memory_facts.clone();
                 let sh_count = stakeholders.len();
+                let skills_count = d.skills.len();
+                let skills_pending_count = d
+                    .skills
+                    .iter()
+                    .filter(|s| {
+                        s.status == SkillStatus::Suggested
+                            || s.review_status == ReviewStatus::NeedsReview
+                    })
+                    .count();
                 let mem_count = memory_facts.len();
+                let chat_href = format!("/chat?project={}", proj.id);
 
                 view! {
                     <div class="flex-col gap-4">
@@ -1398,80 +1439,90 @@ pub fn ProjectDetailPanel(
                                 </div>
                             </div>
 
-                            <Show when=move || auth.can_write()>
-                                <div class="flex items-center gap-2 flex-wrap">
-                                    {proj_needs_rev.then(|| view! {
-                                        <>
-                                            <button
-                                                type="button"
-                                                class="btn btn-primary btn-xs rounded-full"
-                                                disabled=move || busy.get()
-                                                on:click=move |_| review_current_project(ReviewDecisionAction::Approve)
-                                            >
-                                                <Icon kind=IconKind::Check size=12 />
-                                                {tr!(i18n, "projects.approveBtn")}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="btn btn-outline-danger btn-xs rounded-full"
-                                                disabled=move || busy.get()
-                                                on:click=move |_| review_current_project(ReviewDecisionAction::Reject)
-                                            >
-                                                {tr!(i18n, "common.dismiss")}
-                                            </button>
-                                        </>
-                                    })}
-                                    <button
-                                        type="button"
-                                        class="btn btn-secondary btn-xs rounded-full"
-                                        on:click=move |_| proj_for_edit.with_value(|p| open_edit_project(p))
-                                    >
-                                        <Icon kind=IconKind::Edit size=12 />
-                                        {tr!(i18n, "common.edit")}
-                                    </button>
-                                    {has_other_projects.then(|| view! {
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <A
+                                    href=chat_href
+                                    attr:class="btn btn-secondary btn-xs rounded-full"
+                                >
+                                    <Icon kind=IconKind::MessageSquare size=12 style="color: var(--accent-primary);" />
+                                    {tr!(i18n, "projects.askInChatBtn")}
+                                </A>
+
+                                <Show when=move || auth.can_write()>
+                                    <div class="flex items-center gap-2 flex-wrap">
+                                        {proj_needs_rev.then(|| view! {
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-primary btn-xs rounded-full"
+                                                    disabled=move || busy.get()
+                                                    on:click=move |_| review_current_project(ReviewDecisionAction::Approve)
+                                                >
+                                                    <Icon kind=IconKind::Check size=12 />
+                                                    {tr!(i18n, "projects.approveBtn")}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-outline-danger btn-xs rounded-full"
+                                                    disabled=move || busy.get()
+                                                    on:click=move |_| review_current_project(ReviewDecisionAction::Reject)
+                                                >
+                                                    {tr!(i18n, "common.dismiss")}
+                                                </button>
+                                            </>
+                                        })}
                                         <button
                                             type="button"
                                             class="btn btn-secondary btn-xs rounded-full"
-                                            on:click=move |_| {
-                                                merge_target_pid.set(String::new());
-                                                merge_proj_open.set(true);
+                                            on:click=move |_| proj_for_edit.with_value(|p| open_edit_project(p))
+                                        >
+                                            <Icon kind=IconKind::Edit size=12 />
+                                            {tr!(i18n, "common.edit")}
+                                        </button>
+                                        {has_other_projects.then(|| view! {
+                                            <button
+                                                type="button"
+                                                class="btn btn-secondary btn-xs rounded-full"
+                                                on:click=move |_| {
+                                                    merge_target_pid.set(String::new());
+                                                    merge_proj_open.set(true);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::GitBranch size=12 />
+                                                {tr!(i18n, "projects.mergeBtn")}
+                                            </button>
+                                        })}
+                                        <Show
+                                            when=move || confirm_delete_proj.get()
+                                            fallback=move || view! {
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-outline-danger btn-xs rounded-full"
+                                                    on:click=move |_| confirm_delete_proj.set(true)
+                                                >
+                                                    <Icon kind=IconKind::Trash size=12 />
+                                                </button>
                                             }
                                         >
-                                            <Icon kind=IconKind::GitBranch size=12 />
-                                            {tr!(i18n, "projects.mergeBtn")}
-                                        </button>
-                                    })}
-                                    <Show
-                                        when=move || confirm_delete_proj.get()
-                                        fallback=move || view! {
                                             <button
                                                 type="button"
                                                 class="btn btn-outline-danger btn-xs rounded-full"
-                                                on:click=move |_| confirm_delete_proj.set(true)
+                                                disabled=move || busy.get()
+                                                on:click=on_delete_project
                                             >
-                                                <Icon kind=IconKind::Trash size=12 />
+                                                {tr!(i18n, "common.confirmDelete")}
                                             </button>
-                                        }
-                                    >
-                                        <button
-                                            type="button"
-                                            class="btn btn-outline-danger btn-xs rounded-full"
-                                            disabled=move || busy.get()
-                                            on:click=on_delete_project
-                                        >
-                                            {tr!(i18n, "common.confirmDelete")}
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="btn btn-ghost btn-xs rounded-full"
-                                            on:click=move |_| confirm_delete_proj.set(false)
-                                        >
-                                            {tr!(i18n, "common.cancel")}
-                                        </button>
-                                    </Show>
-                                </div>
-                            </Show>
+                                            <button
+                                                type="button"
+                                                class="btn btn-ghost btn-xs rounded-full"
+                                                on:click=move |_| confirm_delete_proj.set(false)
+                                            >
+                                                {tr!(i18n, "common.cancel")}
+                                            </button>
+                                        </Show>
+                                    </div>
+                                </Show>
+                            </div>
                         </div>
 
                         // Editable Living Brief
@@ -1598,8 +1649,27 @@ pub fn ProjectDetailPanel(
                             })}
                         </div>
 
+                        // Pending Milestone 2 Skill Proposals (Draft Emails, Alerts, Skill Updates)
+                        {(!m2_pending_proposals.is_empty()).then(|| view! {
+                            <div class="flex-col gap-2">
+                                <h4 class="m-0 text-xs font-semibold uppercase text-muted flex items-center gap-2">
+                                    <Icon kind=IconKind::Zap size=13 style="color: var(--accent-primary);" />
+                                    {tr!(i18n, "projects.pendingActionsHeading")}
+                                    <span class="badge badge-warning">{m2_pending_proposals.len()}</span>
+                                </h4>
+                                {m2_pending_proposals.into_iter().map(|prop| view! {
+                                    <Milestone2ProposalCard
+                                        proposal=prop
+                                        show_project_badge=false
+                                        on_review_draft=Callback::new(move |p| active_draft_proposal.set(Some(p)))
+                                        on_mutated=on_mutated
+                                    />
+                                }).collect_view()}
+                            </div>
+                        })}
+
                         // Detail Sub-Tabs
-                        <div class="pill-group" style="width: fit-content;">
+                        <div class="pill-group" style="width: fit-content; flex-wrap: wrap;">
                             <button
                                 type="button"
                                 class=move || if sub_tab.get() == DetailSubTab::WorkstreamsMail { "pill-btn active" } else { "pill-btn" }
@@ -1617,6 +1687,17 @@ pub fn ProjectDetailPanel(
                                 <Icon kind=IconKind::Users size=13 />
                                 {tr!(i18n, "projects.subtabStakeholders")}
                                 <span class="badge badge-muted">{sh_count}</span>
+                            </button>
+                            <button
+                                type="button"
+                                class=move || if sub_tab.get() == DetailSubTab::Skills { "pill-btn active" } else { "pill-btn" }
+                                on:click=move |_| sub_tab.set(DetailSubTab::Skills)
+                            >
+                                <Icon kind=IconKind::Zap size=13 />
+                                {tr!(i18n, "projects.subtabSkills")}
+                                <span class={if skills_pending_count > 0 { "badge badge-warning" } else { "badge badge-muted" }}>
+                                    {skills_count}
+                                </span>
                             </button>
                             <button
                                 type="button"
@@ -1912,6 +1993,15 @@ pub fn ProjectDetailPanel(
                                     </div>
                                 }.into_any()
                             }
+
+                            DetailSubTab::Skills => view! {
+                                <ProjectSkillsTab
+                                    project_id=project_id
+                                    skills=detail_skills_sig
+                                    stakeholders=detail_stakeholders_sig
+                                    on_mutated=on_mutated
+                                />
+                            }.into_any(),
 
                             DetailSubTab::MemoryRules => {
                                 let facts = memory_facts.clone();
@@ -2386,6 +2476,12 @@ pub fn ProjectDetailPanel(
             </Show>
 
             <ComposeDrawer launch=compose_launch />
+
+            <ProposalDraftReviewModal
+                proposal=active_draft_proposal
+                on_mutated=on_mutated
+                on_open_project=on_select_project
+            />
         </div>
     }
 }

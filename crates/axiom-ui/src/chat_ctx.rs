@@ -34,6 +34,7 @@ impl Drop for ActiveEventSource {
 #[derive(Clone, Copy)]
 pub struct ChatContext {
     pub sessions: RwSignal<Vec<ChatSessionDto>>,
+    pub sessions_loaded: RwSignal<bool>,
     pub active_session_id: RwSignal<Option<String>>,
     pub messages: RwSignal<Vec<ChatMessageDto>>,
     pub sending: RwSignal<bool>,
@@ -42,12 +43,14 @@ pub struct ChatContext {
     pub error_msg: RwSignal<Option<String>>,
     pub document_toast: RwSignal<Option<String>>,
     pub new_session_account_scope: RwSignal<Option<String>>,
+    pub new_session_project_scope: RwSignal<Option<String>>,
     active_streams: StoredValue<Rc<RefCell<HashMap<String, ActiveEventSource>>>, LocalStorage>,
 }
 
 impl ChatContext {
     pub fn load_sessions(&self) {
         let sessions_sig = self.sessions;
+        let loaded_sig = self.sessions_loaded;
         let err_sig = self.error_msg;
         spawn_local(async move {
             match api_get::<Vec<ChatSessionDto>>("/chat").await {
@@ -61,6 +64,9 @@ impl ChatContext {
                         err_sig.set(Some(e));
                     }
                 }
+            }
+            if loaded_sig.try_get_untracked().is_some() {
+                loaded_sig.set(true);
             }
         });
     }
@@ -108,13 +114,28 @@ impl ChatContext {
     }
 
     pub fn create_new_session(&self, title: Option<String>, account_scope_id: Option<String>) {
+        let explicit_acct = account_scope_id.is_some();
+        let acct_scope = account_scope_id.or_else(|| self.new_session_account_scope.get_untracked());
+        let proj_scope = if explicit_acct {
+            None
+        } else {
+            self.new_session_project_scope.get_untracked()
+        };
+        self.create_new_session_scoped(title, acct_scope, proj_scope);
+    }
+
+    pub fn create_new_session_scoped(
+        &self,
+        title: Option<String>,
+        account_scope_id: Option<String>,
+        project_scope_id: Option<String>,
+    ) {
         let ctx = *self;
-        let scope = account_scope_id.or_else(|| ctx.new_session_account_scope.get_untracked());
         spawn_local(async move {
             let req = CreateChatSessionRequest {
                 title,
-                account_scope_id: scope,
-                project_scope_id: None,
+                account_scope_id,
+                project_scope_id,
                 branch_from_session_id: None,
                 branch_up_to_message_id: None,
             };
@@ -148,7 +169,7 @@ impl ChatContext {
                     let req = CreateChatSessionRequest {
                         title: None,
                         account_scope_id: ctx.new_session_account_scope.get_untracked(),
-                        project_scope_id: None,
+                        project_scope_id: ctx.new_session_project_scope.get_untracked(),
                         branch_from_session_id: None,
                         branch_up_to_message_id: None,
                     };
@@ -388,14 +409,15 @@ impl ChatContext {
             .as_ref()
             .map(|s| format!("{} (Branch)", s.title))
             .unwrap_or_else(|| "Branched Conversation".to_string());
-        let scope = sess_info.and_then(|s| s.account_scope_id);
+        let scope = sess_info.as_ref().and_then(|s| s.account_scope_id.clone());
+        let proj_scope = sess_info.and_then(|s| s.project_scope_id);
 
         let ctx = *self;
         spawn_local(async move {
             let req = CreateChatSessionRequest {
                 title: Some(title),
                 account_scope_id: scope,
-                project_scope_id: None,
+                project_scope_id: proj_scope,
                 branch_from_session_id: Some(sid),
                 branch_up_to_message_id: Some(message_id),
             };
@@ -460,17 +482,34 @@ impl ChatContext {
     }
 
     pub fn update_session_scope(&self, session_id: String, scope_id: Option<String>) {
+        let cur_proj = self
+            .sessions
+            .get_untracked()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .and_then(|s| s.project_scope_id);
+        self.update_session_scopes(session_id, scope_id, cur_proj);
+    }
+
+    pub fn update_session_scopes(
+        &self,
+        session_id: String,
+        account_scope_id: Option<String>,
+        project_scope_id: Option<String>,
+    ) {
         let ctx = *self;
         spawn_local(async move {
-            let clean_scope = scope_id.filter(|s| !s.trim().is_empty());
-            let clear = clean_scope.is_none();
+            let clean_acct = account_scope_id.filter(|s| !s.trim().is_empty());
+            let clean_proj = project_scope_id.filter(|s| !s.trim().is_empty());
+            let clear_acct = clean_acct.is_none();
+            let clear_proj = clean_proj.is_none();
             let req = UpdateChatSessionRequest {
                 title: None,
                 is_pinned: None,
-                account_scope_id: Some(clean_scope.clone()),
-                clear_account_scope: if clear { Some(true) } else { None },
-                project_scope_id: None,
-                clear_project_scope: None,
+                account_scope_id: Some(clean_acct),
+                clear_account_scope: if clear_acct { Some(true) } else { None },
+                project_scope_id: Some(clean_proj),
+                clear_project_scope: if clear_proj { Some(true) } else { None },
             };
             if let Ok(updated) =
                 api_put_json::<ChatSessionDto, _>(&format!("/chat/{session_id}"), &req).await
@@ -478,6 +517,7 @@ impl ChatContext {
                 ctx.sessions.update(|list| {
                     if let Some(s) = list.iter_mut().find(|x| x.id == session_id) {
                         s.account_scope_id = updated.account_scope_id;
+                        s.project_scope_id = updated.project_scope_id;
                     }
                 });
             }
@@ -739,6 +779,7 @@ pub fn provide_chat_context() -> ChatContext {
     let auth = crate::context::use_auth();
     let ctx = ChatContext {
         sessions: RwSignal::new(Vec::new()),
+        sessions_loaded: RwSignal::new(false),
         active_session_id: RwSignal::new(None),
         messages: RwSignal::new(Vec::new()),
         sending: RwSignal::new(false),
@@ -747,6 +788,7 @@ pub fn provide_chat_context() -> ChatContext {
         error_msg: RwSignal::new(None),
         document_toast: RwSignal::new(None),
         new_session_account_scope: RwSignal::new(None),
+        new_session_project_scope: RwSignal::new(None),
         active_streams: StoredValue::new_local(Rc::new(RefCell::new(HashMap::new()))),
     };
     provide_context(ctx);
@@ -757,11 +799,14 @@ pub fn provide_chat_context() -> ChatContext {
         } else {
             ctx.active_streams.with_value(|m| m.borrow_mut().clear());
             ctx.sessions.set(Vec::new());
+            ctx.sessions_loaded.set(false);
             ctx.active_session_id.set(None);
             ctx.messages.set(Vec::new());
             ctx.sending.set(false);
             ctx.phase.set(None);
             ctx.streaming_msg_id.set(None);
+            ctx.new_session_account_scope.set(None);
+            ctx.new_session_project_scope.set(None);
         }
     });
 
