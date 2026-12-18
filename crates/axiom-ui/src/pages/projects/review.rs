@@ -1074,15 +1074,25 @@ pub fn ReviewQueuePanel(
                                                         });
                                                     }
                                                 >
-                                                    <Icon
-                                                        kind=if expanded_links.get().contains(&lid_chk) {
-                                                            IconKind::ChevronDown
+                                                    {move || {
+                                                        if expanded_links.get().contains(&lid_chk) {
+                                                            view! {
+                                                                <Icon
+                                                                    kind=IconKind::ChevronDown
+                                                                    size=14
+                                                                    style="color: var(--text-muted); margin-top: 2px; flex-shrink: 0;"
+                                                                />
+                                                            }.into_any()
                                                         } else {
-                                                            IconKind::ChevronRight
+                                                            view! {
+                                                                <Icon
+                                                                    kind=IconKind::ChevronRight
+                                                                    size=14
+                                                                    style="color: var(--text-muted); margin-top: 2px; flex-shrink: 0;"
+                                                                />
+                                                            }.into_any()
                                                         }
-                                                        size=14
-                                                        style="color: var(--text-muted); margin-top: 2px; flex-shrink: 0;"
-                                                    />
+                                                    }}
                                                     <div class="flex-col gap-1 min-w-0" style="flex: 1;">
                                                         <div class="flex items-center gap-2 flex-wrap">
                                                             {link.project_name.clone().map(|pn| view! {

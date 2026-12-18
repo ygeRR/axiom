@@ -662,15 +662,25 @@ pub fn DashboardPage() -> impl IntoView {
                                 });
                             }
                         >
-                            <Icon
-                                kind=if expanded_project_groups.get().contains(&key_chk) {
-                                    IconKind::ChevronDown
+                            {move || {
+                                if expanded_project_groups.get().contains(&key_chk) {
+                                    view! {
+                                        <Icon
+                                            kind=IconKind::ChevronDown
+                                            size=15
+                                            style="color: var(--text-muted);"
+                                        />
+                                    }.into_any()
                                 } else {
-                                    IconKind::ChevronRight
+                                    view! {
+                                        <Icon
+                                            kind=IconKind::ChevronRight
+                                            size=15
+                                            style="color: var(--text-muted);"
+                                        />
+                                    }.into_any()
                                 }
-                                size=15
-                                style="color: var(--text-muted);"
-                            />
+                            }}
                         </button>
 
                         <div class="flex-col gap-1 min-w-0" style="flex: 1;">

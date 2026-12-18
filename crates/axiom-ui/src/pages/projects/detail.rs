@@ -937,15 +937,25 @@ pub fn ProjectDetailPanel(
                             });
                         }
                     >
-                        <Icon
-                            kind=if expanded_emails.get().contains(&link_id_chk) {
-                                IconKind::ChevronDown
+                        {move || {
+                            if expanded_emails.get().contains(&link_id_chk) {
+                                view! {
+                                    <Icon
+                                        kind=IconKind::ChevronDown
+                                        size=14
+                                        style="color: var(--text-muted); margin-top: 2px; flex-shrink: 0;"
+                                    />
+                                }.into_any()
                             } else {
-                                IconKind::ChevronRight
+                                view! {
+                                    <Icon
+                                        kind=IconKind::ChevronRight
+                                        size=14
+                                        style="color: var(--text-muted); margin-top: 2px; flex-shrink: 0;"
+                                    />
+                                }.into_any()
                             }
-                            size=14
-                            style="color: var(--text-muted); margin-top: 2px; flex-shrink: 0;"
-                        />
+                        }}
                         <div class="flex-col gap-1 min-w-0" style="flex: 1;">
                             <div class="flex items-center gap-2 flex-wrap">
                                 <Icon kind=IconKind::Mail size=12 style="color: var(--accent-primary); flex-shrink: 0;" />
@@ -1057,15 +1067,25 @@ pub fn ProjectDetailPanel(
                             });
                         }
                     >
-                        <Icon
-                            kind=if expanded_subtasks.get().contains(&sid_chk) {
-                                IconKind::ChevronDown
+                        {move || {
+                            if expanded_subtasks.get().contains(&sid_chk) {
+                                view! {
+                                    <Icon
+                                        kind=IconKind::ChevronDown
+                                        size=15
+                                        style="color: var(--text-muted); margin-top: 2px; flex-shrink: 0;"
+                                    />
+                                }.into_any()
                             } else {
-                                IconKind::ChevronRight
+                                view! {
+                                    <Icon
+                                        kind=IconKind::ChevronRight
+                                        size=15
+                                        style="color: var(--text-muted); margin-top: 2px; flex-shrink: 0;"
+                                    />
+                                }.into_any()
                             }
-                            size=15
-                            style="color: var(--text-muted); margin-top: 2px; flex-shrink: 0;"
-                        />
+                        }}
                         <div class="flex-col gap-1 min-w-0" style="flex: 1;">
                             <div class="flex items-center gap-2 flex-wrap">
                                 <strong class="text-sm" style="color: var(--text-primary); word-break: break-word;">

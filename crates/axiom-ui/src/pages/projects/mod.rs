@@ -431,12 +431,32 @@ pub fn ProjectsPage() -> impl IntoView {
     let reload_seq = RwSignal::new(0u64);
     let trigger_reload = move || reload_seq.update(|v| *v = v.wrapping_add(1));
 
+    let resolve_tab_for_project = move |pid: &str| {
+        match projects
+            .get_untracked()
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.status)
+        {
+            Some(ProjectStatus::Archived) => ProjectsTab::Archived,
+            Some(_) => ProjectsTab::Active,
+            None => {
+                if active_tab.get_untracked() == ProjectsTab::Archived {
+                    ProjectsTab::Archived
+                } else {
+                    ProjectsTab::Active
+                }
+            }
+        }
+    };
+
     // Sync route :id param and ?tab= query param
     Effect::new(move |_| {
         let pm = params.get();
         if let Some(pid) = pm.get("id").filter(|s| !s.trim().is_empty()) {
+            let target_tab = resolve_tab_for_project(&pid);
             selected_project_id.set(Some(pid));
-            active_tab.set(ProjectsTab::Active);
+            active_tab.set(target_tab);
         }
     });
 
@@ -478,12 +498,19 @@ pub fn ProjectsPage() -> impl IntoView {
             match list_res {
                 Ok(list) => {
                     if projects.try_get_untracked().is_some() {
+                        let was_empty = projects.get_untracked().is_empty();
                         let cur_sel = selected_project_id.get_untracked();
-                        let still_exists = cur_sel
+                        let selected_match = cur_sel
                             .as_deref()
-                            .map(|id| list.iter().any(|p| p.id == id))
-                            .unwrap_or(false);
-                        if !still_exists {
+                            .and_then(|id| list.iter().find(|p| p.id == id));
+                        if let Some(matched) = selected_match {
+                            if was_empty
+                                && matched.status == ProjectStatus::Archived
+                                && active_tab.get_untracked() != ProjectsTab::Review
+                            {
+                                active_tab.set(ProjectsTab::Archived);
+                            }
+                        } else {
                             let tab = active_tab.get_untracked();
                             let next = list
                                 .iter()
@@ -672,8 +699,9 @@ pub fn ProjectsPage() -> impl IntoView {
 
     let nav_for_select = navigate.clone();
     let on_select_project = Callback::new(move |pid: String| {
+        let target_tab = resolve_tab_for_project(&pid);
         selected_project_id.set(Some(pid.clone()));
-        active_tab.set(ProjectsTab::Active);
+        active_tab.set(target_tab);
         nav_for_select(&format!("/projects/{pid}"), Default::default());
     });
 
