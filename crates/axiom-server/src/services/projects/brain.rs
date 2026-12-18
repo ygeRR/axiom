@@ -121,6 +121,15 @@ struct MemoryFactRow {
     weight: f64,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LlmRoutingResponse {
@@ -144,9 +153,17 @@ struct LlmRoutingResponse {
     subtask_update: Option<LlmSubtaskUpdate>,
     #[serde(default, alias = "project_brief_update")]
     project_brief_update: Option<String>,
-    #[serde(default, alias = "stakeholder_updates")]
+    #[serde(
+        default,
+        alias = "stakeholder_updates",
+        deserialize_with = "deserialize_null_default"
+    )]
     stakeholder_updates: Vec<LlmStakeholderUpdate>,
-    #[serde(default, alias = "triggered_skills")]
+    #[serde(
+        default,
+        alias = "triggered_skills",
+        deserialize_with = "deserialize_null_default"
+    )]
     triggered_skills: Vec<LlmTriggeredSkill>,
     #[serde(default, alias = "suggested_skill")]
     suggested_skill: Option<LlmSuggestedSkill>,
@@ -187,9 +204,11 @@ enum LlmEmailRecipient {
     Structured {
         #[serde(default)]
         name: Option<String>,
-        address: String,
+        #[serde(default)]
+        address: Option<String>,
     },
     Plain(String),
+    Other(#[allow(dead_code)] serde::de::IgnoredAny),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -197,9 +216,9 @@ enum LlmEmailRecipient {
 struct LlmSkillDraftEmail {
     #[serde(default, alias = "target_role")]
     target_role: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     to: Vec<LlmEmailRecipient>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cc: Vec<LlmEmailRecipient>,
     #[serde(
         default,
@@ -388,7 +407,7 @@ struct ThreadDigest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LlmDiscoveryResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     clusters: Vec<LlmDiscoveryCluster>,
 }
 
@@ -407,11 +426,15 @@ struct LlmDiscoveryCluster {
     confidence: Option<f64>,
     #[serde(default)]
     rationale: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     subtasks: Vec<LlmDiscoverySubtask>,
-    #[serde(default, alias = "unassigned_thread_ids")]
+    #[serde(
+        default,
+        alias = "unassigned_thread_ids",
+        deserialize_with = "deserialize_null_default"
+    )]
     unassigned_thread_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     stakeholders: Vec<LlmStakeholderUpdate>,
 }
 
@@ -432,7 +455,11 @@ struct LlmDiscoverySubtask {
     living_summary: Option<String>,
     #[serde(default, alias = "next_step")]
     next_step: Option<String>,
-    #[serde(default, alias = "thread_ids")]
+    #[serde(
+        default,
+        alias = "thread_ids",
+        deserialize_with = "deserialize_null_default"
+    )]
     thread_ids: Vec<String>,
 }
 
@@ -2740,8 +2767,14 @@ fn validate_draft_recipients(raw: &[LlmEmailRecipient]) -> Vec<EmailAddressDto> 
     let mut out = Vec::new();
     for item in raw {
         let (raw_name, raw_addr) = match item {
-            LlmEmailRecipient::Structured { name, address } => (name.as_deref(), address.as_str()),
+            LlmEmailRecipient::Structured {
+                name,
+                address: Some(addr),
+            } => (name.as_deref(), addr.as_str()),
             LlmEmailRecipient::Plain(s) => (None, s.as_str()),
+            LlmEmailRecipient::Structured { address: None, .. } | LlmEmailRecipient::Other(_) => {
+                continue;
+            }
         };
         if raw_addr.contains('\r') || raw_addr.contains('\n') {
             continue;
@@ -4057,4 +4090,66 @@ fn persist_discovery_batch_sync(
 
     tx.commit()?;
     Ok((created_projects, created_subtasks, created_links))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llm_routing_response_tolerates_null_arrays_and_malformed_recipient_entries() {
+        let null_arrays_json = json!({
+            "decision": "link_existing",
+            "confidence": 0.85,
+            "projectId": "proj-1",
+            "stakeholderUpdates": null,
+            "triggeredSkills": null,
+            "suggestedSkill": null
+        });
+        let parsed_nulls: LlmRoutingResponse = serde_json::from_value(null_arrays_json)
+            .expect("null stakeholderUpdates/triggeredSkills must deserialize to empty Vec");
+        assert!(parsed_nulls.stakeholder_updates.is_empty());
+        assert!(parsed_nulls.triggered_skills.is_empty());
+
+        let draft_with_nulls_json = json!({
+            "decision": "link_existing",
+            "confidence": 0.92,
+            "projectId": "proj-1",
+            "stakeholderUpdates": null,
+            "triggeredSkills": [
+                {
+                    "skillId": "skill-1",
+                    "confidence": 0.9,
+                    "rationale": "Participant swap",
+                    "proposalType": "draft_email",
+                    "title": "Notify vendor",
+                    "draftEmail": {
+                        "targetRole": "Event Service Provider",
+                        "to": [
+                            { "name": "Broken", "address": null },
+                            null,
+                            42,
+                            { "name": "Vendor", "address": "vendor@events.example" }
+                        ],
+                        "cc": null,
+                        "subject": "Participant update",
+                        "bodyMarkdown": "Please update seating."
+                    }
+                }
+            ]
+        });
+        let parsed_draft: LlmRoutingResponse = serde_json::from_value(draft_with_nulls_json)
+            .expect("null cc and null/malformed recipient entries must deserialize cleanly");
+        assert_eq!(parsed_draft.triggered_skills.len(), 1);
+        let draft = parsed_draft.triggered_skills[0]
+            .draft_email
+            .as_ref()
+            .expect("draft_email present");
+        assert!(draft.cc.is_empty());
+
+        let validated = validate_draft_recipients(&draft.to);
+        assert_eq!(validated.len(), 1);
+        assert_eq!(validated[0].address, "vendor@events.example");
+        assert_eq!(validated[0].name.as_deref(), Some("Vendor"));
+    }
 }
