@@ -386,6 +386,156 @@ impl ProjectService {
         Ok(dto)
     }
 
+    /// Stages a `skill_update` proposal (`status = 'needs_review'`) against an owned Skill
+    /// WITHOUT mutating the active Skill in place. Used by Chat `propose_skill_update`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn propose_skill_update(
+        &self,
+        user_id: &str,
+        skill_id: &str,
+        scoped_project_id: Option<&str>,
+        fallback_project_id: Option<&str>,
+        proposed_name: Option<&str>,
+        proposed_trigger_criteria: Option<&str>,
+        proposed_action_instructions: Option<&str>,
+        proposed_target_role_hint: Option<&str>,
+        rationale: Option<&str>,
+    ) -> AppResult<ProjectProposalDto> {
+        let skid = skill_id.trim().to_string();
+        if skid.is_empty() {
+            return Err(AppError::BadRequest("skillId cannot be empty".to_string()));
+        }
+
+        let clean_name = match proposed_name {
+            Some(s) if !s.trim().is_empty() => {
+                Some(validate_non_empty_bounded(s, "proposedName", 256)?)
+            }
+            _ => None,
+        };
+        let clean_trigger = match proposed_trigger_criteria {
+            Some(s) if !s.trim().is_empty() => Some(validate_non_empty_bounded(
+                s,
+                "proposedTriggerCriteria",
+                2000,
+            )?),
+            _ => None,
+        };
+        let clean_instr = match proposed_action_instructions {
+            Some(s) if !s.trim().is_empty() => Some(validate_non_empty_bounded(
+                s,
+                "proposedActionInstructions",
+                4000,
+            )?),
+            _ => None,
+        };
+        let clean_role = validate_optional_bounded(
+            proposed_target_role_hint,
+            "proposedTargetRoleHint",
+            256,
+        )?;
+
+        if clean_name.is_none()
+            && clean_trigger.is_none()
+            && clean_instr.is_none()
+            && clean_role.is_none()
+        {
+            return Err(AppError::BadRequest(
+                "At least one proposed skill field must be provided".to_string(),
+            ));
+        }
+
+        let clean_rationale = rationale
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(1000).collect::<String>())
+            .unwrap_or_else(|| "Proposed skill update via Chat conversation".to_string());
+
+        let scoped_pid = scoped_project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let fallback_pid = fallback_project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let uid = user_id.to_string();
+        let prop_id = Uuid::new_v4().to_string();
+        let ts = current_ts();
+
+        let dto = self
+            .db_app(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let existing = fetch_skill_by_id_sync(&tx, &uid, &skid)?;
+
+                if let (Some(ref sc), Some(ref sk_pid)) = (&scoped_pid, &existing.project_id) {
+                    if sc != sk_pid {
+                        return Err(AppError::NotFound(
+                            "Skill is outside current project scope".to_string(),
+                        ));
+                    }
+                }
+
+                let target_project_id = match existing.project_id.clone() {
+                    Some(pid) => {
+                        ensure_project_owned(&tx, &uid, &pid)?;
+                        pid
+                    }
+                    None => {
+                        let chosen = scoped_pid.or(fallback_pid).ok_or_else(|| {
+                            AppError::BadRequest(
+                                "projectId is required to stage a skill_update proposal for a global skill".to_string(),
+                            )
+                        })?;
+                        ensure_project_owned(&tx, &uid, &chosen)?;
+                        chosen
+                    }
+                };
+
+                let payload = SkillUpdateProposalPayload {
+                    target_skill_id: existing.id.clone(),
+                    proposed_name: clean_name,
+                    proposed_trigger_criteria: clean_trigger,
+                    proposed_action_instructions: clean_instr,
+                    proposed_target_role_hint: clean_role,
+                };
+                let payload_json = serde_json::to_string(&payload)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let title = format!("Update Skill: {}", existing.name);
+
+                tx.execute(
+                    "INSERT INTO project_proposals (
+                        id, user_id, project_id, subtask_id, skill_id, trigger_email_id,
+                        proposal_type, title, rationale, confidence, payload_json,
+                        status, executed_ref, created_at, updated_at
+                     ) VALUES (
+                        ?1, ?2, ?3, NULL, ?4, NULL,
+                        'skill_update', ?5, ?6, 1.0, ?7,
+                        'needs_review', NULL, ?8, ?8
+                     )",
+                    params![
+                        prop_id,
+                        uid,
+                        target_project_id,
+                        existing.id,
+                        title,
+                        clean_rationale,
+                        payload_json,
+                        ts,
+                    ],
+                )?;
+
+                let created = fetch_proposal_by_id_sync(&tx, &uid, &prop_id)?;
+                tx.commit()?;
+                Ok(created)
+            })
+            .await?;
+
+        self.emit_project_updated(user_id, Some(&dto.project_id))
+            .await;
+        Ok(dto)
+    }
+
     /// Lists reviewable proposals owned by `user_id`, optionally filtered by `project_id` and `status`.
     pub async fn list_proposals(
         &self,

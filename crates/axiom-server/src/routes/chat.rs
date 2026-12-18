@@ -109,7 +109,7 @@ async fn list_sessions(
         .db
         .call(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT s.id, s.user_id, s.title, s.account_scope_id, s.is_pinned, s.created_at, s.updated_at,
+                "SELECT s.id, s.user_id, s.title, s.account_scope_id, s.project_scope_id, s.is_pinned, s.created_at, s.updated_at,
                         (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id),
                         (SELECT m2.id FROM chat_messages m2 WHERE m2.session_id = s.id ORDER BY m2.created_at DESC, m2.rowid DESC LIMIT 1),
                         (SELECT m2.role FROM chat_messages m2 WHERE m2.session_id = s.id ORDER BY m2.created_at DESC, m2.rowid DESC LIMIT 1),
@@ -121,10 +121,10 @@ async fn list_sessions(
             )?;
             let rows = stmt
                 .query_map(params![uid], |r| {
-                    let last_id: Option<String> = r.get(8)?;
-                    let last_role: Option<String> = r.get(9)?;
-                    let last_content: Option<String> = r.get(10)?;
-                    let last_at: Option<String> = r.get(11)?;
+                    let last_id: Option<String> = r.get(9)?;
+                    let last_role: Option<String> = r.get(10)?;
+                    let last_content: Option<String> = r.get(11)?;
+                    let last_at: Option<String> = r.get(12)?;
                     let last_message = match (last_id, last_role, last_content, last_at) {
                         (Some(id), Some(role), Some(content), Some(created_at)) => {
                             Some(ChatLastMessagePreviewDto {
@@ -141,11 +141,11 @@ async fn list_sessions(
                         user_id: r.get(1)?,
                         title: r.get(2)?,
                         account_scope_id: r.get(3)?,
-                        project_scope_id: None,
-                        is_pinned: r.get::<_, i64>(4)? != 0,
-                        created_at: r.get(5)?,
-                        updated_at: r.get(6)?,
-                        message_count: r.get::<_, i64>(7)?.max(0) as usize,
+                        project_scope_id: r.get(4)?,
+                        is_pinned: r.get::<_, i64>(5)? != 0,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                        message_count: r.get::<_, i64>(8)?.max(0) as usize,
                         last_message,
                     })
                 })?
@@ -172,6 +172,12 @@ async fn create_session(
         .unwrap_or_else(|| "New Conversation".to_string());
     let scope_id = req
         .account_scope_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let project_scope_id = req
+        .project_scope_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -209,22 +215,38 @@ async fn create_session(
                     return Err(anyhow::anyhow!("ACCOUNT_NOT_FOUND"));
                 }
             }
+            let mut effective_project_scope = project_scope_id.clone();
+            if let Some(ref pid) = effective_project_scope {
+                let owns: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM projects WHERE id = ?1 AND user_id = ?2",
+                        params![pid, uid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if owns.is_none() {
+                    return Err(anyhow::anyhow!("PROJECT_NOT_FOUND"));
+                }
+            }
 
             #[allow(clippy::type_complexity)]
             let mut branched_msgs: Vec<(String, String, Option<String>, Option<String>, Option<String>, String, i64, String)> = Vec::new();
             if let Some(ref src_sid) = branch_sid {
-                let src_scope: Option<Option<String>> = tx
+                let src_scopes: Option<(Option<String>, Option<String>)> = tx
                     .query_row(
-                        "SELECT account_scope_id FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
+                        "SELECT account_scope_id, project_scope_id FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
                         params![src_sid, uid],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                let Some(s_scope) = src_scope else {
+                let Some((s_scope, s_proj_scope)) = src_scopes else {
                     return Err(anyhow::anyhow!("BRANCH_SOURCE_NOT_FOUND"));
                 };
                 if effective_scope.is_none() {
                     effective_scope = s_scope;
+                }
+                if effective_project_scope.is_none() {
+                    effective_project_scope = s_proj_scope;
                 }
                 let mut stmt = tx.prepare(
                     "SELECT id, role, content, thinking_content, tool_calls_json, citations_json, status, is_pinned, created_at
@@ -263,9 +285,9 @@ async fn create_session(
             }
 
             tx.execute(
-                "INSERT INTO chat_sessions (id, user_id, title, account_scope_id, is_pinned, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
-                params![new_id, uid, title, effective_scope, now],
+                "INSERT INTO chat_sessions (id, user_id, title, account_scope_id, project_scope_id, is_pinned, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+                params![new_id, uid, title, effective_scope, effective_project_scope, now],
             )?;
 
             let msg_count = branched_msgs.len();
@@ -296,7 +318,7 @@ async fn create_session(
                 user_id: uid,
                 title,
                 account_scope_id: effective_scope,
-                project_scope_id: None,
+                project_scope_id: effective_project_scope,
                 is_pinned: false,
                 message_count: msg_count,
                 last_message,
@@ -309,6 +331,8 @@ async fn create_session(
             let msg = e.to_string();
             if msg.contains("ACCOUNT_NOT_FOUND") {
                 AppError::NotFound("Account scope not found".to_string())
+            } else if msg.contains("PROJECT_NOT_FOUND") {
+                AppError::NotFound("Project scope not found".to_string())
             } else if msg.contains("BRANCH_SOURCE_NOT_FOUND") {
                 AppError::NotFound("Branch source session not found".to_string())
             } else if msg.contains("BRANCH_MESSAGE_NOT_FOUND") {
@@ -430,9 +454,9 @@ async fn get_session_detail(
         .db
         .call(move |conn| {
             #[allow(clippy::type_complexity)]
-            let sess: Option<(String, String, String, Option<String>, i64, String, String)> = conn
+            let sess: Option<(String, String, String, Option<String>, Option<String>, i64, String, String)> = conn
                 .query_row(
-                    "SELECT id, user_id, title, account_scope_id, is_pinned, created_at, updated_at
+                    "SELECT id, user_id, title, account_scope_id, project_scope_id, is_pinned, created_at, updated_at
                      FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
                     params![id, uid],
                     |r| {
@@ -444,12 +468,13 @@ async fn get_session_detail(
                             r.get(4)?,
                             r.get(5)?,
                             r.get(6)?,
+                            r.get(7)?,
                         ))
                     },
                 )
                 .optional()?;
 
-            let Some((sid, s_uid, title, scope, pinned, created_at, updated_at)) = sess else {
+            let Some((sid, s_uid, title, scope, proj_scope, pinned, created_at, updated_at)) = sess else {
                 return Ok(None);
             };
 
@@ -476,7 +501,7 @@ async fn get_session_detail(
                     user_id: s_uid,
                     title,
                     account_scope_id: scope,
-                    project_scope_id: None,
+                    project_scope_id: proj_scope,
                     is_pinned: pinned != 0,
                     message_count: messages.len(),
                     last_message,
@@ -508,16 +533,17 @@ async fn update_session(
         .db
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let current: Option<(String, Option<String>, i64, String)> = tx
+            #[allow(clippy::type_complexity)]
+            let current: Option<(String, Option<String>, Option<String>, i64, String)> = tx
                 .query_row(
-                    "SELECT title, account_scope_id, is_pinned, created_at
+                    "SELECT title, account_scope_id, project_scope_id, is_pinned, created_at
                      FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
                     params![id, uid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
 
-            let Some((cur_title, cur_scope, cur_pinned, created_at)) = current else {
+            let Some((cur_title, cur_scope, cur_project_scope, cur_pinned, created_at)) = current else {
                 return Ok(None);
             };
 
@@ -557,14 +583,38 @@ async fn update_session(
                 cur_scope
             };
 
+            let next_project_scope = if req.clear_project_scope == Some(true) {
+                None
+            } else if let Some(outer) = req.project_scope_id {
+                match outer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(pid) => {
+                        let owns: Option<String> = tx
+                            .query_row(
+                                "SELECT id FROM projects WHERE id = ?1 AND user_id = ?2",
+                                params![pid, uid],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if owns.is_none() {
+                            return Err(anyhow::anyhow!("NOT_FOUND:Project scope not found"));
+                        }
+                        Some(pid.to_string())
+                    }
+                    None => None,
+                }
+            } else {
+                cur_project_scope
+            };
+
             tx.execute(
                 "UPDATE chat_sessions
-                 SET title = ?1, is_pinned = ?2, account_scope_id = ?3, updated_at = ?4
-                 WHERE id = ?5 AND user_id = ?6",
+                 SET title = ?1, is_pinned = ?2, account_scope_id = ?3, project_scope_id = ?4, updated_at = ?5
+                 WHERE id = ?6 AND user_id = ?7",
                 params![
                     next_title,
                     if next_pinned { 1 } else { 0 },
                     next_scope,
+                    next_project_scope,
                     now,
                     id,
                     uid
@@ -583,7 +633,7 @@ async fn update_session(
                 user_id: uid,
                 title: next_title,
                 account_scope_id: next_scope,
-                project_scope_id: None,
+                project_scope_id: next_project_scope,
                 is_pinned: next_pinned,
                 message_count: msg_count.max(0) as usize,
                 last_message: None,
@@ -661,14 +711,14 @@ async fn send_chat_message(
         .db
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let sess: Option<Option<String>> = tx
+            let sess: Option<(Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT account_scope_id FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
+                    "SELECT account_scope_id, project_scope_id FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
                     params![sid, uid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(account_scope_id) = sess else {
+            let Some((account_scope_id, project_scope_id)) = sess else {
                 return Ok(None);
             };
             tx.execute(
@@ -686,11 +736,11 @@ async fn send_chat_message(
                 params![t_asst, sid, uid],
             )?;
             tx.commit()?;
-            Ok(Some(account_scope_id))
+            Ok(Some((account_scope_id, project_scope_id)))
         })
         .await?;
 
-    let Some(account_scope_id) = scope_opt else {
+    let Some((account_scope_id, project_scope_id)) = scope_opt else {
         return Err(AppError::NotFound("Chat session not found".to_string()));
     };
 
@@ -701,6 +751,7 @@ async fn send_chat_message(
             can_write: user.role.can_write(),
             session_id,
             account_scope_id,
+            project_scope_id,
         },
         assistant_msg_id.clone(),
         question,
@@ -997,14 +1048,14 @@ async fn regenerate_chat_message(
         .db
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let scope_opt: Option<Option<String>> = tx
+            let scope_opt: Option<(Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT account_scope_id FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
+                    "SELECT account_scope_id, project_scope_id FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
                     params![sid, uid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(account_scope_id) = scope_opt else {
+            let Some((account_scope_id, project_scope_id)) = scope_opt else {
                 return Err(anyhow::anyhow!("NOT_FOUND:Chat session not found"));
             };
 
@@ -1062,7 +1113,7 @@ async fn regenerate_chat_message(
                 params![now, sid, uid],
             )?;
             tx.commit()?;
-            Ok((account_scope_id, prompt_question))
+            Ok((account_scope_id, project_scope_id, prompt_question))
         })
         .await
         .map_err(|e| {
@@ -1076,7 +1127,7 @@ async fn regenerate_chat_message(
             }
         })?;
 
-    let (account_scope_id, question) = prep;
+    let (account_scope_id, project_scope_id, question) = prep;
     state.chat_agent.start_background_chat(
         ToolExecContext {
             user_id: user.id,
@@ -1084,6 +1135,7 @@ async fn regenerate_chat_message(
             can_write: user.role.can_write(),
             session_id,
             account_scope_id,
+            project_scope_id,
         },
         new_assistant_id.clone(),
         question,
@@ -1122,18 +1174,18 @@ async fn edit_chat_message(
     let nc_db = new_content.clone();
     let now = now_iso();
 
-    let account_scope_id = state
+    let (account_scope_id, project_scope_id) = state
         .db
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let scope_opt: Option<Option<String>> = tx
+            let scope_opt: Option<(Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT account_scope_id FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
+                    "SELECT account_scope_id, project_scope_id FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
                     params![sid, uid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(account_scope_id) = scope_opt else {
+            let Some((account_scope_id, project_scope_id)) = scope_opt else {
                 return Err(anyhow::anyhow!("NOT_FOUND:Chat session not found"));
             };
 
@@ -1177,7 +1229,7 @@ async fn edit_chat_message(
                 params![now, sid, uid],
             )?;
             tx.commit()?;
-            Ok(account_scope_id)
+            Ok((account_scope_id, project_scope_id))
         })
         .await
         .map_err(|e| {
@@ -1198,6 +1250,7 @@ async fn edit_chat_message(
             can_write: user.role.can_write(),
             session_id,
             account_scope_id,
+            project_scope_id,
         },
         new_assistant_id.clone(),
         new_content,

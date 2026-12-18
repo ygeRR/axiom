@@ -724,6 +724,7 @@ impl TelegramBotService {
             can_write: true,
             session_id,
             account_scope_id: None,
+            project_scope_id: None,
         };
 
         match self
@@ -771,6 +772,7 @@ impl TelegramBotService {
                 query: query.to_string(),
                 account_id: None,
                 email_id: None,
+                project_id: None,
                 embedding_model_override: None,
                 limit: 5,
             })

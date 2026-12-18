@@ -37,6 +37,7 @@ pub struct HybridSearchRequest {
     pub query: String,
     pub account_id: Option<String>,
     pub email_id: Option<String>,
+    pub project_id: Option<String>,
     pub embedding_model_override: Option<String>,
     pub limit: usize,
 }
@@ -719,6 +720,11 @@ impl EmbeddingService {
         if query_nfc.trim().is_empty() {
             return Ok(Vec::new());
         }
+        let project_id = req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         // 1. Lexical FTS5 BM25 leg
         let fts_hits = self
@@ -727,6 +733,7 @@ impl EmbeddingService {
                 &query_nfc,
                 req.account_id.as_deref(),
                 req.email_id.as_deref(),
+                project_id,
                 limit * 4,
             )
             .await?;
@@ -758,6 +765,7 @@ impl EmbeddingService {
                                 q_norm,
                                 req.account_id.as_deref(),
                                 req.email_id.as_deref(),
+                                project_id,
                                 limit * 4,
                             )
                             .await?;
@@ -788,7 +796,7 @@ impl EmbeddingService {
             .map_err(|e| AppError::BadRequest(format!("Invalid query vector: {e}")))?;
 
         let fts_hits = self
-            .fts_search(user_id, &query_nfc, account_id, email_id, limit * 4)
+            .fts_search(user_id, &query_nfc, account_id, email_id, None, limit * 4)
             .await?;
 
         let dense_hits = self
@@ -799,6 +807,7 @@ impl EmbeddingService {
                 q_norm,
                 account_id,
                 email_id,
+                None,
                 limit * 4,
             )
             .await?;
@@ -812,6 +821,7 @@ impl EmbeddingService {
         query: &str,
         account_id: Option<&str>,
         email_id: Option<&str>,
+        project_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RagSearchHit>, AppError> {
         let Some(fts_query) = sanitize_fts5_query(query) else {
@@ -821,6 +831,10 @@ impl EmbeddingService {
         let uid = user_id.to_string();
         let acct = account_id.map(str::to_string);
         let eid = email_id.map(str::to_string);
+        let pid = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let query_folded = fold_for_search(query);
 
         self.db
@@ -844,6 +858,21 @@ impl EmbeddingService {
                 if let Some(ref e) = eid {
                     sql.push_str(&format!(" AND c.email_id = ?{}", bind_params.len() + 1));
                     bind_params.push(SqlValue::Text(e.clone()));
+                }
+                if let Some(ref p) = pid {
+                    let u_idx = bind_params.len() + 1;
+                    let p_idx = bind_params.len() + 2;
+                    sql.push_str(&format!(
+                        " AND c.email_id IN (
+                              SELECT pel.email_id
+                              FROM project_email_links pel
+                              JOIN projects pr ON pr.id = pel.project_id AND pr.user_id = pel.user_id
+                              WHERE pel.user_id = ?{u_idx} AND pel.project_id = ?{p_idx}
+                                AND pel.review_status != 'rejected' AND pr.status != 'archived'
+                          )"
+                    ));
+                    bind_params.push(SqlValue::Text(uid.clone()));
+                    bind_params.push(SqlValue::Text(p.clone()));
                 }
                 sql.push_str(&format!(
                     " ORDER BY rank_score ASC LIMIT ?{}",
@@ -895,7 +924,7 @@ impl EmbeddingService {
                              FROM rag_chunks
                              WHERE user_id = ?1",
                         );
-                        let mut fb_params: Vec<SqlValue> = vec![SqlValue::Text(uid)];
+                        let mut fb_params: Vec<SqlValue> = vec![SqlValue::Text(uid.clone())];
                         if let Some(ref a) = acct {
                             fb_sql.push_str(&format!(" AND account_id = ?{}", fb_params.len() + 1));
                             fb_params.push(SqlValue::Text(a.clone()));
@@ -903,6 +932,21 @@ impl EmbeddingService {
                         if let Some(ref e) = eid {
                             fb_sql.push_str(&format!(" AND email_id = ?{}", fb_params.len() + 1));
                             fb_params.push(SqlValue::Text(e.clone()));
+                        }
+                        if let Some(ref p) = pid {
+                            let u_idx = fb_params.len() + 1;
+                            let p_idx = fb_params.len() + 2;
+                            fb_sql.push_str(&format!(
+                                " AND email_id IN (
+                                      SELECT pel.email_id
+                                      FROM project_email_links pel
+                                      JOIN projects pr ON pr.id = pel.project_id AND pr.user_id = pel.user_id
+                                      WHERE pel.user_id = ?{u_idx} AND pel.project_id = ?{p_idx}
+                                        AND pel.review_status != 'rejected' AND pr.status != 'archived'
+                                  )"
+                            ));
+                            fb_params.push(SqlValue::Text(uid));
+                            fb_params.push(SqlValue::Text(p.clone()));
                         }
                         fb_sql.push_str(" ORDER BY created_at DESC LIMIT 400");
 
@@ -966,6 +1010,7 @@ impl EmbeddingService {
         query_norm: f32,
         account_id: Option<&str>,
         email_id: Option<&str>,
+        project_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(RagSearchHit, f32)>, AppError> {
         let uid = user_id.to_string();
@@ -974,6 +1019,10 @@ impl EmbeddingService {
         let q_vec = query_vec.to_vec();
         let acct = account_id.map(str::to_string);
         let eid = email_id.map(str::to_string);
+        let pid = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         self.db
             .call(move |conn| {
@@ -984,7 +1033,7 @@ impl EmbeddingService {
                      WHERE user_id = ?1 AND embedding_model = ?2 AND vector_dim = ?3",
                 );
                 let mut bind_params: Vec<SqlValue> = vec![
-                    SqlValue::Text(uid),
+                    SqlValue::Text(uid.clone()),
                     SqlValue::Text(model),
                     SqlValue::Integer(dim),
                 ];
@@ -995,6 +1044,21 @@ impl EmbeddingService {
                 if let Some(ref e) = eid {
                     sql.push_str(&format!(" AND email_id = ?{}", bind_params.len() + 1));
                     bind_params.push(SqlValue::Text(e.clone()));
+                }
+                if let Some(ref p) = pid {
+                    let u_idx = bind_params.len() + 1;
+                    let p_idx = bind_params.len() + 2;
+                    sql.push_str(&format!(
+                        " AND email_id IN (
+                              SELECT pel.email_id
+                              FROM project_email_links pel
+                              JOIN projects pr ON pr.id = pel.project_id AND pr.user_id = pel.user_id
+                              WHERE pel.user_id = ?{u_idx} AND pel.project_id = ?{p_idx}
+                                AND pel.review_status != 'rejected' AND pr.status != 'archived'
+                          )"
+                    ));
+                    bind_params.push(SqlValue::Text(uid));
+                    bind_params.push(SqlValue::Text(p.clone()));
                 }
 
                 let mut stmt = conn.prepare(&sql)?;

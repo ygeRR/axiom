@@ -100,6 +100,12 @@ When you need to inspect or act on emails, attachments, tasks, contacts, or gene
 16. <create_contact_note>{"email": "...", "note": "..."}</create_contact_note> — Append a CRM note to a contact.
 17. <set_reminder>{"email_id": "...", "action_item_id": "...", "deadline": "YYYY-MM-DDTHH:MM:SSZ"}</set_reminder> — Schedule an SLA reminder (provide email_id and/or action_item_id, plus deadline).
 18. <generate_document>{"title": "...", "content": "...", "format": "pdf|docx|xlsx|html|md|csv|json"}</generate_document> — Generate a downloadable document for the user.
+19. <list_actions>{"status": "todo|done|all", "limit": 20}</list_actions> — List action items / tasks in the current scope.
+20. <list_projects>{"include_archived": false}</list_projects> — List the user's projects and pending review counts.
+21. <get_project_context>{"project_id": "..."}</get_project_context> — Read a project's living brief, subtasks, stakeholders, recent linked emails, and skills.
+22. <propose_project_skill>{"project_id": "...", "name": "...", "trigger_criteria": "...", "action_type": "draft_email|update_subtask|create_subtask|flag_review", "target_role_hint": "...", "action_instructions": "..."}</propose_project_skill> — Stage a suggested Project Skill (always flagged Needs Review; never auto-activated).
+23. <propose_skill_update>{"skill_id": "...", "proposed_name": "...", "proposed_trigger_criteria": "...", "proposed_action_instructions": "...", "proposed_target_role_hint": "...", "rationale": "..."}</propose_skill_update> — Stage a Needs Review update proposal for an existing Skill without mutating it in place.
+24. <record_project_memory>{"project_id": "...", "fact_type": "decision|terminology|routing_positive|routing_negative|stakeholder_rule|user_preference", "pattern_summary": "..."}</record_project_memory> — Save a user-stated fact or rule into project memory.
 
 Wait for the tool result before writing your final answer."#;
 

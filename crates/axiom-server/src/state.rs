@@ -275,7 +275,8 @@ impl AppState {
             outbound.clone(),
             ws.clone(),
             shutdown_token.clone(),
-        );
+        )
+        .with_projects(projects.clone());
         let sla = SlaService::new(
             db.clone(),
             settings.clone(),

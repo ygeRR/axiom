@@ -1727,6 +1727,23 @@ impl ProjectService {
         project_id: Option<&str>,
         req: CreateMemoryFactRequest,
     ) -> AppResult<ProjectMemoryFactDto> {
+        self.create_memory_fact_from(user_id, project_id, req, "user_manual")
+            .await
+    }
+
+    pub async fn create_memory_fact_from(
+        &self,
+        user_id: &str,
+        project_id: Option<&str>,
+        req: CreateMemoryFactRequest,
+        created_from: &str,
+    ) -> AppResult<ProjectMemoryFactDto> {
+        let origin = created_from.trim().to_ascii_lowercase();
+        if !matches!(origin.as_str(), "user_manual" | "chat") {
+            return Err(AppError::BadRequest(format!(
+                "Invalid memory fact origin: '{created_from}'"
+            )));
+        }
         let summary = req.pattern_summary.trim().to_string();
         if summary.is_empty() || summary.len() > 2000 {
             return Err(AppError::BadRequest(
@@ -1789,7 +1806,7 @@ impl ProjectService {
                         pattern_summary: &summary,
                         structured_json: &structured_json,
                         weight,
-                        created_from: "user_manual",
+                        created_from: &origin,
                         ts: &ts,
                     },
                 )?;

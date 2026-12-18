@@ -1783,6 +1783,14 @@ pub struct UpdateChatSessionRequest {
     pub account_scope_id: Option<Option<String>>,
     #[serde(default)]
     pub clear_account_scope: Option<bool>,
+    #[serde(
+        default,
+        alias = "projectScope",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub project_scope_id: Option<Option<String>>,
+    #[serde(default)]
+    pub clear_project_scope: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -546,6 +546,7 @@ async fn atomic_rag_reindex_preserves_chunks_on_failure_and_rebuilds_fts_on_succ
             query: "İstanbul şubesi sözleşme".to_string(),
             account_id: None,
             email_id: None,
+            project_id: None,
             embedding_model_override: None,
             limit: 5,
         })

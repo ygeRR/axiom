@@ -423,6 +423,8 @@ impl ChatContext {
                 is_pinned: None,
                 account_scope_id: None,
                 clear_account_scope: None,
+                project_scope_id: None,
+                clear_project_scope: None,
             };
             if let Ok(updated) =
                 api_put_json::<ChatSessionDto, _>(&format!("/chat/{session_id}"), &req).await
@@ -445,6 +447,8 @@ impl ChatContext {
                 is_pinned: Some(next_pinned),
                 account_scope_id: None,
                 clear_account_scope: None,
+                project_scope_id: None,
+                clear_project_scope: None,
             };
             if api_put_json::<ChatSessionDto, _>(&format!("/chat/{session_id}"), &req)
                 .await
@@ -465,6 +469,8 @@ impl ChatContext {
                 is_pinned: None,
                 account_scope_id: Some(clean_scope.clone()),
                 clear_account_scope: if clear { Some(true) } else { None },
+                project_scope_id: None,
+                clear_project_scope: None,
             };
             if let Ok(updated) =
                 api_put_json::<ChatSessionDto, _>(&format!("/chat/{session_id}"), &req).await

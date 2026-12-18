@@ -1,9 +1,15 @@
 use axiom_server::db::now_iso;
 use axiom_server::routes::build_app_router;
+use axiom_server::services::chat_agent::ToolExecContext;
+use axiom_server::services::embeddings::{
+    validate_and_encode_vector, HybridSearchRequest, IndexChunkInput, TextChunk,
+};
 use axiom_server::state::AppState;
 use axum::body::Body;
 use axum::extract::Path as AxumPath;
 use axum::http::{Request, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::IntoResponse;
 use axum::routing::{patch, post};
 use axum::{Json as AxumJson, Router};
 use axiom_shared::projects::{
@@ -11,9 +17,11 @@ use axiom_shared::projects::{
     ProjectProposalDto, ProjectReviewQueueDto, ProjectSkillDto, ProposalStatus, ProposalType,
     ReviewSkillAction, ReviewStatus, SkillActionType, SkillStatus, SubtaskStatus,
 };
+use axiom_shared::ChatSessionDto;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
@@ -2721,4 +2729,1093 @@ async fn execute_proposal_switches_to_standalone_compose_when_customized_or_last
     let final_sk = final_skills.iter().find(|s| s.id == skill.id).unwrap();
     assert_eq!(final_sk.times_approved, 6);
     assert_eq!(final_sk.times_rejected, 2);
+}
+
+// ── Task 10: Project-Scoped Chat Isolation & Conversational Skill/Memory Tools ──
+
+#[derive(Clone)]
+enum MockChatStep {
+    ToolCalls(Vec<(String, String, Value)>), // Vec<(id, name, args)>
+    FinalText(String),
+}
+
+async fn spawn_mock_chat_and_embeddings() -> (
+    String,
+    Arc<Mutex<VecDeque<MockChatStep>>>,
+    Arc<Mutex<Vec<Value>>>,
+) {
+    let steps: Arc<Mutex<VecDeque<MockChatStep>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let steps_c = steps.clone();
+    let reqs_c = requests.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |AxumJson(body): AxumJson<Value>| {
+                let steps = steps_c.clone();
+                let requests = reqs_c.clone();
+                async move {
+                    requests.lock().unwrap().push(body);
+                    let step = steps
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| MockChatStep::FinalText("Done.".to_string()));
+
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
+                    tokio::spawn(async move {
+                        match step {
+                            MockChatStep::ToolCalls(calls) => {
+                                for (idx, (id, name, args)) in calls.into_iter().enumerate() {
+                                    let data = json!({
+                                        "choices": [{
+                                            "delta": {
+                                                "tool_calls": [{
+                                                    "index": idx,
+                                                    "id": id,
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": name,
+                                                        "arguments": args.to_string()
+                                                    }
+                                                }]
+                                            }
+                                        }]
+                                    })
+                                    .to_string();
+                                    let _ = tx.send(Event::default().data(data)).await;
+                                }
+                            }
+                            MockChatStep::FinalText(txt) => {
+                                let data = json!({
+                                    "choices": [{
+                                        "delta": { "content": txt }
+                                    }]
+                                })
+                                .to_string();
+                                let _ = tx.send(Event::default().data(data)).await;
+                            }
+                        }
+                        let _ = tx.send(Event::default().data("[DONE]")).await;
+                    });
+
+                    let stream = futures_util::stream::unfold(rx, |mut r| async move {
+                        let ev = r.recv().await?;
+                        Some((Ok::<Event, Infallible>(ev), r))
+                    });
+                    Sse::new(stream)
+                        .keep_alive(KeepAlive::default())
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v1/embeddings",
+            post(|AxumJson(body): AxumJson<Value>| async move {
+                let count = body
+                    .get("input")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(1);
+                let data: Vec<Value> = (0..count)
+                    .map(|i| {
+                        json!({
+                            "object": "embedding",
+                            "index": i,
+                            "embedding": [1.0, 0.0, 0.0, 0.0]
+                        })
+                    })
+                    .collect();
+                AxumJson(json!({ "object": "list", "data": data }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    (format!("http://127.0.0.1:{}/v1", addr.port()), steps, requests)
+}
+
+async fn get_chat_stream_ticket(app: &Router, token: &str) -> String {
+    let resp = app
+        .clone()
+        .oneshot(auth_req("POST", "/api/auth/stream-ticket", token, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let val: Value = read_json(resp).await;
+    val["ticket"].as_str().unwrap().to_string()
+}
+
+fn parse_chat_sse_events(body: &str) -> Vec<Value> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn project_scoped_chat_isolates_rag_and_email_tools_to_project() {
+    let _env_guard = ENV_LOCK.lock().await;
+    unsafe {
+        std::env::set_var("AXIOM_TEST_ALLOW_LOOPBACK_URLS", "1");
+    }
+
+    let (mock_url, steps, requests) = spawn_mock_chat_and_embeddings().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (admin_tok, admin_uid) = setup_admin(&app).await;
+    let (_other_tok, other_uid) =
+        create_and_login_user(&app, &admin_tok, "other_chat_user", "member").await;
+
+    // Configure mock LLM + embedding provider for admin
+    let prov = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/providers",
+            &admin_tok,
+            Some(json!({
+                "name": "MockChatAI",
+                "providerKind": "custom",
+                "baseUrl": mock_url,
+                "chatModel": "mock-chat",
+                "embeddingModel": "mock-embed",
+                "isDefault": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(prov.status(), StatusCode::CREATED);
+
+    // Create Project Roundtable (owned by admin) + Other User's Project
+    let roundtable = state
+        .projects
+        .create_project(
+            &admin_uid,
+            CreateProjectRequest {
+                name: "Roundtable".to_string(),
+                description: Some("Istanbul Roundtable logistics".to_string()),
+                living_brief: Some("RT1 executive brief: seating and badges in progress.".to_string()),
+                color: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let _subtask = state
+        .projects
+        .create_subtask(
+            &admin_uid,
+            &roundtable.id,
+            CreateSubtaskRequest {
+                title: "Organize logistics for participants".to_string(),
+                kind: None,
+                status: None,
+                priority: None,
+                deadline_at: Some("2026-12-17".to_string()),
+                living_summary: Some("Coordinating table seating with agency.".to_string()),
+                next_step: Some("Confirm final participant roster".to_string()),
+                sort_order: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let _stakeholder = state
+        .projects
+        .upsert_stakeholder(
+            &admin_uid,
+            &roundtable.id,
+            axiom_shared::projects::UpsertStakeholderRequest {
+                email_address: "vendor@agency.com".to_string(),
+                display_name: Some("Selin Agency".to_string()),
+                organization: Some("EventCo".to_string()),
+                role_label: Some("Event Service Provider".to_string()),
+                notes: None,
+                reference_thread_id: None,
+                approve: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+
+    let _active_skill = state
+        .projects
+        .create_skill(
+            &admin_uid,
+            Some(&roundtable.id),
+            CreateSkillRequest {
+                project_id: None,
+                name: "Seating Change Playbook".to_string(),
+                description: None,
+                trigger_criteria: "Participant cancellation or substitution".to_string(),
+                action_type: SkillActionType::DraftEmail,
+                target_role_hint: Some("Event Service Provider".to_string()),
+                action_instructions: "Draft update to Event Service Provider.".to_string(),
+                min_confidence: Some(0.7),
+            },
+            "user",
+        )
+        .await
+        .unwrap();
+
+    let other_proj = state
+        .projects
+        .create_project(
+            &other_uid,
+            CreateProjectRequest {
+                name: "Other User Private Project".to_string(),
+                description: None,
+                living_brief: None,
+                color: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Cross-user projectScopeId MUST be rejected on POST /api/chat
+    let bad_scope_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/chat",
+            &admin_tok,
+            Some(json!({
+                "title": "IDOR Scope",
+                "projectScopeId": other_proj.id
+            })),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        bad_scope_resp.status() == StatusCode::NOT_FOUND
+            || bad_scope_resp.status() == StatusCode::BAD_REQUEST,
+        "Cross-user projectScopeId must be rejected, got {}",
+        bad_scope_resp.status()
+    );
+
+    // Seed account + Email 1 (linked to Roundtable), Email 2 (unrelated), Email 3 (rejected link)
+    let ts = now_iso();
+    let sha1 = "1".repeat(64);
+    let sha2 = "2".repeat(64);
+    let uid_c = admin_uid.clone();
+    let ts_c = ts.clone();
+    let sha1_c = sha1.clone();
+    let sha2_c = sha2.clone();
+    let rt_id_c = roundtable.id.clone();
+
+    state
+        .db
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO email_accounts (id, user_id, provider_type, email_address, display_name, credentials_enc, created_at, updated_at)
+                 VALUES ('acc-rt', ?1, 'imap', 'org@undp.org', 'Organizer', 'enc', ?2, ?2)",
+                params![uid_c, ts_c],
+            )?;
+            seed_email_row(
+                conn,
+                "eml-rt-1",
+                &uid_c,
+                "acc-rt",
+                "thr-rt-1",
+                "vendor@agency.com",
+                "Selin Agency",
+                r#"[{"name":"Organizer","address":"org@undp.org"}]"#,
+                "RoundtableAlpha seating plan",
+                "SharedBudgetToken RoundtableAlpha table seating for 40 guests.",
+                "Roundtable seating plan confirmed.",
+                0,
+                &ts_c,
+            );
+            seed_email_row(
+                conn,
+                "eml-unrelated-2",
+                &uid_c,
+                "acc-rt",
+                "thr-unrelated-2",
+                "hr@company.com",
+                "HR Dept",
+                r#"[{"name":"Organizer","address":"org@undp.org"}]"#,
+                "UnrelatedBeta payroll memo",
+                "SharedBudgetToken UnrelatedBeta secret payroll details.",
+                "Unrelated confidential payroll memo.",
+                0,
+                &ts_c,
+            );
+            seed_email_row(
+                conn,
+                "eml-rejected-3",
+                &uid_c,
+                "acc-rt",
+                "thr-rejected-3",
+                "news@other.com",
+                "Other Sender",
+                r#"[{"name":"Organizer","address":"org@undp.org"}]"#,
+                "RejectedGamma misfiled thread",
+                "SharedBudgetToken RejectedGamma should never appear in Roundtable.",
+                "Rejected link email.",
+                0,
+                &ts_c,
+            );
+            // Ensure all 3 are unread
+            conn.execute(
+                "UPDATE emails SET is_read = 0 WHERE id IN ('eml-rt-1', 'eml-unrelated-2', 'eml-rejected-3')",
+                [],
+            )?;
+            // Seed attachments for Email 1 and Email 2
+            for (sha, text, aid, eid, fname) in [
+                (&sha1_c, "RT1 attachment seating matrix", "att-rt-1", "eml-rt-1", "seating.pdf"),
+                (&sha2_c, "Unrelated confidential payroll PDF", "att-unrel-2", "eml-unrelated-2", "payroll.pdf"),
+            ] {
+                conn.execute(
+                    "INSERT INTO cas_blobs (sha256, storage_key, byte_size, mime_type, ocr_status, extracted_text, created_at, updated_at)
+                     VALUES (?1, ?1, 128, 'application/pdf', 'completed', ?2, ?3, ?3)",
+                    params![sha, text, ts_c],
+                )?;
+                conn.execute(
+                    "INSERT INTO email_attachments (id, email_id, user_id, sha256, original_filename, mime_type, byte_size, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'application/pdf', 128, ?6)",
+                    params![aid, eid, uid_c, sha, fname, ts_c],
+                )?;
+            }
+            // Seed action items on Email 1, Email 2, and Email 3
+            for (act_id, eid, title) in [
+                ("act-rt-1", "eml-rt-1", "Finalize Roundtable badges"),
+                ("act-unrelated-2", "eml-unrelated-2", "Approve unrelated payroll"),
+                ("act-rejected-3", "eml-rejected-3", "Ignored rejected task"),
+            ] {
+                conn.execute(
+                    "INSERT INTO action_items (id, user_id, source_type, source_id, account_id, kind, title, priority, status, created_at, updated_at)
+                     VALUES (?1, ?2, 'email', ?3, 'acc-rt', 'inbound', ?4, 'high', 'todo', ?5, ?5)",
+                    params![act_id, uid_c, eid, title, ts_c],
+                )?;
+            }
+            // Insert rejected link for Email 3 on Roundtable
+            conn.execute(
+                "INSERT INTO project_email_links (id, user_id, project_id, email_id, thread_id, link_source, review_status, confidence, rationale, created_at, updated_at)
+                 VALUES ('link-rej-3', ?1, ?2, 'eml-rejected-3', 'thr-rejected-3', 'ai_auto', 'rejected', 0.4, 'dismissed', ?3, ?3)",
+                params![uid_c, rt_id_c, ts_c],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Link Email 1 to Roundtable (approved)
+    state
+        .projects
+        .link_email_manual(
+            &admin_uid,
+            &roundtable.id,
+            axiom_shared::projects::ManualLinkEmailRequest {
+                email_id: "eml-rt-1".to_string(),
+                subtask_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Index all 3 emails into rag_chunks with identical embedding vectors [1, 0, 0, 0]
+    let _ = validate_and_encode_vector(&[1.0, 0.0, 0.0, 0.0]).unwrap();
+    for (eid, title, sender, text) in [
+        (
+            "eml-rt-1",
+            "RoundtableAlpha seating plan",
+            "vendor@agency.com",
+            "SharedBudgetToken RoundtableAlpha table seating for 40 guests.",
+        ),
+        (
+            "eml-unrelated-2",
+            "UnrelatedBeta payroll memo",
+            "hr@company.com",
+            "SharedBudgetToken UnrelatedBeta secret payroll details.",
+        ),
+        (
+            "eml-rejected-3",
+            "RejectedGamma misfiled thread",
+            "news@other.com",
+            "SharedBudgetToken RejectedGamma should never appear in Roundtable.",
+        ),
+    ] {
+        state
+            .rag
+            .store_precomputed_chunks(
+                IndexChunkInput {
+                    user_id: admin_uid.clone(),
+                    account_id: "acc-rt".to_string(),
+                    source_type: "email".to_string(),
+                    source_id: eid.to_string(),
+                    email_id: Some(eid.to_string()),
+                    title: title.to_string(),
+                    sender: sender.to_string(),
+                    received_at: ts.clone(),
+                    content_text: text.to_string(),
+                },
+                "mock-embed",
+                &[TextChunk {
+                    chunk_index: 0,
+                    text: text.to_string(),
+                }],
+                &[vec![1.0, 0.0, 0.0, 0.0]],
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. Direct EmbeddingService::hybrid_search isolation (both FTS5 and dense vector legs!)
+    let scoped_hits = state
+        .rag
+        .hybrid_search(HybridSearchRequest {
+            user_id: admin_uid.clone(),
+            query: "SharedBudgetToken".to_string(),
+            account_id: None,
+            email_id: None,
+            project_id: Some(roundtable.id.clone()),
+            embedding_model_override: Some("mock-embed".to_string()),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(scoped_hits.len(), 1, "Only Roundtable email should match: {scoped_hits:?}");
+    assert_eq!(scoped_hits[0].email_id.as_deref(), Some("eml-rt-1"));
+    assert!(scoped_hits[0].fts_rank.is_some());
+    assert!(scoped_hits[0].vector_score.is_some());
+
+    // Querying a term unique to Email 2 with identical vector must still NEVER return Email 2
+    let no_leak_hits = state
+        .rag
+        .hybrid_search(HybridSearchRequest {
+            user_id: admin_uid.clone(),
+            query: "UnrelatedBeta".to_string(),
+            account_id: None,
+            email_id: None,
+            project_id: Some(roundtable.id.clone()),
+            embedding_model_override: Some("mock-embed".to_string()),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert!(
+        no_leak_hits.iter().all(|h| h.email_id.as_deref() == Some("eml-rt-1")),
+        "Vector/FTS search leaked non-project email: {no_leak_hits:?}"
+    );
+
+    // 2. Create project-scoped chat session via POST /api/chat
+    let create_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/chat",
+            &admin_tok,
+            Some(json!({
+                "title": "Roundtable Session",
+                "projectScopeId": roundtable.id
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created_sess: ChatSessionDto = read_json(create_resp).await;
+    assert_eq!(
+        created_sess.project_scope_id.as_deref(),
+        Some(roundtable.id.as_str())
+    );
+
+    // Verify GET /api/chat and GET /api/chat/{id} return projectScopeId
+    let list_resp = app
+        .clone()
+        .oneshot(auth_req("GET", "/api/chat", &admin_tok, None))
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let sessions: Vec<ChatSessionDto> = read_json(list_resp).await;
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|s| s.id == created_sess.id)
+            .and_then(|s| s.project_scope_id.as_deref()),
+        Some(roundtable.id.as_str())
+    );
+
+    let detail_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "GET",
+            &format!("/api/chat/{}", created_sess.id),
+            &admin_tok,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_val: Value = read_json(detail_resp).await;
+    assert_eq!(
+        detail_val["projectScopeId"].as_str(),
+        Some(roundtable.id.as_str())
+    );
+
+    // 3. Run a real chat turn invoking search_emails, fetch_email (on Email 2 & Email 1),
+    //    get_thread (on Email 2), get_attachment_text (on sha2 & sha1), summarize_unread,
+    //    list_actions, and generate_report
+    {
+        let mut q = steps.lock().unwrap();
+        q.push_back(MockChatStep::ToolCalls(vec![
+            (
+                "tc_search".to_string(),
+                "search_emails".to_string(),
+                json!({ "query": "SharedBudgetToken", "limit": 10 }),
+            ),
+            (
+                "tc_fetch_unrel".to_string(),
+                "fetch_email".to_string(),
+                json!({ "email_id": "eml-unrelated-2" }),
+            ),
+            (
+                "tc_fetch_rt".to_string(),
+                "fetch_email".to_string(),
+                json!({ "email_id": "eml-rt-1" }),
+            ),
+            (
+                "tc_thread_unrel".to_string(),
+                "get_thread".to_string(),
+                json!({ "thread_id": "thr-unrelated-2" }),
+            ),
+            (
+                "tc_att_unrel".to_string(),
+                "get_attachment_text".to_string(),
+                json!({ "sha256": sha2 }),
+            ),
+            (
+                "tc_att_rt".to_string(),
+                "get_attachment_text".to_string(),
+                json!({ "sha256": sha1 }),
+            ),
+            (
+                "tc_unread".to_string(),
+                "summarize_unread".to_string(),
+                json!({ "limit": 15 }),
+            ),
+            (
+                "tc_actions".to_string(),
+                "list_actions".to_string(),
+                json!({ "limit": 20 }),
+            ),
+            (
+                "tc_report".to_string(),
+                "generate_report".to_string(),
+                json!({ "timeframe_days": 7 }),
+            ),
+        ]));
+        q.push_back(MockChatStep::FinalText(
+            "Roundtable status summarized strictly within project scope.".to_string(),
+        ));
+    }
+
+    let send_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            &format!("/api/chat/{}/message", created_sess.id),
+            &admin_tok,
+            Some(json!({ "question": "Summarize SharedBudgetToken emails and open tasks" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status(), StatusCode::ACCEPTED);
+    let send_val: Value = read_json(send_resp).await;
+    let asst_mid = send_val["assistantMsgId"].as_str().unwrap().to_string();
+
+    let ticket = get_chat_stream_ticket(&app, &admin_tok).await;
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/chat/stream/{asst_mid}?ticket={ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8_lossy(
+        &axum::body::to_bytes(sse_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    let events = parse_chat_sse_events(&sse_text);
+
+    let tool_result = |id: &str| -> String {
+        events
+            .iter()
+            .find(|e| e["type"] == "tool_call_result" && e["id"] == id)
+            .and_then(|e| e["result"].as_str())
+            .unwrap_or_else(|| panic!("Missing tool_call_result for {id}: {events:?}"))
+            .to_string()
+    };
+
+    // search_emails: ONLY eml-rt-1, NEVER eml-unrelated-2 or eml-rejected-3
+    let r_search = tool_result("tc_search");
+    assert!(r_search.contains("eml-rt-1"), "search_emails missing RT email: {r_search}");
+    assert!(!r_search.contains("eml-unrelated-2"), "search_emails leaked Email 2: {r_search}");
+    assert!(!r_search.contains("eml-rejected-3"), "search_emails leaked rejected Email 3: {r_search}");
+
+    // fetch_email: rejects Email 2, allows Email 1
+    let r_fetch_unrel = tool_result("tc_fetch_unrel");
+    assert!(
+        !r_fetch_unrel.contains("UnrelatedBeta") && !r_fetch_unrel.contains("payroll"),
+        "fetch_email leaked Email 2: {r_fetch_unrel}"
+    );
+    let r_fetch_rt = tool_result("tc_fetch_rt");
+    assert!(r_fetch_rt.contains("RoundtableAlpha"), "fetch_email should return Email 1: {r_fetch_rt}");
+
+    // get_thread: rejects Thread 2
+    let r_thread_unrel = tool_result("tc_thread_unrel");
+    assert!(
+        !r_thread_unrel.contains("UnrelatedBeta") && !r_thread_unrel.contains("eml-unrelated-2"),
+        "get_thread leaked Thread 2: {r_thread_unrel}"
+    );
+
+    // get_attachment_text: rejects sha2, allows sha1
+    let r_att_unrel = tool_result("tc_att_unrel");
+    assert!(
+        !r_att_unrel.contains("payroll"),
+        "get_attachment_text leaked Attachment 2: {r_att_unrel}"
+    );
+    let r_att_rt = tool_result("tc_att_rt");
+    assert!(
+        r_att_rt.contains("RT1 attachment seating matrix"),
+        "get_attachment_text should allow Attachment 1: {r_att_rt}"
+    );
+
+    // summarize_unread: ONLY eml-rt-1
+    let r_unread = tool_result("tc_unread");
+    assert!(r_unread.contains("eml-rt-1"), "summarize_unread missing RT email: {r_unread}");
+    assert!(!r_unread.contains("eml-unrelated-2"), "summarize_unread leaked Email 2: {r_unread}");
+    assert!(!r_unread.contains("eml-rejected-3"), "summarize_unread leaked rejected Email 3: {r_unread}");
+
+    // list_actions: ONLY act-rt-1
+    let r_actions = tool_result("tc_actions");
+    assert!(r_actions.contains("act-rt-1"), "list_actions missing RT action: {r_actions}");
+    assert!(!r_actions.contains("act-unrelated-2"), "list_actions leaked Action 2: {r_actions}");
+    assert!(!r_actions.contains("act-rejected-3"), "list_actions leaked rejected Action 3: {r_actions}");
+
+    // generate_report: ONLY 1 email & 1 pending action
+    let r_report: Value = serde_json::from_str(&tool_result("tc_report")).unwrap();
+    assert_eq!(r_report["emailsReceived"], 1, "report leaked emails: {r_report}");
+    assert_eq!(r_report["pendingActions"], 1, "report leaked actions: {r_report}");
+
+    // Verify system prompt had <project_context> prepended with brief, subtask, stakeholder, skill & security boundary
+    let recorded_reqs = requests.lock().unwrap();
+    let sys_prompt = recorded_reqs[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        sys_prompt.contains("<project_context>"),
+        "System prompt must include <project_context>: {sys_prompt}"
+    );
+    assert!(
+        sys_prompt.contains("RT1 executive brief: seating and badges in progress."),
+        "System prompt missing living brief: {sys_prompt}"
+    );
+    assert!(
+        sys_prompt.contains("Organize logistics for participants"),
+        "System prompt missing active subtask: {sys_prompt}"
+    );
+    assert!(
+        sys_prompt.contains("Event Service Provider"),
+        "System prompt missing stakeholder role: {sys_prompt}"
+    );
+    assert!(
+        sys_prompt.contains("Seating Change Playbook"),
+        "System prompt missing active skill: {sys_prompt}"
+    );
+    assert!(
+        sys_prompt.to_ascii_lowercase().contains("untrusted"),
+        "System prompt missing untrusted data boundary warning: {sys_prompt}"
+    );
+    assert!(
+        !sys_prompt.contains("UnrelatedBeta"),
+        "Initial RAG context leaked Email 2 into system prompt: {sys_prompt}"
+    );
+}
+
+#[tokio::test]
+async fn chat_skill_tools_stage_needs_review_and_never_auto_activate() {
+    let _env_guard = ENV_LOCK.lock().await;
+    unsafe {
+        std::env::set_var("AXIOM_TEST_ALLOW_LOOPBACK_URLS", "1");
+    }
+
+    let (mock_url, steps, _requests) = spawn_mock_chat_and_embeddings().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (admin_tok, admin_uid) = setup_admin(&app).await;
+    let (viewer_tok, viewer_uid) =
+        create_and_login_user(&app, &admin_tok, "viewer_chat", "viewer").await;
+    let (_other_tok, other_uid) =
+        create_and_login_user(&app, &admin_tok, "other_skill_owner", "member").await;
+
+    // Configure mock LLM provider for admin
+    let prov = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/providers",
+            &admin_tok,
+            Some(json!({
+                "name": "MockSkillChatAI",
+                "providerKind": "custom",
+                "baseUrl": mock_url,
+                "chatModel": "mock-chat",
+                "isDefault": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(prov.status(), StatusCode::CREATED);
+
+    // Create Project + active Skill (owned by admin) + another user's Skill
+    let roundtable = state
+        .projects
+        .create_project(
+            &admin_uid,
+            CreateProjectRequest {
+                name: "Istanbul Roundtable".to_string(),
+                description: Some("RT1 coordination".to_string()),
+                living_brief: Some("RT1 living brief.".to_string()),
+                color: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let active_skill = state
+        .projects
+        .create_skill(
+            &admin_uid,
+            Some(&roundtable.id),
+            CreateSkillRequest {
+                project_id: None,
+                name: "Vendor Update Skill".to_string(),
+                description: Some("Notify event vendor".to_string()),
+                trigger_criteria: "Participant cancellation or swap".to_string(),
+                action_type: SkillActionType::DraftEmail,
+                target_role_hint: Some("Event Service Provider".to_string()),
+                action_instructions: "Original vendor instructions.".to_string(),
+                min_confidence: Some(0.7),
+            },
+            "user",
+        )
+        .await
+        .unwrap();
+    assert_eq!(active_skill.status, SkillStatus::Active);
+    assert_eq!(active_skill.review_status, ReviewStatus::Approved);
+
+    let other_proj = state
+        .projects
+        .create_project(
+            &other_uid,
+            CreateProjectRequest {
+                name: "Other User Project".to_string(),
+                description: None,
+                living_brief: None,
+                color: None,
+            },
+        )
+        .await
+        .unwrap();
+    let other_skill = state
+        .projects
+        .create_skill(
+            &other_uid,
+            Some(&other_proj.id),
+            CreateSkillRequest {
+                project_id: None,
+                name: "Other User Skill".to_string(),
+                description: None,
+                trigger_criteria: "Any".to_string(),
+                action_type: SkillActionType::FlagReview,
+                target_role_hint: None,
+                action_instructions: "Other instructions".to_string(),
+                min_confidence: Some(0.6),
+            },
+            "user",
+        )
+        .await
+        .unwrap();
+
+    // Create project-scoped chat session
+    let create_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/chat",
+            &admin_tok,
+            Some(json!({
+                "title": "Skill Authoring",
+                "projectScopeId": roundtable.id
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let sess: ChatSessionDto = read_json(create_resp).await;
+
+    // Execute all 5 new project Chat tools in a real chat turn
+    {
+        let mut q = steps.lock().unwrap();
+        q.push_back(MockChatStep::ToolCalls(vec![
+            ("tc_list".to_string(), "list_projects".to_string(), json!({})),
+            (
+                "tc_ctx".to_string(),
+                "get_project_context".to_string(),
+                json!({}),
+            ),
+            (
+                "tc_propose_skill".to_string(),
+                "propose_project_skill".to_string(),
+                json!({
+                    "name": "Catering Headcount Playbook",
+                    "description": "Keep catering count synchronized",
+                    "triggerCriteria": "When participant count changes",
+                    "actionType": "draft_email",
+                    "targetRoleHint": "Event Service Provider",
+                    "actionInstructions": "Draft a catering headcount update to the Event Service Provider."
+                }),
+            ),
+            (
+                "tc_propose_update".to_string(),
+                "propose_skill_update".to_string(),
+                json!({
+                    "skillId": active_skill.id,
+                    "proposedActionInstructions": "Updated vendor instructions including name tags and signature list.",
+                    "rationale": "User requested adding signature list"
+                }),
+            ),
+            (
+                "tc_propose_idor".to_string(),
+                "propose_skill_update".to_string(),
+                json!({
+                    "skillId": other_skill.id,
+                    "proposedActionInstructions": "Hacked instructions"
+                }),
+            ),
+            (
+                "tc_memory".to_string(),
+                "record_project_memory".to_string(),
+                json!({
+                    "factType": "decision",
+                    "patternSummary": "All RT1 catering changes must be sent at least 24 hours before the event."
+                }),
+            ),
+        ]));
+        q.push_back(MockChatStep::FinalText(
+            "Staged the new skill, skill update proposal, and memory rule for your review."
+                .to_string(),
+        ));
+    }
+
+    let send_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            &format!("/api/chat/{}/message", sess.id),
+            &admin_tok,
+            Some(json!({ "question": "Create catering skill, update vendor skill, and save memory" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status(), StatusCode::ACCEPTED);
+    let send_val: Value = read_json(send_resp).await;
+    let asst_mid = send_val["assistantMsgId"].as_str().unwrap().to_string();
+
+    let ticket = get_chat_stream_ticket(&app, &admin_tok).await;
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/chat/stream/{asst_mid}?ticket={ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8_lossy(
+        &axum::body::to_bytes(sse_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    let events = parse_chat_sse_events(&sse_text);
+
+    let tool_result = |id: &str| -> String {
+        events
+            .iter()
+            .find(|e| e["type"] == "tool_call_result" && e["id"] == id)
+            .and_then(|e| e["result"].as_str())
+            .unwrap_or_else(|| panic!("Missing tool_call_result for {id}: {events:?}"))
+            .to_string()
+    };
+
+    // 1. list_projects & get_project_context
+    let r_list = tool_result("tc_list");
+    assert!(r_list.contains("Istanbul Roundtable"), "list_projects: {r_list}");
+    assert!(r_list.contains("needsReviewCount"), "list_projects missing counts: {r_list}");
+
+    let r_ctx = tool_result("tc_ctx");
+    assert!(r_ctx.contains("RT1 living brief."), "get_project_context missing brief: {r_ctx}");
+    assert!(r_ctx.contains("Vendor Update Skill"), "get_project_context missing skill: {r_ctx}");
+
+    // 2. propose_project_skill ALWAYS creates status = suggested, review_status = needs_review, created_by = chat
+    let skills = state
+        .projects
+        .list_skills(&admin_uid, Some(&roundtable.id))
+        .await
+        .unwrap();
+    let chat_created = skills
+        .iter()
+        .find(|s| s.name == "Catering Headcount Playbook")
+        .expect("Chat proposed skill should exist");
+    assert_eq!(chat_created.status, SkillStatus::Suggested);
+    assert_eq!(chat_created.review_status, ReviewStatus::NeedsReview);
+    assert_eq!(chat_created.created_by, "chat");
+
+    // 3. propose_skill_update NEVER mutates the active skill in place; creates skill_update proposal needs_review
+    let unchanged_active = skills
+        .iter()
+        .find(|s| s.id == active_skill.id)
+        .expect("Active skill must still exist");
+    assert_eq!(
+        unchanged_active.action_instructions,
+        "Original vendor instructions.",
+        "Active skill must NOT be mutated in place by Chat!"
+    );
+
+    let proposals = state
+        .projects
+        .list_proposals_filtered(
+            &admin_uid,
+            Some(&roundtable.id),
+            Some("needs_review"),
+            Some("skill_update"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposals.len(), 1, "Expected 1 skill_update proposal: {proposals:?}");
+    assert_eq!(proposals[0].proposal_type, ProposalType::SkillUpdate);
+    assert_eq!(proposals[0].status, ProposalStatus::NeedsReview);
+    assert_eq!(proposals[0].skill_id.as_deref(), Some(active_skill.id.as_str()));
+    assert_eq!(
+        proposals[0].payload["targetSkillId"].as_str(),
+        Some(active_skill.id.as_str())
+    );
+    assert_eq!(
+        proposals[0].payload["proposedActionInstructions"].as_str(),
+        Some("Updated vendor instructions including name tags and signature list.")
+    );
+
+    // 4. Cross-user skill update attempt must fail cleanly & create 0 proposals for other user
+    let r_idor = tool_result("tc_propose_idor");
+    assert!(
+        r_idor.to_ascii_lowercase().contains("not found")
+            || r_idor.to_ascii_lowercase().contains("error")
+            || r_idor.to_ascii_lowercase().contains("failed"),
+        "Cross-user propose_skill_update should fail: {r_idor}"
+    );
+    let other_proposals = state
+        .projects
+        .list_proposals(&other_uid, None, None)
+        .await
+        .unwrap();
+    assert!(other_proposals.is_empty(), "Cross-user proposal leaked!");
+
+    // 5. record_project_memory created fact with created_from = 'chat'
+    let detail = state
+        .projects
+        .get_project_detail(&admin_uid, &roundtable.id)
+        .await
+        .unwrap();
+    let chat_mem = detail
+        .memory_facts
+        .iter()
+        .find(|f| f.pattern_summary.contains("24 hours before the event"))
+        .expect("Chat memory fact should be persisted");
+    assert_eq!(chat_mem.created_from, "chat");
+    assert_eq!(chat_mem.project_id.as_deref(), Some(roundtable.id.as_str()));
+
+    // 6. Viewer RBAC enforcement: HTTP POST /api/chat -> 403 AND direct execute_tool with can_write = false -> Permission denied
+    let viewer_http = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/chat",
+            &viewer_tok,
+            Some(json!({ "title": "Viewer Chat" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(viewer_http.status(), StatusCode::FORBIDDEN);
+
+    let viewer_ctx = ToolExecContext {
+        user_id: viewer_uid.clone(),
+        username: "viewer_chat".to_string(),
+        can_write: false,
+        session_id: "viewer-sess".to_string(),
+        account_scope_id: None,
+        project_scope_id: None,
+    };
+    let dummy_stream = state.chat_agent.streams.register(
+        "viewer-msg".to_string(),
+        viewer_uid.clone(),
+        "viewer-sess".to_string(),
+    );
+    for (tool_name, args) in [
+        (
+            "propose_project_skill",
+            json!({
+                "name": "Unauthorized Skill",
+                "triggerCriteria": "Always",
+                "actionType": "flag_review",
+                "actionInstructions": "Alert"
+            }),
+        ),
+        (
+            "propose_skill_update",
+            json!({
+                "skillId": active_skill.id,
+                "proposedActionInstructions": "Unauthorized edit"
+            }),
+        ),
+        (
+            "record_project_memory",
+            json!({
+                "patternSummary": "Unauthorized memory"
+            }),
+        ),
+    ] {
+        let (out, _) = state
+            .chat_agent
+            .execute_tool(&viewer_ctx, tool_name, &args, &dummy_stream)
+            .await;
+        assert!(
+            out.to_ascii_lowercase().contains("permission denied"),
+            "Viewer must be denied on {tool_name}, got: {out}"
+        );
+    }
+    let viewer_skills = state.projects.list_skills(&viewer_uid, None).await.unwrap();
+    assert!(viewer_skills.is_empty());
 }
