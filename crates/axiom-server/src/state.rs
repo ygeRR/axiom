@@ -262,7 +262,8 @@ impl AppState {
             pipeline.clone(),
         );
         let projects = ProjectService::new(db.clone(), settings.clone(), ws.clone())
-            .with_brain(project_brain.clone());
+            .with_brain(project_brain.clone())
+            .with_outbound(outbound.clone());
         let shutdown_token = CancellationToken::new();
         let chat_agent = ChatAgentService::new(
             db.clone(),

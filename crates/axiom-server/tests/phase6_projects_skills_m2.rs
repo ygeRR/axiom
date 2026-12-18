@@ -2,13 +2,14 @@ use axiom_server::db::now_iso;
 use axiom_server::routes::build_app_router;
 use axiom_server::state::AppState;
 use axum::body::Body;
+use axum::extract::Path as AxumPath;
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
+use axum::routing::{patch, post};
 use axum::{Json as AxumJson, Router};
 use axiom_shared::projects::{
-    CreateProjectRequest, CreateSkillRequest, ProjectProposalDto, ProjectReviewQueueDto,
-    ProjectSkillDto, ProposalStatus, ProposalType, ReviewSkillAction, ReviewStatus,
-    SkillActionType, SkillStatus, SubtaskStatus,
+    CreateProjectRequest, CreateSkillRequest, CreateSubtaskRequest, ExecuteProposalMode,
+    ProjectProposalDto, ProjectReviewQueueDto, ProjectSkillDto, ProposalStatus, ProposalType,
+    ReviewSkillAction, ReviewStatus, SkillActionType, SkillStatus, SubtaskStatus,
 };
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -1548,4 +1549,1176 @@ async fn skill_create_subtask_creates_suggested_subtask_and_ai_suggested_skill_r
     let approved_skill: ProjectSkillDto = read_json(rev_resp).await;
     assert_eq!(approved_skill.status, SkillStatus::Active);
     assert_eq!(approved_skill.review_status, ReviewStatus::Approved);
+}
+
+#[derive(Default)]
+struct MockGraphRecorder {
+    create_reply_ids: Vec<String>,
+    patch_draft_calls: Vec<(String, Value)>,
+    standalone_drafts: Vec<Value>,
+    reply_sends: Vec<(String, Value)>,
+    send_mails: Vec<Value>,
+}
+
+async fn spawn_mock_graph_server() -> (std::net::SocketAddr, Arc<Mutex<MockGraphRecorder>>) {
+    let rec = Arc::new(Mutex::new(MockGraphRecorder::default()));
+
+    let rec_cr = rec.clone();
+    let rec_patch = rec.clone();
+    let rec_sd = rec.clone();
+    let rec_rs = rec.clone();
+    let rec_sm = rec.clone();
+
+    let router = Router::new()
+        .route(
+            "/v1.0/me/messages/{id}/createReply",
+            post(move |AxumPath(id): AxumPath<String>| {
+                let rec = rec_cr.clone();
+                async move {
+                    let mut g = rec.lock().unwrap();
+                    let n = g.create_reply_ids.len() + 1;
+                    g.create_reply_ids.push(id);
+                    AxumJson(json!({
+                        "id": format!("graph-reply-draft-{n}"),
+                        "body": {
+                            "contentType": "HTML",
+                            "content": "<html><body><div id='orig'>Original Thread B quote</div></body></html>"
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1.0/me/messages/{id}",
+            patch(
+                move |AxumPath(id): AxumPath<String>, AxumJson(body): AxumJson<Value>| {
+                    let rec = rec_patch.clone();
+                    async move {
+                        rec.lock().unwrap().patch_draft_calls.push((id.clone(), body));
+                        AxumJson(json!({ "id": id }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1.0/me/messages",
+            post(move |AxumJson(body): AxumJson<Value>| {
+                let rec = rec_sd.clone();
+                async move {
+                    let mut g = rec.lock().unwrap();
+                    let n = g.standalone_drafts.len() + 1;
+                    g.standalone_drafts.push(body);
+                    AxumJson(json!({ "id": format!("graph-standalone-draft-{n}") }))
+                }
+            }),
+        )
+        .route(
+            "/v1.0/me/messages/{id}/reply",
+            post(
+                move |AxumPath(id): AxumPath<String>, AxumJson(body): AxumJson<Value>| {
+                    let rec = rec_rs.clone();
+                    async move {
+                        rec.lock().unwrap().reply_sends.push((id, body));
+                        StatusCode::ACCEPTED
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1.0/me/sendMail",
+            post(move |AxumJson(body): AxumJson<Value>| {
+                let rec = rec_sm.clone();
+                async move {
+                    rec.lock().unwrap().send_mails.push(body);
+                    StatusCode::ACCEPTED
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (addr, rec)
+}
+
+async fn seed_mock_graph_account(
+    state: &AppState,
+    user_id: &str,
+    account_id: &str,
+    email_address: &str,
+    graph_addr: std::net::SocketAddr,
+) {
+    let creds = json!({
+        "accessToken": "mock-graph-token",
+        "refreshToken": "mock-graph-refresh",
+        "expiresAt": 4102444800_i64,
+        "graphBaseUrl": format!("http://{graph_addr}/v1.0"),
+    });
+    let creds_enc = state.crypto.encrypt(&creds.to_string()).unwrap();
+    let uid = user_id.to_string();
+    let aid = account_id.to_string();
+    let addr_s = email_address.to_string();
+    let ts = now_iso();
+    state
+        .db
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO email_accounts (
+                    id, user_id, provider_type, email_address, display_name,
+                    credentials_enc, created_at, updated_at
+                 ) VALUES (?1, ?2, 'microsoft', ?3, 'Organizer', ?4, ?5, ?5)",
+                params![aid, uid, addr_s, creds_enc, ts],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn roundtable_rt1_participant_change_drafts_vendor_email_and_saves_without_clobbering_reply_draft()
+{
+    let _env_guard = ENV_LOCK.lock().await;
+    let (mock_ai_addr, scripted, _prompts, hook_calls) = spawn_scripted_ai_and_webhook().await;
+    let (graph_addr, graph_rec) = spawn_mock_graph_server().await;
+    unsafe {
+        std::env::set_var("AXIOM_TEST_ALLOW_LOOPBACK_URLS", "1");
+        std::env::set_var("AXIOM_MS_GRAPH_URL", format!("http://{graph_addr}/v1.0"));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (tok, uid) = setup_admin(&app).await;
+    let (viewer_tok, _viewer_uid) = create_and_login_user(&app, &tok, "rt1_viewer", "viewer").await;
+    let (other_tok, _other_uid) = create_and_login_user(&app, &tok, "rt1_other", "member").await;
+
+    state
+        .settings
+        .update_user_settings(
+            &uid,
+            json!({
+                "enableProjectsAutoLearn": true,
+                "quietHoursStart": 0,
+                "quietHoursEnd": 0
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Configure mock AI provider + webhook channel
+    let prov = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/providers",
+            &tok,
+            Some(json!({
+                "name": "MockAI",
+                "providerKind": "custom",
+                "baseUrl": format!("http://{mock_ai_addr}/v1"),
+                "chatModel": "mock-chat",
+                "isDefault": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(prov.status(), StatusCode::CREATED);
+
+    let ch = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/channels",
+            &tok,
+            Some(json!({
+                "kind": "webhook",
+                "name": "RT1 Alerts",
+                "config": { "url": format!("http://{mock_ai_addr}/hook"), "method": "POST" }
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ch.status(), StatusCode::CREATED);
+
+    // Seed Microsoft Graph account + Thread B (with existing emails.draft_reply) + Thread A (participant swap)
+    seed_mock_graph_account(&state, &uid, "acc-rt1-graph", "organizer@undp.org", graph_addr).await;
+
+    let thread_b_subject =
+        "Re: 4-26-241 / Estimated Budget / First Roundtable Meeting (RT1) | 17 December 2026/ UNDP";
+    let uid_c = uid.clone();
+    state
+        .db
+        .call(move |conn| {
+            seed_email_row(
+                conn,
+                "eml-rt1-thread-b",
+                &uid_c,
+                "acc-rt1-graph",
+                "thr-rt1-budget-b",
+                "vendor@events.example",
+                "Events Vendor",
+                r#"[{"name":"Organizer","address":"organizer@undp.org"}]"#,
+                thread_b_subject,
+                "Please find attached the revised budget and seating chart for RT1.",
+                "Event Service Provider shared budget and seating chart for RT1.",
+                0,
+                "2026-12-15T10:00:00Z",
+            );
+            conn.execute(
+                "UPDATE emails SET draft_reply = 'my existing budget note' WHERE id = 'eml-rt1-thread-b'",
+                [],
+            )?;
+            seed_email_row(
+                conn,
+                "eml-rt1-thread-a",
+                &uid_c,
+                "acc-rt1-graph",
+                "thr-rt1-swap-a",
+                "delegate@ministry.example",
+                "Ministry Focal Point",
+                r#"[{"name":"Organizer","address":"organizer@undp.org"}]"#,
+                "Last-minute participant swap for Istanbul Roundtable (RT1)",
+                "Dr. Mehmet Kaya cannot attend; Prof. Elif Yilmaz will attend in his place.",
+                "Participant swap: Dr. Mehmet Kaya replaced by Prof. Elif Yilmaz.",
+                0,
+                "2026-12-16T09:00:00Z",
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Seed Project, link Thread B, register Stakeholder Event Service Provider, and create active Skill
+    let proj = state
+        .projects
+        .create_project(
+            &uid,
+            CreateProjectRequest {
+                name: "Istanbul Roundtable Meeting".to_string(),
+                description: Some("First Roundtable Meeting (RT1) 17 Dec 2026".to_string()),
+                living_brief: Some("RT1 logistics and participant coordination.".to_string()),
+                color: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    state
+        .projects
+        .link_email_manual(
+            &uid,
+            &proj.id,
+            axiom_shared::projects::ManualLinkEmailRequest {
+                email_id: "eml-rt1-thread-b".to_string(),
+                subtask_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    state
+        .projects
+        .upsert_stakeholder(
+            &uid,
+            &proj.id,
+            axiom_shared::projects::UpsertStakeholderRequest {
+                email_address: "vendor@events.example".to_string(),
+                display_name: Some("Events Vendor".to_string()),
+                organization: Some("Istanbul Events Co.".to_string()),
+                role_label: Some("Event Service Provider".to_string()),
+                notes: None,
+                reference_thread_id: Some(Some("thr-rt1-budget-b".to_string())),
+                approve: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+
+    let skill = state
+        .projects
+        .create_skill(
+            &uid,
+            Some(&proj.id),
+            CreateSkillRequest {
+                project_id: None,
+                name: "RT1 Participant Change -> Notify Service Provider".to_string(),
+                description: Some("Update vendor seating, name tags, and signature list".to_string()),
+                trigger_criteria: "When a participant cancels, substitutes, or changes for RT1".to_string(),
+                action_type: SkillActionType::DraftEmail,
+                target_role_hint: Some("Event Service Provider".to_string()),
+                action_instructions: "Draft a reply to Event Service Provider on the budget thread listing participant swaps for seating, name tags, and signature list.".to_string(),
+                min_confidence: Some(0.70),
+            },
+            "user",
+        )
+        .await
+        .unwrap();
+
+    // Analyze Thread A -> triggers draft_email proposal with unmodified Thread B reply subject
+    scripted.lock().unwrap().push_back(
+        json!({
+            "decision": "link_existing",
+            "confidence": 0.96,
+            "rationale": "Participant swap belongs to Istanbul Roundtable Meeting",
+            "projectId": proj.id,
+            "subtaskAction": "none",
+            "triggeredSkills": [
+                {
+                    "skillId": skill.id,
+                    "confidence": 0.93,
+                    "rationale": "Dr. Mehmet Kaya replaced by Prof. Elif Yilmaz",
+                    "proposalType": "draft_email",
+                    "title": "Notify Event Service Provider of RT1 participant swap",
+                    "draftEmail": {
+                        "targetRole": "Event Service Provider",
+                        "to": [{ "name": "Events Vendor", "address": "vendor@events.example" }],
+                        "cc": [],
+                        "replyToThreadId": "thr-rt1-budget-b",
+                        "subject": thread_b_subject,
+                        "bodyMarkdown": "Hello,\n\nPlease replace **Dr. Mehmet Kaya** with **Prof. Elif Yilmaz** on the table seating, name tags, and signature list."
+                    }
+                }
+            ]
+        })
+        .to_string(),
+    );
+
+    state
+        .project_brain
+        .process_email_inline(&uid, "eml-rt1-thread-a", None)
+        .await
+        .unwrap();
+
+    let proposals = state
+        .projects
+        .list_proposals(&uid, Some(&proj.id), Some("needs_review"))
+        .await
+        .unwrap();
+    assert_eq!(proposals.len(), 1);
+    let prop = &proposals[0];
+    assert_eq!(prop.proposal_type, ProposalType::DraftEmail);
+    assert_eq!(prop.payload["to"][0]["address"], "vendor@events.example");
+    assert_eq!(prop.payload["replyToEmailId"], "eml-rt1-thread-b");
+    assert_eq!(prop.payload["mode"], "reply");
+    assert_eq!(hook_calls.lock().unwrap().len(), 1);
+
+    // RBAC & isolation checks before executing
+    let viewer_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            &format!("/api/projects/proposals/{}/execute", prop.id),
+            &viewer_tok,
+            Some(json!({ "mode": "save_draft" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(viewer_resp.status(), StatusCode::FORBIDDEN);
+
+    let other_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            &format!("/api/projects/proposals/{}/execute", prop.id),
+            &other_tok,
+            Some(json!({ "mode": "save_draft" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(other_resp.status(), StatusCode::NOT_FOUND);
+
+    // Execute POST /api/projects/proposals/{id}/execute with mode = "save_draft" (unmodified recipients/subject)
+    let exec_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            &format!("/api/projects/proposals/{}/execute", prop.id),
+            &tok,
+            Some(json!({ "mode": "save_draft" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(exec_resp.status(), StatusCode::OK);
+    let executed: ProjectProposalDto = read_json(exec_resp).await;
+    assert_eq!(executed.status, ProposalStatus::Executed);
+    assert_eq!(executed.executed_ref.as_deref(), Some("graph-reply-draft-1"));
+
+    // Verify native Graph createReply + PATCH was used (and NOT standalone POST /me/messages)
+    {
+        let rec = graph_rec.lock().unwrap();
+        assert_eq!(rec.create_reply_ids, vec!["eml-rt1-thread-b".to_string()]);
+        assert_eq!(rec.patch_draft_calls.len(), 1);
+        assert_eq!(rec.patch_draft_calls[0].0, "graph-reply-draft-1");
+        assert!(rec.patch_draft_calls[0].1["body"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Prof. Elif Yilmaz"));
+        assert!(
+            rec.standalone_drafts.is_empty(),
+            "Unmodified native reply draft must use createReply, not standalone compose"
+        );
+    }
+
+    // Verify project_skills.times_approved == 1
+    let skills_after = state.projects.list_skills(&uid, Some(&proj.id)).await.unwrap();
+    let updated_skill = skills_after.iter().find(|s| s.id == skill.id).unwrap();
+    assert_eq!(updated_skill.times_approved, 1);
+
+    // Verify Thread B's emails.draft_reply was NOT clobbered!
+    let existing_draft: Option<String> = state
+        .db
+        .call(|conn| {
+            let v: Option<String> = conn.query_row(
+                "SELECT draft_reply FROM emails WHERE id = 'eml-rt1-thread-b'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(v)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        existing_draft.as_deref(),
+        Some("my existing budget note"),
+        "save_reply_draft_without_clobber must NEVER overwrite emails.draft_reply"
+    );
+
+    // Direct smoke check of OutboundService::save_reply_draft_without_clobber preserving emails.draft_reply
+    let direct_draft = state
+        .outbound
+        .save_reply_draft_without_clobber(&uid, "eml-rt1-thread-b", "Another vendor note")
+        .await
+        .unwrap();
+    assert!(direct_draft.success);
+    assert_eq!(
+        direct_draft.provider_draft_id.as_deref(),
+        Some("graph-reply-draft-2")
+    );
+    let still_preserved: Option<String> = state
+        .db
+        .call(|conn| {
+            let v: Option<String> = conn.query_row(
+                "SELECT draft_reply FROM emails WHERE id = 'eml-rt1-thread-b'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(v)
+        })
+        .await
+        .unwrap();
+    assert_eq!(still_preserved.as_deref(), Some("my existing budget note"));
+
+    // Re-executing an already executed proposal returns 409 Conflict
+    let dup_resp = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            &format!("/api/projects/proposals/{}/execute", prop.id),
+            &tok,
+            Some(json!({ "mode": "save_draft" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn execute_proposal_switches_to_standalone_compose_when_customized_or_last_sender_is_user() {
+    let _env_guard = ENV_LOCK.lock().await;
+    let (graph_addr, graph_rec) = spawn_mock_graph_server().await;
+    unsafe {
+        std::env::set_var("AXIOM_TEST_ALLOW_LOOPBACK_URLS", "1");
+        std::env::set_var("AXIOM_MS_GRAPH_URL", format!("http://{graph_addr}/v1.0"));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (tok, uid) = setup_admin(&app).await;
+
+    // Set undoSendSeconds = 0 so process_due_once dispatches queued messages immediately
+    state
+        .settings
+        .update_user_settings(&uid, json!({ "undoSendSeconds": 0 }))
+        .await
+        .unwrap();
+
+    seed_mock_graph_account(&state, &uid, "acc-graph-2", "organizer@undp.org", graph_addr).await;
+
+    let base_subject =
+        "Re: 4-26-241 / Estimated Budget / First Roundtable Meeting (RT1) | 17 December 2026/ UNDP";
+    let uid_c = uid.clone();
+    state
+        .db
+        .call(move |conn| {
+            // Thread 1: Inbound message from vendor@events.example (latest is inbound)
+            seed_email_row(
+                conn,
+                "eml-inbound-vendor",
+                &uid_c,
+                "acc-graph-2",
+                "thr-vendor-inbound",
+                "vendor@events.example",
+                "Events Vendor",
+                r#"[{"name":"Organizer","address":"organizer@undp.org"}]"#,
+                base_subject,
+                "Here is the RT1 budget.",
+                "Vendor sent budget.",
+                0,
+                "2026-12-15T10:00:00Z",
+            );
+            // Thread 2: Inbound at T1, then User's sent reply at T2 (latest in thread has is_sent_by_me = 1!)
+            seed_email_row(
+                conn,
+                "eml-thread2-inbound-old",
+                &uid_c,
+                "acc-graph-2",
+                "thr-vendor-last-sent",
+                "vendor@events.example",
+                "Events Vendor",
+                r#"[{"name":"Organizer","address":"organizer@undp.org"}]"#,
+                base_subject,
+                "Initial quote.",
+                "Initial quote.",
+                0,
+                "2026-12-15T10:00:00Z",
+            );
+            seed_email_row(
+                conn,
+                "eml-thread2-sent-latest",
+                &uid_c,
+                "acc-graph-2",
+                "thr-vendor-last-sent",
+                "organizer@undp.org",
+                "Organizer",
+                r#"[{"name":"Events Vendor","address":"vendor@events.example"}]"#,
+                base_subject,
+                "Thanks, confirmed!",
+                "Organizer confirmed quote.",
+                1,
+                "2026-12-16T12:00:00Z",
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let proj = state
+        .projects
+        .create_project(
+            &uid,
+            CreateProjectRequest {
+                name: "Istanbul Roundtable Meeting".to_string(),
+                description: Some("RT1".to_string()),
+                living_brief: Some("Initial brief".to_string()),
+                color: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let sub = state
+        .projects
+        .create_subtask(
+            &uid,
+            &proj.id,
+            CreateSubtaskRequest {
+                title: "Venue & Seating".to_string(),
+                kind: None,
+                status: None,
+                priority: None,
+                deadline_at: None,
+                living_summary: Some("Old summary".to_string()),
+                next_step: Some("Old next step".to_string()),
+                sort_order: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let skill = state
+        .projects
+        .create_skill(
+            &uid,
+            Some(&proj.id),
+            CreateSkillRequest {
+                project_id: None,
+                name: "Notify Vendor".to_string(),
+                description: None,
+                trigger_criteria: "On participant change".to_string(),
+                action_type: SkillActionType::DraftEmail,
+                target_role_hint: Some("Event Service Provider".to_string()),
+                action_instructions: "Original instructions".to_string(),
+                min_confidence: Some(0.7),
+            },
+            "user",
+        )
+        .await
+        .unwrap();
+
+    let chat_skill = state
+        .projects
+        .create_skill(
+            &uid,
+            Some(&proj.id),
+            CreateSkillRequest {
+                project_id: None,
+                name: "Draft Catering Alert".to_string(),
+                description: None,
+                trigger_criteria: "Old trigger".to_string(),
+                action_type: SkillActionType::DraftEmail,
+                target_role_hint: None,
+                action_instructions: "Old catering instructions".to_string(),
+                min_confidence: Some(0.7),
+            },
+            "chat",
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_skill.status, SkillStatus::Suggested);
+    assert_eq!(chat_skill.review_status, ReviewStatus::NeedsReview);
+
+    // Helper to insert test proposals directly
+    let ts = now_iso();
+    let uid_p = uid.clone();
+    let pid_p = proj.id.clone();
+    let sid_p = sub.id.clone();
+    let skid_p = skill.id.clone();
+    let cskid_p = chat_skill.id.clone();
+    state
+        .db
+        .call(move |conn| {
+            let draft_a = json!({
+                "accountId": "acc-graph-2",
+                "mode": "reply",
+                "replyToEmailId": "eml-inbound-vendor",
+                "referenceThreadId": "thr-vendor-inbound",
+                "to": [{ "name": "Events Vendor", "address": "vendor@events.example" }],
+                "cc": [],
+                "subject": base_subject,
+                "bodyMarkdown": "Please update seating for participant swap.",
+                "targetRole": "Event Service Provider"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, skill_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-custom-draft', ?1, ?2, ?3, 'draft_email', 'Custom draft', '', 0.9, ?4, 'needs_review', ?5, ?5)",
+                params![uid_p, pid_p, skid_p, draft_a, ts],
+            )?;
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, skill_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-custom-send', ?1, ?2, ?3, 'draft_email', 'Custom send', '', 0.9, ?4, 'needs_review', ?5, ?5)",
+                params![uid_p, pid_p, skid_p, draft_a, ts],
+            )?;
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, skill_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-native-send', ?1, ?2, ?3, 'draft_email', 'Native reply send', '', 0.9, ?4, 'needs_review', ?5, ?5)",
+                params![uid_p, pid_p, skid_p, draft_a, ts],
+            )?;
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, skill_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-multi-to', ?1, ?2, ?3, 'draft_email', 'Multiple recipients', '', 0.9, ?4, 'needs_review', ?5, ?5)",
+                params![uid_p, pid_p, skid_p, draft_a, ts],
+            )?;
+            // Case B1: replyToEmailId points directly to user's sent email (is_sent_by_me = 1)
+            let draft_b1 = json!({
+                "accountId": "acc-graph-2",
+                "mode": "reply",
+                "replyToEmailId": "eml-thread2-sent-latest",
+                "referenceThreadId": "thr-vendor-last-sent",
+                "to": [{ "name": "Events Vendor", "address": "vendor@events.example" }],
+                "cc": [],
+                "subject": base_subject,
+                "bodyMarkdown": "Follow-up participant update after my last message.",
+                "targetRole": "Event Service Provider"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, skill_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-sent-target', ?1, ?2, ?3, 'draft_email', 'Sent target', '', 0.9, ?4, 'needs_review', ?5, ?5)",
+                params![uid_p, pid_p, skid_p, draft_b1, ts],
+            )?;
+            // Case B2: replyToEmailId points to older inbound email, but latest email in referenceThreadId has is_sent_by_me = 1
+            let draft_b2 = json!({
+                "accountId": "acc-graph-2",
+                "mode": "reply",
+                "replyToEmailId": "eml-thread2-inbound-old",
+                "referenceThreadId": "thr-vendor-last-sent",
+                "to": [{ "name": "Events Vendor", "address": "vendor@events.example" }],
+                "cc": [],
+                "subject": base_subject,
+                "bodyMarkdown": "Another participant update on thread where user replied last.",
+                "targetRole": "Event Service Provider"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, skill_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-thread-last-sent', ?1, ?2, ?3, 'draft_email', 'Last sender user', '', 0.9, ?4, 'needs_review', ?5, ?5)",
+                params![uid_p, pid_p, skid_p, draft_b2, ts],
+            )?;
+            // Proposal for apply_skill_update
+            let skill_upd = json!({
+                "targetSkillId": cskid_p,
+                "proposedName": "Catering Headcount Playbook",
+                "proposedTriggerCriteria": "When catering headcount changes",
+                "proposedActionInstructions": "Always include dietary restrictions and headcount.",
+                "proposedTargetRoleHint": "Event Service Provider"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, skill_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-skill-upd', ?1, ?2, ?3, 'skill_update', 'Refine catering skill', '', 0.9, ?4, 'needs_review', ?5, ?5)",
+                params![uid_p, pid_p, cskid_p, skill_upd, ts],
+            )?;
+            // Proposal for apply_subtask
+            let sub_upd = json!({
+                "proposedSummary": "Updated seating summary",
+                "proposedNextStep": "Confirm final table plan with vendor"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, subtask_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-sub-upd', ?1, ?2, ?3, 'subtask_update', 'Update subtask', '', 0.9, ?4, 'needs_review', ?5, ?5)",
+                params![uid_p, pid_p, sid_p, sub_upd, ts],
+            )?;
+            // Proposal for apply_brief
+            let brief_upd = json!({
+                "proposedBrief": "Refreshed Istanbul Roundtable living brief."
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-brief-upd', ?1, ?2, 'project_brief_update', 'Update brief', '', 0.9, ?3, 'needs_review', ?4, ?4)",
+                params![uid_p, pid_p, brief_upd, ts],
+            )?;
+            // Proposal for dismiss (draft_email linked to skill) + alert
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, skill_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-dismiss-draft', ?1, ?2, ?3, 'draft_email', 'False positive draft', '', 0.7, ?4, 'needs_review', ?5, ?5)",
+                params![uid_p, pid_p, skid_p, draft_a, ts],
+            )?;
+            let alert_p = json!({
+                "severity": "high",
+                "summary": "VIP arrival timing updated",
+                "recommendedAction": "Coordinate lobby welcome"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO project_proposals (
+                    id, user_id, project_id, skill_id, proposal_type, title,
+                    rationale, confidence, payload_json, status, created_at, updated_at
+                 ) VALUES ('prop-dismiss-alert', ?1, ?2, ?3, 'alert', 'VIP Alert', '', 0.85, ?4, 'needs_review', ?5, ?5)",
+                params![uid_p, pid_p, skid_p, alert_p, ts],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // ── Case A1: Customized subject + added Cc on save_draft -> standalone compose + updatedSkillInstructions ──
+    let custom_subject =
+        "Re: 4-26-241 / Estimated Budget / First Roundtable Meeting (RT1) — Participant Update";
+    let resp_a1 = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-custom-draft/execute",
+            &tok,
+            Some(json!({
+                "mode": "save_draft",
+                "editedPayload": {
+                    "subject": custom_subject,
+                    "cc": [{ "name": "Ops Lead", "address": "ops@undp.org" }]
+                },
+                "updatedSkillInstructions": "Always include dietary restrictions too"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_a1.status(), StatusCode::OK);
+    let dto_a1: ProjectProposalDto = read_json(resp_a1).await;
+    assert_eq!(dto_a1.status, ProposalStatus::Executed);
+    assert_eq!(
+        dto_a1.executed_ref.as_deref(),
+        Some("graph-standalone-draft-1")
+    );
+
+    // Verify standalone POST /me/messages received exact custom To/Cc/Subject, and 0 createReply calls
+    {
+        let rec = graph_rec.lock().unwrap();
+        assert!(rec.create_reply_ids.is_empty());
+        assert_eq!(rec.standalone_drafts.len(), 1);
+        assert_eq!(rec.standalone_drafts[0]["subject"], custom_subject);
+        assert_eq!(
+            rec.standalone_drafts[0]["toRecipients"][0]["emailAddress"]["address"],
+            "vendor@events.example"
+        );
+        assert_eq!(
+            rec.standalone_drafts[0]["ccRecipients"][0]["emailAddress"]["address"],
+            "ops@undp.org"
+        );
+    }
+
+    // Verify updatedSkillInstructions updated project_skills.action_instructions directly (zero LLM calls!)
+    let skills_now = state.projects.list_skills(&uid, Some(&proj.id)).await.unwrap();
+    let updated_sk = skills_now.iter().find(|s| s.id == skill.id).unwrap();
+    assert_eq!(
+        updated_sk.action_instructions,
+        "Always include dietary restrictions too"
+    );
+    assert_eq!(updated_sk.times_approved, 1);
+
+    // ── Case A2: Customized subject + Cc on send -> standalone ComposeMode::Send preserving exact To/Cc/Subject ──
+    let resp_a2 = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-custom-send/execute",
+            &tok,
+            Some(json!({
+                "mode": "send",
+                "editedPayload": {
+                    "subject": custom_subject,
+                    "cc": [{ "name": "Ops Lead", "address": "ops@undp.org" }]
+                }
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_a2.status(), StatusCode::OK);
+    let dto_a2: ProjectProposalDto = read_json(resp_a2).await;
+    assert_eq!(dto_a2.status, ProposalStatus::Executed);
+    let queue_id_a2 = dto_a2.executed_ref.clone().expect("executed_ref must hold outbound_queue.id");
+
+    // Verify outbound_queue row uses standalone mode = 'send'
+    let q_mode_a2: String = state
+        .db
+        .call(move |conn| {
+            let m: String = conn.query_row(
+                "SELECT mode FROM outbound_queue WHERE id = ?1",
+                params![queue_id_a2],
+                |r| r.get(0),
+            )?;
+            Ok(m)
+        })
+        .await
+        .unwrap();
+    assert_eq!(q_mode_a2, "send");
+
+    state.outbound.process_due_once().await;
+    {
+        let rec = graph_rec.lock().unwrap();
+        assert!(rec.reply_sends.is_empty());
+        assert_eq!(rec.send_mails.len(), 1);
+        assert_eq!(rec.send_mails[0]["message"]["subject"], custom_subject);
+        assert_eq!(
+            rec.send_mails[0]["message"]["toRecipients"][0]["emailAddress"]["address"],
+            "vendor@events.example"
+        );
+        assert_eq!(
+            rec.send_mails[0]["message"]["ccRecipients"][0]["emailAddress"]["address"],
+            "ops@undp.org"
+        );
+    }
+
+    // ── Case B1: replyToEmailId has is_sent_by_me = 1 -> standalone ComposeMode::Send to vendor@events.example ──
+    let resp_b1 = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-sent-target/execute",
+            &tok,
+            Some(json!({ "mode": "send" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_b1.status(), StatusCode::OK);
+    let dto_b1: ProjectProposalDto = read_json(resp_b1).await;
+    assert_eq!(dto_b1.status, ProposalStatus::Executed);
+    let queue_id_b1 = dto_b1.executed_ref.clone().unwrap();
+    let q_mode_b1: String = state
+        .db
+        .call(move |conn| {
+            let m: String = conn.query_row(
+                "SELECT mode FROM outbound_queue WHERE id = ?1",
+                params![queue_id_b1],
+                |r| r.get(0),
+            )?;
+            Ok(m)
+        })
+        .await
+        .unwrap();
+    assert_eq!(q_mode_b1, "send");
+    state.outbound.process_due_once().await;
+    {
+        let rec = graph_rec.lock().unwrap();
+        assert!(rec.reply_sends.is_empty(), "Must never reply to user's own sent email");
+        assert_eq!(rec.send_mails.len(), 2);
+        assert_eq!(
+            rec.send_mails[1]["message"]["toRecipients"][0]["emailAddress"]["address"],
+            "vendor@events.example"
+        );
+    }
+
+    // ── Case B2: Latest email in referenceThreadId has is_sent_by_me = 1 -> standalone save_draft ──
+    let resp_b2 = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-thread-last-sent/execute",
+            &tok,
+            Some(json!({ "mode": "save_draft" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_b2.status(), StatusCode::OK);
+    let dto_b2: ProjectProposalDto = read_json(resp_b2).await;
+    assert_eq!(dto_b2.status, ProposalStatus::Executed);
+    assert_eq!(
+        dto_b2.executed_ref.as_deref(),
+        Some("graph-standalone-draft-2")
+    );
+    {
+        let rec = graph_rec.lock().unwrap();
+        assert!(rec.create_reply_ids.is_empty());
+        assert_eq!(rec.standalone_drafts.len(), 2);
+        assert_eq!(
+            rec.standalone_drafts[1]["toRecipients"][0]["emailAddress"]["address"],
+            "vendor@events.example"
+        );
+    }
+
+    // ── Case B3: Unmodified reply proposal with mode = "send" -> native enqueue_reply (/messages/{id}/reply) ──
+    let resp_b3 = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-native-send/execute",
+            &tok,
+            Some(json!({ "mode": "send" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_b3.status(), StatusCode::OK);
+    let dto_b3: ProjectProposalDto = read_json(resp_b3).await;
+    assert_eq!(dto_b3.status, ProposalStatus::Executed);
+    let queue_id_b3 = dto_b3.executed_ref.clone().unwrap();
+    let q_mode_b3: String = state
+        .db
+        .call(move |conn| {
+            let m: String = conn.query_row(
+                "SELECT mode FROM outbound_queue WHERE id = ?1",
+                params![queue_id_b3],
+                |r| r.get(0),
+            )?;
+            Ok(m)
+        })
+        .await
+        .unwrap();
+    assert_eq!(q_mode_b3, "reply");
+    state.outbound.process_due_once().await;
+    {
+        let rec = graph_rec.lock().unwrap();
+        assert_eq!(rec.reply_sends.len(), 1);
+        assert_eq!(rec.reply_sends[0].0, "eml-inbound-vendor");
+    }
+
+    // ── Case B4: Multiple To recipients on a reply proposal -> standalone save_draft ──
+    let resp_b4 = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-multi-to/execute",
+            &tok,
+            Some(json!({
+                "mode": "save_draft",
+                "editedPayload": {
+                    "to": [
+                        { "name": "Events Vendor", "address": "vendor@events.example" },
+                        { "name": "Backup Vendor", "address": "backup@events.example" }
+                    ]
+                }
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_b4.status(), StatusCode::OK);
+    {
+        let rec = graph_rec.lock().unwrap();
+        assert!(rec.create_reply_ids.is_empty());
+        assert_eq!(rec.standalone_drafts.len(), 3);
+        assert_eq!(rec.standalone_drafts[2]["toRecipients"].as_array().unwrap().len(), 2);
+    }
+
+    // ── Case C: apply_skill_update, apply_subtask, apply_brief, dismiss & validation checks ──
+    // 1. Mode mismatch -> 400 BadRequest
+    let bad_mode = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-dismiss-alert/execute",
+            &tok,
+            Some(json!({ "mode": ExecuteProposalMode::SaveDraft.as_str() })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Invalid email in editedPayload -> 400 BadRequest, proposal stays needs_review
+    let bad_email = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-dismiss-draft/execute",
+            &tok,
+            Some(json!({
+                "mode": "save_draft",
+                "editedPayload": {
+                    "to": [{ "address": "not-an-email" }]
+                }
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_email.status(), StatusCode::BAD_REQUEST);
+
+    // 3. apply_skill_update updates target skill fields and activates/approves it
+    let resp_sk = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-skill-upd/execute",
+            &tok,
+            Some(json!({ "mode": "apply_skill_update" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_sk.status(), StatusCode::OK);
+    let dto_sk: ProjectProposalDto = read_json(resp_sk).await;
+    assert_eq!(dto_sk.status, ProposalStatus::Executed);
+    assert_eq!(dto_sk.executed_ref.as_deref(), Some(chat_skill.id.as_str()));
+
+    let refreshed_skills = state.projects.list_skills(&uid, Some(&proj.id)).await.unwrap();
+    let applied_chat_skill = refreshed_skills
+        .iter()
+        .find(|s| s.id == chat_skill.id)
+        .unwrap();
+    assert_eq!(applied_chat_skill.name, "Catering Headcount Playbook");
+    assert_eq!(
+        applied_chat_skill.trigger_criteria,
+        "When catering headcount changes"
+    );
+    assert_eq!(
+        applied_chat_skill.action_instructions,
+        "Always include dietary restrictions and headcount."
+    );
+    assert_eq!(
+        applied_chat_skill.target_role_hint.as_deref(),
+        Some("Event Service Provider")
+    );
+    assert_eq!(applied_chat_skill.status, SkillStatus::Active);
+    assert_eq!(applied_chat_skill.review_status, ReviewStatus::Approved);
+
+    // 4. apply_subtask & apply_brief
+    let resp_sub = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-sub-upd/execute",
+            &tok,
+            Some(json!({ "mode": "apply_subtask" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_sub.status(), StatusCode::OK);
+    let dto_sub: ProjectProposalDto = read_json(resp_sub).await;
+    assert_eq!(dto_sub.status, ProposalStatus::Executed);
+
+    let resp_brief = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-brief-upd/execute",
+            &tok,
+            Some(json!({ "mode": "apply_brief" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_brief.status(), StatusCode::OK);
+    let dto_brief: ProjectProposalDto = read_json(resp_brief).await;
+    assert_eq!(dto_brief.status, ProposalStatus::Executed);
+
+    let detail_after = state
+        .projects
+        .get_project_detail(&uid, &proj.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        detail_after.project.living_brief,
+        "Refreshed Istanbul Roundtable living brief."
+    );
+    let updated_sub = detail_after
+        .subtasks
+        .iter()
+        .find(|s| s.id == sub.id)
+        .unwrap();
+    assert_eq!(updated_sub.living_summary, "Updated seating summary");
+    assert_eq!(updated_sub.next_step, "Confirm final table plan with vendor");
+
+    // 5. dismiss on draft_email + alert increments times_rejected on skill
+    let resp_d1 = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-dismiss-draft/execute",
+            &tok,
+            Some(json!({ "mode": "dismiss" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_d1.status(), StatusCode::OK);
+    let dto_d1: ProjectProposalDto = read_json(resp_d1).await;
+    assert_eq!(dto_d1.status, ProposalStatus::Dismissed);
+
+    let resp_d2 = app
+        .clone()
+        .oneshot(auth_req(
+            "POST",
+            "/api/projects/proposals/prop-dismiss-alert/execute",
+            &tok,
+            Some(json!({ "mode": "dismiss" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp_d2.status(), StatusCode::OK);
+    let dto_d2: ProjectProposalDto = read_json(resp_d2).await;
+    assert_eq!(dto_d2.status, ProposalStatus::Dismissed);
+
+    let final_skills = state.projects.list_skills(&uid, Some(&proj.id)).await.unwrap();
+    let final_sk = final_skills.iter().find(|s| s.id == skill.id).unwrap();
+    assert_eq!(final_sk.times_approved, 6);
+    assert_eq!(final_sk.times_rejected, 2);
 }

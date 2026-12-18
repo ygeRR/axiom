@@ -542,6 +542,36 @@ impl OutboundService {
         email_id: &str,
         req: SaveProviderDraftRequest,
     ) -> AppResult<SaveDraftResponse> {
+        self.save_provider_draft_inner(user_id, email_id, req, true)
+            .await
+    }
+
+    pub async fn save_reply_draft_without_clobber(
+        &self,
+        user_id: &str,
+        email_id: &str,
+        body_md: &str,
+    ) -> AppResult<SaveDraftResponse> {
+        self.save_provider_draft_inner(
+            user_id,
+            email_id,
+            SaveProviderDraftRequest {
+                body_markdown: Some(body_md.to_string()),
+                body: None,
+                reply_all: false,
+            },
+            false,
+        )
+        .await
+    }
+
+    async fn save_provider_draft_inner(
+        &self,
+        user_id: &str,
+        email_id: &str,
+        req: SaveProviderDraftRequest,
+        persist_email_draft_column: bool,
+    ) -> AppResult<SaveDraftResponse> {
         let eid = email_id.to_string();
         let uid = user_id.to_string();
         #[allow(clippy::type_complexity)]
@@ -606,7 +636,11 @@ impl OutboundService {
         let body_md = req
             .body_markdown
             .or(req.body)
-            .or(stored_draft)
+            .or(if persist_email_draft_column {
+                stored_draft
+            } else {
+                None
+            })
             .unwrap_or_default();
         if body_md.trim().is_empty() {
             return Err(AppError::BadRequest("Draft body cannot be empty".to_string()));
@@ -692,24 +726,26 @@ impl OutboundService {
             attachments: Vec::new(),
         };
 
-        // Always persist the unquoted editable draft_reply locally in SQLite so it remains
-        // cleanly editable in Axiom without accumulating duplicate nested quotes on re-save.
-        let eid_save = email_id.to_string();
-        let uid_save = user_id.to_string();
-        let draft_save = body_md.clone();
-        let _ = self
-            .db
-            .call(move |conn| {
-                conn.execute(
-                    "UPDATE emails SET draft_reply = ?1 WHERE id = ?2 AND user_id = ?3 AND is_trashed = 0",
-                    params![draft_save, eid_save, uid_save],
-                )?;
-                Ok(())
-            })
-            .await;
+        if persist_email_draft_column {
+            // Always persist the unquoted editable draft_reply locally in SQLite so it remains
+            // cleanly editable in Axiom without accumulating duplicate nested quotes on re-save.
+            let eid_save = email_id.to_string();
+            let uid_save = user_id.to_string();
+            let draft_save = body_md.clone();
+            let _ = self
+                .db
+                .call(move |conn| {
+                    conn.execute(
+                        "UPDATE emails SET draft_reply = ?1 WHERE id = ?2 AND user_id = ?3 AND is_trashed = 0",
+                        params![draft_save, eid_save, uid_save],
+                    )?;
+                    Ok(())
+                })
+                .await;
 
-        self.ws
-            .emit_to_user(user_id, "email:updated", json!({ "emailId": email_id }));
+            self.ws
+                .emit_to_user(user_id, "email:updated", json!({ "emailId": email_id }));
+        }
 
         let res = connector.save_draft(&payload).await?;
         Ok(SaveDraftResponse {
@@ -1175,7 +1211,7 @@ impl OutboundService {
     }
 }
 
-fn build_reply_subject(orig: &str) -> String {
+pub(crate) fn build_reply_subject(orig: &str) -> String {
     let t = orig.trim();
     if t.to_ascii_lowercase().starts_with("re:") {
         t.to_string()

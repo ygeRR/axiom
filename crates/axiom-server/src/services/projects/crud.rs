@@ -3233,11 +3233,22 @@ fn approve_skill_sync(
     Ok(project_id)
 }
 
-fn apply_m1_proposal_sync(
+pub(crate) fn apply_m1_proposal_sync(
     conn: &Connection,
     user_id: &str,
     proposal_id: &str,
     action: ProposalM1Action,
+    ts: &str,
+) -> AppResult<ProjectProposalDto> {
+    apply_m1_proposal_with_override_sync(conn, user_id, proposal_id, action, None, ts)
+}
+
+pub(crate) fn apply_m1_proposal_with_override_sync(
+    conn: &Connection,
+    user_id: &str,
+    proposal_id: &str,
+    action: ProposalM1Action,
+    payload_override: Option<&str>,
     ts: &str,
 ) -> AppResult<ProjectProposalDto> {
     #[allow(clippy::type_complexity)]
@@ -3266,9 +3277,13 @@ fn apply_m1_proposal_sync(
         )
         .optional()?;
 
-    let Some((project_id, subtask_id, skill_id, ptype_s, payload_json, status_s)) = row else {
+    let Some((project_id, subtask_id, skill_id, ptype_s, stored_payload_json, status_s)) = row
+    else {
         return Err(AppError::NotFound("Proposal not found".to_string()));
     };
+    let payload_json = payload_override
+        .map(ToString::to_string)
+        .unwrap_or(stored_payload_json);
 
     let ptype = ProposalType::from_str(&ptype_s)
         .map_err(|e| AppError::Internal(format!("Invalid proposal type: {e}")))?;
@@ -3427,9 +3442,9 @@ fn apply_m1_proposal_sync(
 
             conn.execute(
                 "UPDATE project_proposals
-                 SET status = 'executed', executed_ref = ?1, updated_at = ?2
-                 WHERE id = ?3 AND user_id = ?4",
-                params![exec_ref, ts, proposal_id, user_id],
+                 SET status = 'executed', executed_ref = ?1, payload_json = ?2, updated_at = ?3
+                 WHERE id = ?4 AND user_id = ?5",
+                params![exec_ref, payload_json, ts, proposal_id, user_id],
             )?;
             if let Some(ref skid) = skill_id {
                 conn.execute(

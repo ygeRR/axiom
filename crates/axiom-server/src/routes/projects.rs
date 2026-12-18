@@ -8,12 +8,12 @@ use axum::{Json, Router};
 use axiom_shared::projects::{
     ApplyProposalRequest, BulkApproveResponse, BulkApproveReviewRequest, CompleteSubtaskRequest,
     CreateMemoryFactRequest, CreateProjectRequest, CreateSkillRequest, CreateSubtaskRequest,
-    DiscoverProjectsRequest, DiscoveryStatusDto, ManualLinkEmailRequest, MergeProjectRequest,
-    MergeSubtaskRequest, ProjectDetailDto, ProjectLinkedEmailDto, ProjectMemoryFactDto,
-    ProjectProposalDto, ProjectReviewQueueDto, ProjectSkillDto, ProjectStakeholderDto,
-    ProjectSubtaskDto, ProjectSummaryDto, ReviewDecisionRequest, ReviewLinkRequest,
-    ReviewSkillRequest, UpdateMemoryFactRequest, UpdateProjectRequest, UpdateSkillRequest,
-    UpdateSubtaskRequest, UpsertStakeholderRequest,
+    DiscoverProjectsRequest, DiscoveryStatusDto, ExecuteProposalRequest, ManualLinkEmailRequest,
+    MergeProjectRequest, MergeSubtaskRequest, ProjectDetailDto, ProjectLinkedEmailDto,
+    ProjectMemoryFactDto, ProjectProposalDto, ProjectReviewQueueDto, ProjectSkillDto,
+    ProjectStakeholderDto, ProjectSubtaskDto, ProjectSummaryDto, ReviewDecisionRequest,
+    ReviewLinkRequest, ReviewSkillRequest, UpdateMemoryFactRequest, UpdateProjectRequest,
+    UpdateSkillRequest, UpdateSubtaskRequest, UpsertStakeholderRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -46,6 +46,7 @@ pub fn router() -> Router<AppState> {
         .route("/skills/{skill_id}/review", post(review_skill))
         .route("/proposals", get(list_proposals))
         .route("/proposals/{prop_id}/apply", post(apply_m1_proposal))
+        .route("/proposals/{prop_id}/execute", post(execute_proposal))
         .route(
             "/{id}",
             get(get_project_detail)
@@ -687,4 +688,34 @@ async fn list_proposals(
         )
         .await?;
     Ok(Json(items))
+}
+
+async fn execute_proposal(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(prop_id): Path<String>,
+    Json(req): Json<ExecuteProposalRequest>,
+) -> AppResult<Json<ProjectProposalDto>> {
+    require_write(&user)?;
+    let mode_s = req.mode.as_str().to_string();
+    let dto = state
+        .projects
+        .execute_proposal(&user.id, &prop_id, req)
+        .await?;
+    state
+        .audit
+        .record(
+            Some(&user.id),
+            "PROJECT_PROPOSAL_EXECUTED",
+            "project_proposal",
+            Some(&prop_id),
+            json!({
+                "mode": mode_s,
+                "proposalType": dto.proposal_type.as_str(),
+                "status": dto.status.as_str(),
+                "executedRef": dto.executed_ref,
+            }),
+        )
+        .await;
+    Ok(Json(dto))
 }

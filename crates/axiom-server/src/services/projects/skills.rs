@@ -1,13 +1,25 @@
+use super::crud::apply_m1_proposal_with_override_sync;
 use super::{
-    current_ts, ensure_project_owned, fetch_global_skills_sync, fetch_skill_by_id_sync,
-    fetch_skills_for_project_sync, map_proposal_row, ProjectService, PROPOSAL_SELECT,
+    current_ts, ensure_project_owned, fetch_global_skills_sync, fetch_proposal_by_id_sync,
+    fetch_skill_by_id_sync, fetch_skills_for_project_sync, map_proposal_row, ProjectService,
+    PROPOSAL_SELECT,
 };
 use crate::error::{AppError, AppResult};
+use crate::services::email::ensure_no_crlf;
+use crate::services::outbound::build_reply_subject;
+use axiom_shared::dtos::EmailAddressDto;
 use axiom_shared::projects::{
-    CreateSkillRequest, ProjectProposalDto, ProjectSkillDto, ProposalStatus, ProposalType,
-    ReviewSkillAction, SkillStatus, UpdateSkillRequest,
+    CreateSkillRequest, DraftEmailProposalPayload, ExecuteProposalMode, ExecuteProposalRequest,
+    ProjectBriefUpdateProposalPayload, ProjectProposalDto, ProjectSkillDto, ProposalM1Action,
+    ProposalStatus, ProposalType, ReviewSkillAction, SkillStatus, SkillUpdateProposalPayload,
+    SubtaskUpdateProposalPayload, UpdateSkillRequest,
 };
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use axiom_shared::{
+    normalize_subject_for_thread, ComposeReplyRequest, ComposeSendRequest, RecipientDto,
+    SaveNewDraftRequest,
+};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::Value;
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -448,4 +460,762 @@ impl ProjectService {
         })
         .await
     }
+
+    /// Executes or dismisses a reviewable `project_proposals` row owned by `user_id`.
+    ///
+    /// Enforces Spec §10.1's Native Reply vs. Standalone Compose connector contract for
+    /// `draft_email` proposals so `emails.draft_reply` is never clobbered and customized
+    /// `To`/`Cc`/`Subject` (or threads whose latest message was sent by the user) always
+    /// route cleanly via standalone `ComposeMode::Send`.
+    pub async fn execute_proposal(
+        &self,
+        user_id: &str,
+        proposal_id: &str,
+        req: ExecuteProposalRequest,
+    ) -> AppResult<ProjectProposalDto> {
+        let updated_instructions = validate_optional_bounded(
+            req.updated_skill_instructions.as_deref(),
+            "updatedSkillInstructions",
+            4000,
+        )?;
+
+        let uid_load = user_id.to_string();
+        let pid_load = proposal_id.to_string();
+        let proposal = self
+            .db_app(move |conn| fetch_proposal_by_id_sync(conn, &uid_load, &pid_load))
+            .await?;
+
+        if proposal.status != ProposalStatus::NeedsReview {
+            return Err(AppError::Conflict(format!(
+                "Proposal has already been {}",
+                proposal.status.as_str()
+            )));
+        }
+
+        validate_proposal_mode(proposal.proposal_type, req.mode)?;
+
+        match req.mode {
+            ExecuteProposalMode::Dismiss => {
+                let uid = user_id.to_string();
+                let prop_id = proposal_id.to_string();
+                let ts = current_ts();
+                let dto = self
+                    .db_app(move |conn| {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let current = fetch_proposal_by_id_sync(&tx, &uid, &prop_id)?;
+                        if current.status != ProposalStatus::NeedsReview {
+                            return Err(AppError::Conflict(format!(
+                                "Proposal has already been {}",
+                                current.status.as_str()
+                            )));
+                        }
+                        let changed = tx.execute(
+                            "UPDATE project_proposals
+                             SET status = 'dismissed', updated_at = ?1
+                             WHERE id = ?2 AND user_id = ?3 AND status = 'needs_review'",
+                            params![ts, prop_id, uid],
+                        )?;
+                        if changed == 0 {
+                            return Err(AppError::Conflict(
+                                "Proposal has already been processed".to_string(),
+                            ));
+                        }
+                        if let Some(ref skid) = current.skill_id {
+                            tx.execute(
+                                "UPDATE project_skills
+                                 SET times_rejected = times_rejected + 1, updated_at = ?1
+                                 WHERE id = ?2 AND user_id = ?3",
+                                params![ts, skid, uid],
+                            )?;
+                        }
+                        let updated = fetch_proposal_by_id_sync(&tx, &uid, &prop_id)?;
+                        tx.commit()?;
+                        Ok(updated)
+                    })
+                    .await?;
+                self.emit_project_updated(user_id, Some(&dto.project_id))
+                    .await;
+                Ok(dto)
+            }
+            ExecuteProposalMode::ApplySubtask | ExecuteProposalMode::ApplyBrief => {
+                let merged_val =
+                    merge_proposal_payload(&proposal.payload, req.edited_payload.as_ref())?;
+                match proposal.proposal_type {
+                    ProposalType::SubtaskUpdate => {
+                        let _: SubtaskUpdateProposalPayload =
+                            serde_json::from_value(merged_val.clone()).map_err(|e| {
+                                AppError::BadRequest(format!("Invalid subtask_update payload: {e}"))
+                            })?;
+                    }
+                    ProposalType::ProjectBriefUpdate => {
+                        let _: ProjectBriefUpdateProposalPayload =
+                            serde_json::from_value(merged_val.clone()).map_err(|e| {
+                                AppError::BadRequest(format!(
+                                    "Invalid project_brief_update payload: {e}"
+                                ))
+                            })?;
+                    }
+                    _ => unreachable!("guarded by validate_proposal_mode"),
+                }
+                let merged_json = if req.edited_payload.is_some() {
+                    Some(
+                        serde_json::to_string(&merged_val)
+                            .map_err(|e| AppError::Internal(e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+
+                let uid = user_id.to_string();
+                let prop_id = proposal_id.to_string();
+                let ts = current_ts();
+                let dto = self
+                    .db_app(move |conn| {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let current = fetch_proposal_by_id_sync(&tx, &uid, &prop_id)?;
+                        if current.status != ProposalStatus::NeedsReview {
+                            return Err(AppError::Conflict(format!(
+                                "Proposal has already been {}",
+                                current.status.as_str()
+                            )));
+                        }
+                        let updated = apply_m1_proposal_with_override_sync(
+                            &tx,
+                            &uid,
+                            &prop_id,
+                            ProposalM1Action::Apply,
+                            merged_json.as_deref(),
+                            &ts,
+                        )?;
+                        if let (Some(ref skid), Some(ref new_instr)) =
+                            (&current.skill_id, &updated_instructions)
+                        {
+                            tx.execute(
+                                "UPDATE project_skills
+                                 SET action_instructions = ?1, updated_at = ?2
+                                 WHERE id = ?3 AND user_id = ?4",
+                                params![new_instr, ts, skid, uid],
+                            )?;
+                        }
+                        tx.commit()?;
+                        Ok(updated)
+                    })
+                    .await?;
+                self.emit_project_updated(user_id, Some(&dto.project_id))
+                    .await;
+                Ok(dto)
+            }
+            ExecuteProposalMode::ApplySkillUpdate => {
+                let merged_val =
+                    merge_proposal_payload(&proposal.payload, req.edited_payload.as_ref())?;
+                let payload: SkillUpdateProposalPayload =
+                    serde_json::from_value(merged_val.clone()).map_err(|e| {
+                        AppError::BadRequest(format!("Invalid skill_update payload: {e}"))
+                    })?;
+
+                let target_skill_id = payload.target_skill_id.trim().to_string();
+                if target_skill_id.is_empty() {
+                    return Err(AppError::BadRequest(
+                        "skill_update proposal is missing targetSkillId".to_string(),
+                    ));
+                }
+                let next_name_opt = match payload.proposed_name.as_deref() {
+                    Some(s) => Some(validate_non_empty_bounded(s, "proposedName", 256)?),
+                    None => None,
+                };
+                let next_trigger_opt = match payload.proposed_trigger_criteria.as_deref() {
+                    Some(s) => Some(validate_non_empty_bounded(
+                        s,
+                        "proposedTriggerCriteria",
+                        2000,
+                    )?),
+                    None => None,
+                };
+                let next_instr_opt = match payload.proposed_action_instructions.as_deref() {
+                    Some(s) => Some(validate_non_empty_bounded(
+                        s,
+                        "proposedActionInstructions",
+                        4000,
+                    )?),
+                    None => None,
+                };
+                let next_role_opt = match payload.proposed_target_role_hint.as_deref() {
+                    Some(s) => Some(validate_optional_bounded(
+                        Some(s),
+                        "proposedTargetRoleHint",
+                        256,
+                    )?),
+                    None => None,
+                };
+                let merged_json = serde_json::to_string(&merged_val)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+
+                let uid = user_id.to_string();
+                let prop_id = proposal_id.to_string();
+                let ts = current_ts();
+                let dto = self
+                    .db_app(move |conn| {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let current = fetch_proposal_by_id_sync(&tx, &uid, &prop_id)?;
+                        if current.status != ProposalStatus::NeedsReview {
+                            return Err(AppError::Conflict(format!(
+                                "Proposal has already been {}",
+                                current.status.as_str()
+                            )));
+                        }
+                        let existing_skill = fetch_skill_by_id_sync(&tx, &uid, &target_skill_id)?;
+                        let name = next_name_opt.unwrap_or(existing_skill.name);
+                        let trigger_criteria =
+                            next_trigger_opt.unwrap_or(existing_skill.trigger_criteria);
+                        let action_instructions = updated_instructions
+                            .clone()
+                            .or(next_instr_opt)
+                            .unwrap_or(existing_skill.action_instructions);
+                        let target_role_hint = match next_role_opt {
+                            Some(v) => v,
+                            None => existing_skill.target_role_hint,
+                        };
+
+                        tx.execute(
+                            "UPDATE project_skills
+                             SET name = ?1, trigger_criteria = ?2, action_instructions = ?3,
+                                 target_role_hint = ?4, status = 'active',
+                                 review_status = 'approved', updated_at = ?5
+                             WHERE id = ?6 AND user_id = ?7",
+                            params![
+                                name,
+                                trigger_criteria,
+                                action_instructions,
+                                target_role_hint,
+                                ts,
+                                target_skill_id,
+                                uid,
+                            ],
+                        )?;
+
+                        let changed = tx.execute(
+                            "UPDATE project_proposals
+                             SET status = 'executed', executed_ref = ?1, payload_json = ?2,
+                                 updated_at = ?3
+                             WHERE id = ?4 AND user_id = ?5 AND status = 'needs_review'",
+                            params![target_skill_id, merged_json, ts, prop_id, uid],
+                        )?;
+                        if changed == 0 {
+                            return Err(AppError::Conflict(
+                                "Proposal has already been processed".to_string(),
+                            ));
+                        }
+                        if let Some(ref skid) = current.skill_id {
+                            tx.execute(
+                                "UPDATE project_skills
+                                 SET times_approved = times_approved + 1, updated_at = ?1
+                                 WHERE id = ?2 AND user_id = ?3",
+                                params![ts, skid, uid],
+                            )?;
+                        }
+                        let updated = fetch_proposal_by_id_sync(&tx, &uid, &prop_id)?;
+                        tx.commit()?;
+                        Ok(updated)
+                    })
+                    .await?;
+                self.emit_project_updated(user_id, Some(&dto.project_id))
+                    .await;
+                Ok(dto)
+            }
+            ExecuteProposalMode::SaveDraft | ExecuteProposalMode::Send => {
+                let outbound = self.outbound.as_ref().ok_or_else(|| {
+                    AppError::Internal("OutboundService is not configured".to_string())
+                })?;
+
+                let merged_val =
+                    merge_proposal_payload(&proposal.payload, req.edited_payload.as_ref())?;
+                let mut draft: DraftEmailProposalPayload =
+                    serde_json::from_value(merged_val).map_err(|e| {
+                        AppError::BadRequest(format!("Invalid draft_email payload: {e}"))
+                    })?;
+
+                draft.to = validate_and_clean_recipients(&draft.to, true)?;
+                draft.cc = validate_and_clean_recipients(&draft.cc, false)?;
+                ensure_no_crlf("subject", &draft.subject)?;
+                draft.subject = draft.subject.trim().to_string();
+                if draft.body_markdown.trim().is_empty() {
+                    return Err(AppError::BadRequest(
+                        "Draft body cannot be empty".to_string(),
+                    ));
+                }
+
+                // Resolve & verify account ownership, decide native reply vs standalone compose,
+                // and atomically claim the proposal ('needs_review' -> 'approved') before any
+                // external provider side-effect to prevent double-execution races.
+                let uid_prep = user_id.to_string();
+                let prop_id_prep = proposal_id.to_string();
+                let trigger_eid = proposal.trigger_email_id.clone();
+                let draft_for_check = draft.clone();
+                let claim_ts = current_ts();
+
+                let (effective_account_id, native_reply_email_id) = self
+                    .db_app(move |conn| {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let current = fetch_proposal_by_id_sync(&tx, &uid_prep, &prop_id_prep)?;
+                        if current.status != ProposalStatus::NeedsReview {
+                            return Err(AppError::Conflict(format!(
+                                "Proposal has already been {}",
+                                current.status.as_str()
+                            )));
+                        }
+
+                        let account_id = resolve_owned_account_id_sync(
+                            &tx,
+                            &uid_prep,
+                            draft_for_check.account_id.as_deref(),
+                            trigger_eid.as_deref(),
+                        )?;
+
+                        let native_reply_eid = resolve_native_reply_eligibility_sync(
+                            &tx,
+                            &uid_prep,
+                            &account_id,
+                            &draft_for_check,
+                        )?;
+
+                        let changed = tx.execute(
+                            "UPDATE project_proposals
+                             SET status = 'approved', updated_at = ?1
+                             WHERE id = ?2 AND user_id = ?3 AND status = 'needs_review'",
+                            params![claim_ts, prop_id_prep, uid_prep],
+                        )?;
+                        if changed == 0 {
+                            return Err(AppError::Conflict(
+                                "Proposal has already been processed".to_string(),
+                            ));
+                        }
+                        tx.commit()?;
+                        Ok((account_id, native_reply_eid))
+                    })
+                    .await?;
+
+                draft.account_id = Some(effective_account_id.clone());
+
+                let to_recips: Vec<RecipientDto> = draft
+                    .to
+                    .iter()
+                    .map(|r| RecipientDto {
+                        name: r.name.clone(),
+                        address: r.address.clone(),
+                    })
+                    .collect();
+                let cc_recips: Vec<RecipientDto> = draft
+                    .cc
+                    .iter()
+                    .map(|r| RecipientDto {
+                        name: r.name.clone(),
+                        address: r.address.clone(),
+                    })
+                    .collect();
+
+                let exec_res: AppResult<Option<String>> = match (req.mode, native_reply_email_id) {
+                    (ExecuteProposalMode::SaveDraft, Some(reply_eid)) => {
+                        outbound
+                            .save_reply_draft_without_clobber(
+                                user_id,
+                                &reply_eid,
+                                &draft.body_markdown,
+                            )
+                            .await
+                            .map(|res| {
+                                res.provider_draft_id
+                                    .or_else(|| Some(format!("draft:{}", res.folder_name)))
+                            })
+                    }
+                    (ExecuteProposalMode::SaveDraft, None) => {
+                        outbound
+                            .save_new_draft(
+                                user_id,
+                                SaveNewDraftRequest {
+                                    account_id: effective_account_id,
+                                    to: to_recips,
+                                    cc: cc_recips,
+                                    subject: draft.subject.clone(),
+                                    body_markdown: Some(draft.body_markdown.clone()),
+                                    body: None,
+                                },
+                            )
+                            .await
+                            .map(|res| {
+                                res.provider_draft_id
+                                    .or_else(|| Some(format!("draft:{}", res.folder_name)))
+                            })
+                    }
+                    (ExecuteProposalMode::Send, Some(reply_eid)) => {
+                        outbound
+                            .enqueue_reply(
+                                user_id,
+                                &reply_eid,
+                                ComposeReplyRequest {
+                                    body_markdown: draft.body_markdown.clone(),
+                                    body_html: None,
+                                    reply_all: false,
+                                    attachments: Vec::new(),
+                                },
+                            )
+                            .await
+                            .map(|res| Some(res.id))
+                    }
+                    (ExecuteProposalMode::Send, None) => {
+                        outbound
+                            .enqueue_send(
+                                user_id,
+                                ComposeSendRequest {
+                                    account_id: effective_account_id,
+                                    to: to_recips,
+                                    cc: cc_recips,
+                                    bcc: Vec::new(),
+                                    subject: draft.subject.clone(),
+                                    body_markdown: draft.body_markdown.clone(),
+                                    body_html: None,
+                                    attachments: Vec::new(),
+                                },
+                            )
+                            .await
+                            .map(|res| Some(res.id))
+                    }
+                    _ => unreachable!("guarded by outer match"),
+                };
+
+                let executed_ref = match exec_res {
+                    Ok(eref) => eref,
+                    Err(err) => {
+                        // Roll back the in-flight claim so the user can retry after fixing/transient error.
+                        let uid_rb = user_id.to_string();
+                        let prop_id_rb = proposal_id.to_string();
+                        let rb_ts = current_ts();
+                        let _ = self
+                            .db_app(move |conn| {
+                                conn.execute(
+                                    "UPDATE project_proposals
+                                     SET status = 'needs_review', updated_at = ?1
+                                     WHERE id = ?2 AND user_id = ?3 AND status = 'approved'",
+                                    params![rb_ts, prop_id_rb, uid_rb],
+                                )?;
+                                Ok(())
+                            })
+                            .await;
+                        return Err(err);
+                    }
+                };
+
+                let final_payload_json = serde_json::to_string(&draft)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let uid_fin = user_id.to_string();
+                let prop_id_fin = proposal_id.to_string();
+                let fin_ts = current_ts();
+
+                let dto = self
+                    .db_app(move |conn| {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let current = fetch_proposal_by_id_sync(&tx, &uid_fin, &prop_id_fin)?;
+                        tx.execute(
+                            "UPDATE project_proposals
+                             SET status = 'executed', executed_ref = ?1, payload_json = ?2,
+                                 updated_at = ?3
+                             WHERE id = ?4 AND user_id = ?5",
+                            params![executed_ref, final_payload_json, fin_ts, prop_id_fin, uid_fin],
+                        )?;
+                        if let Some(ref skid) = current.skill_id {
+                            if let Some(ref new_instr) = updated_instructions {
+                                tx.execute(
+                                    "UPDATE project_skills
+                                     SET times_approved = times_approved + 1,
+                                         action_instructions = ?1,
+                                         updated_at = ?2
+                                     WHERE id = ?3 AND user_id = ?4",
+                                    params![new_instr, fin_ts, skid, uid_fin],
+                                )?;
+                            } else {
+                                tx.execute(
+                                    "UPDATE project_skills
+                                     SET times_approved = times_approved + 1,
+                                         updated_at = ?1
+                                     WHERE id = ?2 AND user_id = ?3",
+                                    params![fin_ts, skid, uid_fin],
+                                )?;
+                            }
+                        }
+                        let updated = fetch_proposal_by_id_sync(&tx, &uid_fin, &prop_id_fin)?;
+                        tx.commit()?;
+                        Ok(updated)
+                    })
+                    .await?;
+
+                self.emit_project_updated(user_id, Some(&dto.project_id))
+                    .await;
+                Ok(dto)
+            }
+        }
+    }
+}
+
+fn validate_proposal_mode(ptype: ProposalType, mode: ExecuteProposalMode) -> AppResult<()> {
+    let valid = match ptype {
+        ProposalType::DraftEmail => matches!(
+            mode,
+            ExecuteProposalMode::SaveDraft
+                | ExecuteProposalMode::Send
+                | ExecuteProposalMode::Dismiss
+        ),
+        ProposalType::SubtaskUpdate => matches!(
+            mode,
+            ExecuteProposalMode::ApplySubtask | ExecuteProposalMode::Dismiss
+        ),
+        ProposalType::ProjectBriefUpdate => matches!(
+            mode,
+            ExecuteProposalMode::ApplyBrief | ExecuteProposalMode::Dismiss
+        ),
+        ProposalType::SkillUpdate => matches!(
+            mode,
+            ExecuteProposalMode::ApplySkillUpdate | ExecuteProposalMode::Dismiss
+        ),
+        ProposalType::Alert => matches!(mode, ExecuteProposalMode::Dismiss),
+    };
+    if !valid {
+        return Err(AppError::BadRequest(format!(
+            "Mode '{}' is not valid for proposal type '{}'",
+            mode.as_str(),
+            ptype.as_str()
+        )));
+    }
+    Ok(())
+}
+
+fn merge_proposal_payload(stored: &Value, edited: Option<&Value>) -> AppResult<Value> {
+    let Some(ed) = edited else {
+        return Ok(stored.clone());
+    };
+    let Some(ed_map) = ed.as_object() else {
+        return Err(AppError::BadRequest(
+            "editedPayload must be a JSON object".to_string(),
+        ));
+    };
+    let mut base = stored.as_object().cloned().unwrap_or_default();
+    for (k, v) in ed_map {
+        base.insert(k.clone(), v.clone());
+    }
+    Ok(Value::Object(base))
+}
+
+fn validate_and_clean_recipients(
+    list: &[EmailAddressDto],
+    required: bool,
+) -> AppResult<Vec<EmailAddressDto>> {
+    if required && list.is_empty() {
+        return Err(AppError::BadRequest(
+            "At least one recipient email address is required".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for r in list {
+        let addr = r.address.trim();
+        ensure_no_crlf("recipient", addr)?;
+        if addr.is_empty() || addr.len() > 320 || addr.parse::<lettre::Address>().is_err() {
+            return Err(AppError::BadRequest(format!(
+                "Invalid recipient email address: '{addr}'"
+            )));
+        }
+        let clean_name = match r.name.as_deref() {
+            Some(n) => {
+                ensure_no_crlf("recipient_name", n)?;
+                let trimmed = n.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+        out.push(EmailAddressDto {
+            name: clean_name,
+            address: addr.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn extract_bare_email_lower(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let (Some(l), Some(r)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if l < r {
+            return trimmed[l + 1..r].trim().to_ascii_lowercase();
+        }
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn subject_matches_native_reply(payload_subject: &str, orig_subject: &str) -> bool {
+    let collapse = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+    let norm_payload = collapse(payload_subject);
+    if norm_payload.is_empty() {
+        return false;
+    }
+    let stripped = normalize_subject_for_thread(orig_subject);
+    let canonical = if stripped.is_empty() {
+        "re: (no subject)".to_string()
+    } else {
+        format!("re: {}", stripped.to_ascii_lowercase())
+    };
+    let built = collapse(&build_reply_subject(orig_subject));
+    norm_payload == canonical || norm_payload == built
+}
+
+fn resolve_owned_account_id_sync(
+    conn: &Connection,
+    user_id: &str,
+    payload_account_id: Option<&str>,
+    trigger_email_id: Option<&str>,
+) -> AppResult<String> {
+    let candidate = payload_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let resolved = match candidate {
+        Some(aid) => aid,
+        None => {
+            if let Some(teid) = trigger_email_id.map(str::trim).filter(|s| !s.is_empty()) {
+                conn.query_row(
+                    "SELECT account_id FROM emails WHERE id = ?1 AND user_id = ?2",
+                    params![teid, user_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    AppError::BadRequest("accountId is required for draft_email proposal".to_string())
+                })?
+            } else {
+                return Err(AppError::BadRequest(
+                    "accountId is required for draft_email proposal".to_string(),
+                ));
+            }
+        }
+    };
+
+    let owned: bool = conn
+        .query_row(
+            "SELECT 1 FROM email_accounts WHERE id = ?1 AND user_id = ?2",
+            params![resolved, user_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !owned {
+        return Err(AppError::NotFound("Email account not found".to_string()));
+    }
+    Ok(resolved)
+}
+
+/// Evaluates Spec §10.1's Native Reply vs. Standalone Compose connector contract.
+///
+/// Returns `Some(reply_to_email_id)` ONLY when ALL conditions hold:
+/// (a) `payload.mode == "reply"` (case-insensitive),
+/// (b) `payload.reply_to_email_id` resolves to a non-trashed owned email on `account_id` with
+///     `is_sent_by_me == 0` AND the latest non-trashed message in `reference_thread_id` (or that
+///     email's thread) also has `is_sent_by_me == 0`,
+/// (c) `payload.to` has exactly 1 recipient whose normalized address matches the email's native
+///     reply target (`reply_to` if set, else `from_address`) AND `payload.cc` is empty,
+/// (d) `payload.subject` matches the unmodified native reply subject (`Re: <stripped subject>`).
+fn resolve_native_reply_eligibility_sync(
+    conn: &Connection,
+    user_id: &str,
+    account_id: &str,
+    payload: &DraftEmailProposalPayload,
+) -> AppResult<Option<String>> {
+    if !payload.mode.trim().eq_ignore_ascii_case("reply") {
+        return Ok(None);
+    }
+    if payload.to.len() != 1 || !payload.cc.is_empty() {
+        return Ok(None);
+    }
+    let Some(reply_eid) = payload
+        .reply_to_email_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    #[allow(clippy::type_complexity)]
+    let target_row: Option<(String, String, String, Option<String>, String, i64)> = conn
+        .query_row(
+            "SELECT thread_id, account_id, from_address, reply_to, subject, is_sent_by_me
+             FROM emails
+             WHERE id = ?1 AND user_id = ?2 AND is_trashed = 0",
+            params![reply_eid, user_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((thread_id, email_acct_id, from_address, reply_to, orig_subject, is_sent_by_me)) =
+        target_row
+    else {
+        return Ok(None);
+    };
+
+    if email_acct_id != account_id || is_sent_by_me != 0 {
+        return Ok(None);
+    }
+
+    // Never native-reply if the latest non-trashed, non-draft message in the reference thread was sent by user.
+    let check_thread_id = payload
+        .reference_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(thread_id.as_str());
+    let latest_is_sent: Option<i64> = conn
+        .query_row(
+            "SELECT is_sent_by_me
+             FROM emails
+             WHERE user_id = ?1 AND thread_id = ?2 AND is_trashed = 0
+               AND lower(folder_name) NOT IN ('drafts', 'draft')
+             ORDER BY received_at DESC, created_at DESC
+             LIMIT 1",
+            params![user_id, check_thread_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if latest_is_sent.unwrap_or(0) != 0 {
+        return Ok(None);
+    }
+
+    let native_target_raw = reply_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(from_address.as_str());
+    let norm_native_target = extract_bare_email_lower(native_target_raw);
+    let norm_to = extract_bare_email_lower(&payload.to[0].address);
+    if norm_native_target.is_empty() || norm_to != norm_native_target {
+        return Ok(None);
+    }
+
+    if !subject_matches_native_reply(&payload.subject, &orig_subject) {
+        return Ok(None);
+    }
+
+    Ok(Some(reply_eid.to_string()))
 }

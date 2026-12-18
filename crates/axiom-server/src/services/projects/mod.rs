@@ -6,6 +6,7 @@ pub use brain::{EmailRoutingInput, ProjectBrainService, ScoredProjectCandidate};
 
 use crate::db::{now_iso, DbPool};
 use crate::error::{AppError, AppResult};
+use crate::services::outbound::OutboundService;
 use crate::services::settings::SettingsService;
 use crate::services::ws::WsHub;
 use axiom_shared::projects::{
@@ -27,6 +28,7 @@ pub struct ProjectService {
     pub(crate) settings: SettingsService,
     pub(crate) ws: WsHub,
     pub(crate) brain: Option<ProjectBrainService>,
+    pub(crate) outbound: Option<OutboundService>,
 }
 
 impl ProjectService {
@@ -36,11 +38,17 @@ impl ProjectService {
             settings,
             ws,
             brain: None,
+            outbound: None,
         }
     }
 
     pub fn with_brain(mut self, brain: ProjectBrainService) -> Self {
         self.brain = Some(brain);
+        self
+    }
+
+    pub fn with_outbound(mut self, outbound: OutboundService) -> Self {
+        self.outbound = Some(outbound);
         self
     }
 
