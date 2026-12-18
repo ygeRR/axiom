@@ -30,6 +30,7 @@ use pages::chat::ChatPage;
 use pages::dashboard::DashboardPage;
 use pages::inbox::InboxPage;
 use pages::login::LoginPage;
+use pages::projects::ProjectsPage;
 use pages::settings::SettingsPage;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
@@ -216,6 +217,8 @@ fn AuthenticatedShell() -> impl IntoView {
                                     <Route path=path!("/") view=DashboardPage />
                                     <Route path=path!("/dashboard") view=DashboardPage />
                                     <Route path=path!("/inbox") view=InboxPage />
+                                    <Route path=path!("/projects") view=ProjectsPage />
+                                    <Route path=path!("/projects/:id") view=ProjectsPage />
                                     <Route path=path!("/actions") view=|| view! { <Redirect path="/dashboard?view=tasks" /> } />
                                     <Route path=path!("/chat") view=ChatPage />
                                     <Route path=path!("/accounts") view=|| view! { <Redirect path="/settings?tab=mailboxes" /> } />

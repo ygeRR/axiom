@@ -246,6 +246,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                 "/dashboard?view=tasks",
             ),
             (IconKind::Inbox, i18n.t("nav.inbox"), "/inbox"),
+            (IconKind::Folder, i18n.t("nav.projects"), "/projects"),
             (IconKind::MessageSquare, i18n.t("nav.chat"), "/chat"),
             (
                 IconKind::Mail,

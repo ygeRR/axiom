@@ -1,4 +1,6 @@
-use crate::api::{api_get, api_patch_json, api_post_empty, api_post_json, format_tr_datetime};
+use crate::api::{
+    api_get, api_patch_json, api_post_empty, api_post_json, api_put_json, format_tr_datetime,
+};
 use crate::components::compose_drawer::ComposeDrawer;
 use crate::components::email_viewer::{ComposeLaunchPayload, EmailViewer};
 use crate::components::select::{CustomSelect, SelectOption};
@@ -6,6 +8,9 @@ use crate::context::{use_auth, use_preferences, use_ws};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use crate::pages::actions::ActionsPage;
+use axiom_shared::projects::{
+    CompleteSubtaskRequest, MyDayProjectGroupDto, ProjectSubtaskDto, SubtaskKind,
+};
 use axiom_shared::{
     ActionItemDto, ActionKind, ActionStatus, CalendarEventDto, ComposeMode, CreateActionRequest,
     DailyPlanDto, EmailDetailDto, GenerateDailyPlanRequest, MarkReadRequest, MarkReadResponse,
@@ -45,6 +50,9 @@ pub fn DashboardPage() -> impl IntoView {
     let active_view = RwSignal::new(MyDayView::Agenda);
     let waiting_open = RwSignal::new(false);
     let opening_reply_id = RwSignal::new(Option::<String>::None);
+    let toggling_group = RwSignal::new(false);
+    let expanded_project_groups = RwSignal::new(HashSet::<String>::new());
+    let completing_group_key = RwSignal::new(Option::<String>::None);
 
     let data = RwSignal::new(Option::<MyDayResponseDto>::None);
     let loading = RwSignal::new(true);
@@ -108,6 +116,7 @@ pub fn DashboardPage() -> impl IntoView {
                     | "sync:complete"
                     | "actions:updated"
                     | "sla:reminder"
+                    | "project:updated"
             ) {
                 trigger_reload();
             }
@@ -272,6 +281,88 @@ pub fn DashboardPage() -> impl IntoView {
                 },
             )
             .await;
+            trigger_reload();
+        });
+    };
+
+    let set_group_by_project = move |enabled: bool| {
+        if toggling_group.get() {
+            return;
+        }
+        toggling_group.set(true);
+        error_msg.set(None);
+        spawn_local(async move {
+            match api_put_json::<serde_json::Value, _>(
+                "/settings",
+                &json!({ "groupMyDayByProject": enabled }),
+            )
+            .await
+            {
+                Ok(_) => {
+                    if toggling_group.try_get_untracked().is_some() {
+                        toggling_group.set(false);
+                        trigger_reload();
+                    }
+                }
+                Err(e) => {
+                    if toggling_group.try_get_untracked().is_some() {
+                        toggling_group.set(false);
+                        error_msg.set(Some(e));
+                    }
+                }
+            }
+        });
+    };
+
+    let complete_project_group = move |group_key: String,
+                                       project_id: String,
+                                       subtask_id: Option<String>,
+                                       action_ids: Vec<String>| {
+        if !auth.can_write() || completing_group_key.get().is_some() {
+            return;
+        }
+        completing_group_key.set(Some(group_key));
+        error_msg.set(None);
+        spawn_local(async move {
+            let res: Result<(), String> = if let Some(sid) = subtask_id {
+                api_post_json::<ProjectSubtaskDto, _>(
+                    &format!("/projects/{project_id}/subtasks/{sid}/complete"),
+                    &CompleteSubtaskRequest {
+                        complete_linked_actions: true,
+                    },
+                )
+                .await
+                .map(|_| ())
+            } else {
+                let mut err_out = None;
+                for aid in action_ids {
+                    if let Err(e) = api_patch_json::<ActionItemDto, _>(
+                        &format!("/actions/{aid}"),
+                        &UpdateActionRequest {
+                            status: Some(ActionStatus::Done),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    {
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+                match err_out {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            };
+
+            if completing_group_key.try_get_untracked().is_some() {
+                completing_group_key.set(None);
+            }
+            if let Err(e) = res {
+                if error_msg.try_get_untracked().is_some() {
+                    error_msg.set(Some(e));
+                }
+            }
             trigger_reload();
         });
     };
@@ -496,6 +587,176 @@ pub fn DashboardPage() -> impl IntoView {
         }
     };
 
+    let render_project_group_card = move |group: MyDayProjectGroupDto, is_overdue: bool| {
+        let group_key = format!(
+            "{}:{}:{}",
+            if is_overdue { "ov" } else { "fc" },
+            group.project_id,
+            group.subtask_id.as_deref().unwrap_or("general")
+        );
+        let key_toggle = group_key.clone();
+        let key_chk = group_key.clone();
+        let key_chk2 = group_key.clone();
+        let key_done = StoredValue::new(group_key.clone());
+        let key_busy = StoredValue::new(group_key.clone());
+
+        let pid_link = group.project_id.clone();
+        let pid_done = StoredValue::new(group.project_id.clone());
+        let sid_done = StoredValue::new(group.subtask_id.clone());
+        let action_ids = StoredValue::new(
+            group
+                .actions
+                .iter()
+                .map(|a| a.id.clone())
+                .collect::<Vec<String>>(),
+        );
+        let child_actions = StoredValue::new(group.actions.clone());
+
+        let subtask_label = if group.subtask_id.is_none() {
+            i18n.t("projects.generalBucket")
+        } else {
+            group.subtask_title.clone()
+        };
+        let kind_lbl = match group.subtask_kind {
+            SubtaskKind::Deliverable => i18n.t("projects.kind.deliverable"),
+            SubtaskKind::Workstream => i18n.t("projects.kind.workstream"),
+        };
+        let prio_cls = priority_badge_class(group.max_priority);
+        let prio_lbl = match group.max_priority {
+            Priority::High => i18n.t("actions.priority.high"),
+            Priority::Medium => i18n.t("actions.priority.medium"),
+            Priority::Low => i18n.t("actions.priority.low"),
+        };
+        let dl_display = group.earliest_deadline.as_deref().map(format_tr_datetime);
+        let counts_txt = i18n.tf("myDay.projectGroupCounts", &[
+            ("actions", &group.action_count.to_string()),
+            ("emails", &group.email_count.to_string()),
+        ]);
+        let color = group.project_color.clone();
+
+        view! {
+            <div
+                class="p-3 flex-col gap-2"
+                style=if is_overdue {
+                    format!(
+                        "border-radius: var(--radius-md); background: color-mix(in srgb, var(--error) 7%, var(--bg-tertiary)); border: 1px solid color-mix(in srgb, var(--error) 35%, var(--border-color)); border-left: 3px solid {color};"
+                    )
+                } else {
+                    format!(
+                        "border-radius: var(--radius-md); background: var(--bg-tertiary); border: 1px solid var(--border-color); border-left: 3px solid {color};"
+                    )
+                }
+            >
+                <div class="flex items-start justify-between gap-2 flex-wrap">
+                    <div class="flex items-start gap-2 min-w-0" style="flex: 1;">
+                        <button
+                            type="button"
+                            class="btn btn-ghost btn-xs p-0"
+                            style="margin-top: 2px; flex-shrink: 0;"
+                            on:click=move |_| {
+                                let k = key_toggle.clone();
+                                expanded_project_groups.update(|set| {
+                                    if !set.remove(&k) {
+                                        set.insert(k);
+                                    }
+                                });
+                            }
+                        >
+                            <Icon
+                                kind=if expanded_project_groups.get().contains(&key_chk) {
+                                    IconKind::ChevronDown
+                                } else {
+                                    IconKind::ChevronRight
+                                }
+                                size=15
+                                style="color: var(--text-muted);"
+                            />
+                        </button>
+
+                        <div class="flex-col gap-1 min-w-0" style="flex: 1;">
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <A
+                                    href=format!("/projects/{pid_link}")
+                                    attr:class="badge badge-accent"
+                                    attr:style="text-decoration: none;"
+                                >
+                                    {group.project_name}
+                                </A>
+                                <span class="text-xs text-muted">"›"</span>
+                                <strong class="text-sm" style="color: var(--text-primary); word-break: break-word;">
+                                    {subtask_label}
+                                </strong>
+                                <span class="badge badge-muted" style="font-size: 0.68rem;">{kind_lbl}</span>
+                                <span class=prio_cls style="font-size: 0.68rem;">{prio_lbl}</span>
+                                {is_overdue.then(|| view! {
+                                    <span class="badge badge-error" style="font-size: 0.68rem;">{tr!(i18n, "actions.overdue")}</span>
+                                })}
+                                {group.needs_review.then(|| view! {
+                                    <A
+                                        href="/projects?tab=review"
+                                        attr:class="badge badge-warning"
+                                        attr:style="text-decoration: none; font-size: 0.68rem;"
+                                    >
+                                        {tr!(i18n, "projects.needsReviewBadge")}
+                                    </A>
+                                })}
+                            </div>
+
+                            <div class="flex items-center gap-3 flex-wrap text-xs text-muted">
+                                {dl_display.map(|dl| view! {
+                                    <span class="flex items-center gap-1">
+                                        <Icon kind=IconKind::Clock size=12 />
+                                        {dl}
+                                    </span>
+                                })}
+                                <span class="badge badge-muted" style="font-size: 0.68rem;">
+                                    {counts_txt}
+                                </span>
+                            </div>
+
+                            {(!group.next_step.trim().is_empty()).then(|| view! {
+                                <div class="text-xs text-secondary" style="line-height: 1.45;">
+                                    <strong style="color: var(--accent-primary);">{tr!(i18n, "projects.nextStepLabel")}</strong>
+                                    {" "}
+                                    {group.next_step}
+                                </div>
+                            })}
+                        </div>
+                    </div>
+
+                    <Show when=move || auth.can_write()>
+                        <button
+                            type="button"
+                            class="btn btn-primary btn-sm rounded-full flex-shrink-0"
+                            disabled=move || completing_group_key.get().as_deref() == Some(key_busy.get_value().as_str())
+                            on:click=move |_| {
+                                complete_project_group(
+                                    key_done.get_value(),
+                                    pid_done.get_value(),
+                                    sid_done.get_value(),
+                                    action_ids.get_value(),
+                                );
+                            }
+                        >
+                            <Icon kind=IconKind::Check size=13 />
+                            {tr!(i18n, "actions.markDone")}
+                        </button>
+                    </Show>
+                </div>
+
+                <Show when=move || expanded_project_groups.get().contains(&key_chk2)>
+                    <div class="flex-col gap-2 pt-2" style="padding-left: 1.25rem;">
+                        {child_actions
+                            .get_value()
+                            .into_iter()
+                            .map(|item| render_action_row(item, is_overdue))
+                            .collect_view()}
+                    </div>
+                </Show>
+            </div>
+        }
+    };
+
     view! {
         <div class="animate-fade-in flex-col gap-4" style="width: 100%; padding-bottom: 2rem;">
             // Top Header + Pill Switch (Today's Agenda | All Tasks & Follow-Ups) + Action Toolbar
@@ -687,9 +948,40 @@ pub fn DashboardPage() -> impl IntoView {
                         <div class="flex-col gap-3" style="flex: 1.45; min-width: min(100%, 360px);">
                             <div class="glass-panel p-5 flex-col gap-4">
                                 <div class="flex items-center justify-between flex-wrap gap-2">
-                                    <div class="flex items-center gap-2">
+                                    <div class="flex items-center gap-2 flex-wrap">
                                         <Icon kind=IconKind::Calendar size=18 style="color: var(--accent-primary);" />
                                         <h3 class="m-0">{tr!(i18n, "myDay.agendaTitle")}</h3>
+                                        <Show when=move || {
+                                            data.get().map(|d| d.has_projects).unwrap_or(false)
+                                        }>
+                                            <div class="pill-group" style="width: fit-content;">
+                                                <button
+                                                    type="button"
+                                                    class=move || if !data.get().map(|d| d.group_by_project).unwrap_or(false) {
+                                                        "pill-btn active"
+                                                    } else {
+                                                        "pill-btn"
+                                                    }
+                                                    disabled=move || toggling_group.get()
+                                                    on:click=move |_| set_group_by_project(false)
+                                                >
+                                                    {tr!(i18n, "myDay.groupByProjectFlat")}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class=move || if data.get().map(|d| d.group_by_project).unwrap_or(false) {
+                                                        "pill-btn active"
+                                                    } else {
+                                                        "pill-btn"
+                                                    }
+                                                    disabled=move || toggling_group.get()
+                                                    on:click=move |_| set_group_by_project(true)
+                                                >
+                                                    <Icon kind=IconKind::Folder size=12 />
+                                                    {tr!(i18n, "myDay.groupByProjectGrouped")}
+                                                </button>
+                                            </div>
+                                        </Show>
                                     </div>
                                     {move || {
                                         data.get().and_then(|d| d.daily_plan).map(|plan| {
@@ -748,6 +1040,16 @@ pub fn DashboardPage() -> impl IntoView {
                                     };
 
                                     let overdue = dto.overdue_actions;
+                                    let overdue_groups = if dto.has_projects && dto.group_by_project {
+                                        dto.overdue_project_groups
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let focus_groups = if dto.has_projects && dto.group_by_project {
+                                        dto.focus_project_groups
+                                    } else {
+                                        Vec::new()
+                                    };
                                     let meetings = dto.today_meetings;
                                     let plan_blocks = dto
                                         .daily_plan
@@ -765,8 +1067,10 @@ pub fn DashboardPage() -> impl IntoView {
                                         .collect();
 
                                     if overdue.is_empty()
+                                        && overdue_groups.is_empty()
                                         && meetings.is_empty()
                                         && plan_blocks.is_empty()
+                                        && focus_groups.is_empty()
                                         && unscheduled_focus.is_empty()
                                     {
                                         return view! {
@@ -778,6 +1082,11 @@ pub fn DashboardPage() -> impl IntoView {
 
                                     view! {
                                         <div class="flex-col gap-2">
+                                            {overdue_groups
+                                                .into_iter()
+                                                .map(|grp| render_project_group_card(grp, true))
+                                                .collect_view()}
+
                                             {overdue
                                                 .into_iter()
                                                 .map(|item| render_action_row(item, true))
@@ -849,6 +1158,11 @@ pub fn DashboardPage() -> impl IntoView {
                                                         </div>
                                                     }
                                                 })
+                                                .collect_view()}
+
+                                            {focus_groups
+                                                .into_iter()
+                                                .map(|grp| render_project_group_card(grp, false))
                                                 .collect_view()}
 
                                             {unscheduled_focus

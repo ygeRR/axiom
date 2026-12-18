@@ -4,5 +4,6 @@ pub mod chat;
 pub mod dashboard;
 pub mod inbox;
 pub mod login;
+pub mod projects;
 pub mod providers;
 pub mod settings;

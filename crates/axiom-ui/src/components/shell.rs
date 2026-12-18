@@ -2,6 +2,7 @@ use crate::api::{api_get, api_post_empty, api_post_json};
 use crate::context::{use_auth, use_preferences, use_ws};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
+use axiom_shared::projects::ProjectReviewQueueDto;
 use axiom_shared::{ChangePasswordRequest, LlmProviderDto, QueueStatusReport, ShutdownResponse};
 use gloo_timers::future::TimeoutFuture;
 use leptos::ev::SubmitEvent;
@@ -251,6 +252,7 @@ pub fn Sidebar(
     let collapsed = RwSignal::new(false);
     let mobile_open = RwSignal::new(false);
     let queue_summary = RwSignal::new((0usize, 0usize));
+    let project_review_count = RwSignal::new(0i64);
     let default_provider_summary = RwSignal::new(Option::<String>::None);
     let providers_loaded = RwSignal::new(false);
 
@@ -295,6 +297,22 @@ pub fn Sidebar(
                         queue_summary.set((r.total_active, r.total_queued));
                     }
                 }
+            } else if env.event == "project:updated" {
+                if let Some(cnt) = env.payload.get("needsReviewCount").and_then(|v| v.as_i64()) {
+                    if project_review_count.try_get_untracked().is_some() {
+                        project_review_count.set(cnt.max(0));
+                    }
+                } else {
+                    spawn_local(async move {
+                        if let Ok(q) =
+                            api_get::<ProjectReviewQueueDto>("/projects/review-queue").await
+                        {
+                            if project_review_count.try_get_untracked().is_some() {
+                                project_review_count.set(q.total_count.max(0));
+                            }
+                        }
+                    });
+                }
             }
         }
     });
@@ -311,9 +329,17 @@ pub fn Sidebar(
                             queue_summary.set((r.total_active, r.total_queued));
                         }
                     }
+                    if let Ok(q) =
+                        api_get::<ProjectReviewQueueDto>("/projects/review-queue").await
+                    {
+                        if project_review_count.try_get_untracked().is_some() {
+                            project_review_count.set(q.total_count.max(0));
+                        }
+                    }
                 });
             } else {
                 queue_summary.set((0, 0));
+                project_review_count.set(0);
                 default_provider_summary.set(None);
                 providers_loaded.set(false);
             }
@@ -349,12 +375,21 @@ pub fn Sidebar(
 
     let is_collapsed_rail = move || collapsed.get() && !mobile_open.get();
 
-    let current_page_title = move || match location.pathname.get().as_str() {
-        "/" | "/dashboard" => i18n.t("nav.myDay"),
-        "/inbox" => i18n.t("nav.inbox"),
-        "/chat" => i18n.t("nav.chat"),
-        "/settings" => i18n.t("nav.settings"),
-        _ => "Axiom".to_string(),
+    let current_page_title = move || {
+        let p = location.pathname.get();
+        if p == "/" || p == "/dashboard" {
+            i18n.t("nav.myDay")
+        } else if p == "/inbox" {
+            i18n.t("nav.inbox")
+        } else if p == "/projects" || p.starts_with("/projects/") {
+            i18n.t("nav.projects")
+        } else if p == "/chat" {
+            i18n.t("nav.chat")
+        } else if p == "/settings" {
+            i18n.t("nav.settings")
+        } else {
+            "Axiom".to_string()
+        }
     };
 
     let close_mobile = move |_| mobile_open.set(false);
@@ -456,10 +491,12 @@ pub fn Sidebar(
                     {move || {
                         let cur_path = location.pathname.get();
                         let rail = is_collapsed_rail();
+                        let rev_cnt = project_review_count.get();
 
                         let items = vec![
                             ("/dashboard", IconKind::Dashboard, i18n.t("nav.myDay")),
                             ("/inbox", IconKind::Inbox, i18n.t("nav.inbox")),
+                            ("/projects", IconKind::Folder, i18n.t("nav.projects")),
                             ("/chat", IconKind::MessageSquare, i18n.t("nav.chat")),
                             ("/settings", IconKind::Settings, i18n.t("nav.settings")),
                         ];
@@ -468,19 +505,44 @@ pub fn Sidebar(
                             .into_iter()
                             .map(|(path, icon, label)| {
                                 let title_attr = label.clone();
-                                let active = cur_path == path || (path == "/dashboard" && cur_path == "/");
+                                let active = cur_path == path
+                                    || (path == "/dashboard" && cur_path == "/")
+                                    || (path == "/projects" && cur_path.starts_with("/projects/"));
                                 let cls = if active { "nav-link active" } else { "nav-link" };
+                                let badge_cnt = if path == "/projects" && rev_cnt > 0 {
+                                    Some(rev_cnt)
+                                } else {
+                                    None
+                                };
 
                                 view! {
                                     <A
                                         href=path
                                         attr:title=title_attr
                                         attr:class=cls
+                                        attr:style="position: relative;"
                                         on:click=move |_| mobile_open.set(false)
                                     >
                                         <Icon kind=icon size=18 />
                                         {if !rail {
-                                            view! { <span class="truncate">{label}</span> }.into_any()
+                                            view! {
+                                                <>
+                                                    <span class="truncate" style="flex: 1;">{label}</span>
+                                                    {badge_cnt.map(|n| view! {
+                                                        <span class="badge badge-warning" style="font-size: 0.7rem; padding: 1px 6px;">
+                                                            {n}
+                                                        </span>
+                                                    })}
+                                                </>
+                                            }.into_any()
+                                        } else if let Some(n) = badge_cnt {
+                                            view! {
+                                                <span
+                                                    style="position: absolute; top: 4px; right: 4px; min-width: 16px; height: 16px; border-radius: 999px; background: var(--warning); color: #111827; font-size: 0.65rem; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; padding: 0 4px;"
+                                                >
+                                                    {n}
+                                                </span>
+                                            }.into_any()
                                         } else {
                                             view! { <span /> }.into_any()
                                         }}
