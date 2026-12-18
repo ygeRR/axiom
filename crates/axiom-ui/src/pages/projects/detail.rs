@@ -122,12 +122,19 @@ pub fn ProjectDetailPanel(
     let mem_summary = RwSignal::new(String::new());
     let confirm_delete_mem = RwSignal::new(Option::<String>::None);
 
-    // Fetch ProjectDetailDto when project_id or reload_seq changes
+    // Fetch ProjectDetailDto when project_id or reload_seq changes.
+    // Track previous project_id so background WebSocket reloads on the same project
+    // never wipe unsaved Living Brief edits or delete confirmation state.
+    let prev_project_id = StoredValue::new(Option::<String>::None);
     Effect::new(move |_| {
         let pid_opt = project_id.get();
         let _seq = reload_seq.get();
-        confirm_delete_proj.set(false);
-        editing_brief.set(false);
+        let pid_changed = prev_project_id.with_value(|prev| *prev != pid_opt);
+        if pid_changed {
+            prev_project_id.set_value(pid_opt.clone());
+            confirm_delete_proj.set(false);
+            editing_brief.set(false);
+        }
         local_error.set(None);
 
         let Some(pid) = pid_opt else {

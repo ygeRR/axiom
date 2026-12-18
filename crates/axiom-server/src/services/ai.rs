@@ -18,7 +18,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -2976,6 +2976,20 @@ fn classify_model_kind(name: &str, caps: Option<&Value>) -> String {
     } else {
         "llm".to_string()
     }
+}
+
+pub fn sanitize_prompt_xml_delimiters(input: &str) -> String {
+    if !input.contains('<') {
+        return input.to_string();
+    }
+    static XML_BOUNDARY_RE: OnceLock<Regex> = OnceLock::new();
+    let re = XML_BOUNDARY_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)<(\s*/?\s*(?:email_data|attachments|threads_data|projects_context|existing_projects|project_context)\b)",
+        )
+        .expect("valid prompt XML boundary regex")
+    });
+    re.replace_all(input, "&lt;$1").into_owned()
 }
 
 pub fn strip_think_tags(input: &str) -> String {

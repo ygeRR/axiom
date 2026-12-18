@@ -813,7 +813,24 @@ impl ProjectService {
                                 current.status.as_str()
                             )));
                         }
+                        if let Some(ref orig_skid) = current.skill_id {
+                            if orig_skid != &target_skill_id {
+                                return Err(AppError::BadRequest(
+                                    "editedPayload targetSkillId does not match proposal skillId"
+                                        .to_string(),
+                                ));
+                            }
+                        }
                         let existing_skill = fetch_skill_by_id_sync(&tx, &uid, &target_skill_id)?;
+                        if !(existing_skill.project_id.is_none()
+                            || existing_skill.project_id.as_deref()
+                                == Some(current.project_id.as_str()))
+                        {
+                            return Err(AppError::BadRequest(
+                                "Target skill does not belong to this proposal's project"
+                                    .to_string(),
+                            ));
+                        }
                         let name = next_name_opt.unwrap_or(existing_skill.name);
                         let trigger_criteria =
                             next_trigger_opt.unwrap_or(existing_skill.trigger_criteria);
