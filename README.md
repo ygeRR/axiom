@@ -1,22 +1,64 @@
-# Axiom — Pure-Rust Self-Contained Email Intelligence Platform
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="crates/axiom-ui/public/axiom-logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="crates/axiom-ui/public/axiom-logo-light.png">
+    <img alt="Axiom — No cloud. Just sky" src="crates/axiom-ui/public/axiom-logo-light.png" width="320">
+  </picture>
+</p>
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
+<h1 align="center">Axiom — Pure-Rust Self-Contained Email Intelligence Platform</h1>
 
-Axiom is a 100% pure-Rust email intelligence platform built as a single self-contained executable with zero containers, zero external databases, and zero `aws-lc` dependencies.
+<p align="center">
+  <a href="https://www.apache.org/licenses/LICENSE-2.0"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/Rust-100%25_Pure_Rust-orange.svg" alt="100% Pure Rust">
+  <img src="https://img.shields.io/badge/Runtime-Single_Binary_%7C_Zero_Containers-brightgreen.svg" alt="Single Binary, Zero Containers">
+</p>
+
+Axiom is a local-first, 100% pure-Rust personal email intelligence, project memory, hybrid RAG, and document forensics platform built as a **single self-contained executable** (`Axum 0.8` + bundled `SQLite` + embedded `Leptos 0.8` WebAssembly SPA) with zero containers, zero Node.js/Python runtimes, zero external databases, and zero `aws-lc` dependencies.
+
+---
+
+## Key Capabilities
+
+### Projects, Living Workstreams & Project Skills *(Opt-In)*
+Instead of treating every reply in a long email chain as a disconnected duplicate task, Axiom can organize related threads by topic and learn how you work — while keeping classic `My Day` + `Inbox` completely untouched if you choose not to enable Projects:
+- **Projects, Deliverables & Workstreams:** Group related threads into top-level **Projects** with an editable **Living Brief**, **Deliverables** and **Workstreams** (with 1-click **Mark Done** & **Reopen**, inline sanitized HTML/plain email previews, and attachment insights), **Stakeholders** (grounded strictly in observed email header participants), and **Memory & Rules**.
+- **Discover from Mail & Inline Auto-Learn:** Bootstrap projects from recent threads (`30 / 60 / 90` days) or enable **Projects Auto-Learn** to classify incoming mail continuously using local single-GPU-safe scheduling.
+- **Human-in-the-Loop Review Queue (`Needs Review`):** Every AI-suggested project, workstream, email link, brief/subtask update, stakeholder, and skill lands in **Needs Review** first. Approving, renaming, merging, or dismissing writes structured **Project Memory** (`project_memory_facts`) that directly improves future routing.
+- **Project Skills (Inbound-Triggered Automation):** Define or approve AI-suggested event-driven skills for recurring project workflows (for example, drafting a logistics update to a vendor when a last-minute participant change email arrives, or triggering a channel alert). Every draft email or alert is staged for your review and executed safely via `OutboundService` (without overwriting existing reply drafts).
+- **My Day Project Grouping:** Toggle **Flat** vs. **Group by Project** on `My Day` to collapse duplicate project/subtask tasks into unified cards before agenda caps and deduplicate Daily Plan briefings.
+- **Project-Scoped AI Chat:** Launch `/chat?project=<id>` directly from any project to isolate RAG search, email/thread lookups, and review-gated skill/memory tools strictly to that project's context.
+
+### Calm Personal Executive Assistant (`My Day` & `Inbox`)
+- **My Day Workspace:** Split `Today's Agenda` + `Needs Reply` rail with pure-Rust RFC 5545 / RFC 6047 `.ics` calendar invite extraction, AI Daily Plan scheduling, Quick Add tasks, global `Ctrl+K` Command Bar, and Evening Telegram Wrap-Up.
+- **Streamlined Inbox:** Single pill bar (`Priority · Unread · All · Sent · Drafts`), `Threaded`/`Flat` split-pane viewer with `j`/`k` shortcuts, auto-bundled `Marketing & Newsletters`, inline `+ Add to Agenda`, `⭐ VIP`, and `🔇 Mute Sender` controls.
+
+### Multi-Connector Mail Sync & 1:1 Outlook Draft Parity
+- **4 Native Connectors:** `IMAP/SMTP`, `Microsoft 365` (`ms_graph`, Device Code OAuth2), `Google / Gmail` (OAuth2), and `Corporate OWA (Browser)` (`owa_cdp` via Chrome/Edge WebSocket CDP for SSO/MFA environments).
+- **Safe Outbound & Drafts:** Per-account `two_way_sync` toggle (default off), native reply threading & quoting, 1:1 Outlook hard line-break rendering with live **Outlook Preview**, optional **"Sent via Axiom"** footer, and durable `outbound_queue` Undo-Send.
+
+### Multi-Provider AI, Split Embeddings & Single-GPU VRAM Scheduling
+- **Flexible Providers:** Supports OpenAI-compatible APIs, Anthropic, Google Gemini, **LM Studio**, **Ollama**, and **Antigravity CLI (`agy`)** with live model and thinking-effort discovery.
+- **Dedicated Embedding Provider Role:** Pair a cloud or `agy_cli` Chat/Vision provider with a local LM Studio / Ollama embedding provider simultaneously.
+- **3-Lane AI Priority Queue:** Independent `Generation`, `OcrVision`, and `Embedding` lanes with configurable parallel concurrency (persisted across restarts), strict foreground-to-embedding phase draining, single-flight cold loads, and per-host model affinity to prevent single-GPU VRAM thrashing.
+
+### 24-Tool Agentic RAG Chat, Forensics & Native Exports
+- **24-Tool Streaming SSE Assistant:** User/account/project-scoped hybrid search (SQLite `FTS5` BM25 + embedded little-endian `f32` vectors with Reciprocal Rank Fusion), parallel XML tool execution with guaranteed final synthesis, citations, client-side `MermaidSvg` diagrams, and pure-Rust UTF-8 Turkish exports (`PDF`, `DOCX`, `XLSX`, `HTML`, `Markdown`, `CSV`, `JSON`).
+- **Zero-Container CAS & OCR:** Local SHA-256 Content-Addressable Storage (`data/storage/`) with streaming ZIP downloads; pure-Rust PDF (`lopdf`, `pdf-extract`, `hayro`), image (`image`, `tiff`), Office (`.docx`, `.xlsx`, `.pptx`, legacy `.xls`/`.ppt`/`.msg` via `cfb`), `.eml`, ODF (`.odt`, `.ods`, `.odp`), `.rtf`, and bounded `.zip` extraction; portable `tesseract` + `.tessdata` OCR with lossless PDF page rotation and automatic Vision LLM fallback.
+- **Notifications, Security & Multi-Origin Access:** Fail-closed Telegram bot + SSRF-guarded Discord/Slack/Webhook alerts, `HH:MM` Quiet Hours, SLA deadline reminders, `AES-256-GCM` credential encryption (`data/.master.key` or `ENCRYPTION_KEY`), `Argon2id` password hashing, `HS256` JWT + refresh rotation across `localhost`, LAN HTTP, and reverse-proxy/Cloudflare Tunnel HTTPS, and structured diff-aware audit logging.
+
+---
 
 ## Architecture Overview
 
 Axiom is organized as a 3-crate Cargo workspace:
 
-- **`crates/axiom-shared`** — Pure-Rust, WASM-compatible DTOs (`#[serde(rename_all = "camelCase")]`), enums, domain models, Antigravity CLI (`agy`) provider metadata, and Unicode-NFC Turkish diacritic-insensitive search folding (`fold_for_search`).
+- **`crates/axiom-shared`** — Pure-Rust, WASM-compatible DTOs (`#[serde(rename_all = "camelCase")]`), enums, domain models (including Projects, Workstreams, Memory Facts, Skills, and Proposals), outbound HTML/Markdown formatters, Antigravity CLI (`agy`) provider metadata, and Unicode-NFC Turkish diacritic-insensitive search folding (`fold_for_search`).
 - **`crates/axiom-server`** — Single-binary **Axum 0.8** backend (`default-run = "axiom-server"`), embedding the compiled WASM UI (`crates/axiom-ui/dist/`) and localization packs (`langs/`) via `rust-embed`:
-  - **Bundled SQLite** (`rusqlite` with `bundled` SQLite source): WAL mode, `foreign_keys = ON`, `synchronous = NORMAL`, `busy_timeout = 10s`, versioned migrations (`001`–`006`), FTS5 BM25 full-text search, and embedded little-endian `f32` vector BLOBs with Reciprocal Rank Fusion (RRF) hybrid RAG.
-  - **Security & Auth**: Zero-config `AES-256-GCM` credential encryption (`data/.master.key` or `ENCRYPTION_KEY`), `Argon2id` password hashing, multi-device `HS256` JWT + refresh token rotation, single-use stream tickets, HMAC-SHA256 signed media URLs, SSRF DNS/IP guards, and audit logging.
-  - **Zero-Container CAS & OCR**: Local SHA-256 Content-Addressable Storage (`data/storage/`) with streaming ZIP downloads; pure-Rust PDF (`lopdf`, `pdf-extract`, `hayro`), image (`image`, `tiff`), Office (`.docx`, `.xlsx`, `.pptx`, legacy `.xls`/`.ppt`/`.msg` via `cfb`), `.eml`, ODF (`.odt`, `.ods`, `.odp`), `.rtf`, and bounded `.zip` extraction; portable `tesseract` + `.tessdata` OCR with lossless PDF page rotation and automatic Vision LLM fallback.
-  - **Connectors, Pipeline & Outbound**: `imap_smtp`, `ms_graph` (Device Code OAuth2), `gmail` (OAuth2), and `owa_cdp` (Chrome/Edge WebSocket CDP), per-account `two_way_sync` toggle (default off), deterministic rules + CRM + LLM analysis + auto-drafting + SLA ingestion pipeline, `ammonia`-sanitized scriptless iframe HTML viewer with Smart Dark-Mode CSS and tracking-pixel blocking, and durable `outbound_queue` Undo-Send.
-  - **Agentic Chat, Exports & Notifications**: 18-tool user/account-scoped agentic RAG chat over SSE + native WebSocket hub (`/api/ws`), pure-Rust UTF-8 Turkish PDF/DOCX/XLSX/HTML/Markdown/CSV/JSON exports, fail-closed Telegram bot + SSRF-guarded webhooks, Quiet Hours, SLA deadline reminders, and scheduled Daily/Weekly digests.
-  - **Scope Note**: Microsoft Teams integration is deferred (only polymorphic `source_type` / `channel_type` schema extensibility is reserved).
-- **`crates/axiom-ui`** — **Leptos 0.8** CSR WebAssembly SPA compiled with `trunk`, supporting 5 themes (`Dark`, `Light`, `Solarized Light`, `Solarized Dark`, `Colorful`), complete EN/TR localization (`langs/en.json`, `langs/tr.json`), client-side `MermaidSvg` rendering, split-pane Inbox (`Threaded`/`Flat`, `j`/`k` shortcuts), AI Queue Inspector, and Attachment Forensics Modal.
+  - **Bundled SQLite** (`rusqlite` with `bundled` SQLite source): WAL mode, `foreign_keys = ON`, `synchronous = NORMAL`, `busy_timeout = 10s`, versioned migrations (`001`–`009`), FTS5 BM25 full-text search, and embedded `f32` vector BLOBs with RRF hybrid RAG.
+  - **Core Services:** `ProjectService`, `ProjectBrainService`, `AiQueue`, `LocalModelAffinityCoordinator`, `PipelineService`, `OutboundService`, `ChatAgentService` (24 tools), `ExportService`, `SlaService`, `DigestService`, `NotificationService`, and `AuditService`.
+  - **Scope Note:** Microsoft Teams integration is deferred (only polymorphic `source_type` / `channel_type` schema extensibility is reserved).
+- **`crates/axiom-ui`** — **Leptos 0.8** CSR WebAssembly SPA compiled with `trunk`, featuring 5-item navigation (`My Day`, `Inbox`, `Projects`, `AI Assistant`, `Settings`), 5 themes (`Dark`, `Light`, `Solarized Light`, `Solarized Dark`, `Colorful`), `1,330` live hot-reloadable EN/TR localization keys (`langs/en.json`, `langs/tr.json`), client-side `MermaidSvg` rendering, AI Queue Inspector, and Attachment Forensics Modal.
 
 An independent opaque-box E2E test suite lives in `e2e/` (separate `[workspace]`).
 
@@ -117,7 +159,7 @@ To run Axiom as a portable installation, place `axiom-server` (or `axiom-server.
 <app_dir>/
 ├── axiom-server                        # (or axiom-server.exe on Windows)
 ├── data/                               # --data-dir / DATA_DIR
-│   ├── sqlite.db                       # Embedded SQLite WAL DB (migrations 001–006, FTS5 + f32 vectors)
+│   ├── sqlite.db                       # Embedded SQLite WAL DB (migrations 001–009, FTS5 + f32 vectors)
 │   ├── .master.key                     # Auto-generated 32-byte AES-256-GCM key (0600 Unix; overridden by ENCRYPTION_KEY)
 │   ├── storage/
 │   │   └── {s1}/{s2}/{sha256}.{ext}    # SHA-256 Content-Addressable Storage blobs
