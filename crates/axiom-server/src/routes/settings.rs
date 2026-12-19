@@ -24,17 +24,27 @@ async fn put_settings(
     State(state): State<AppState>,
     Json(patch): Json<Value>,
 ) -> AppResult<Json<Value>> {
-    let updated = state.settings.update_user_settings(&user.id, patch).await?;
-    state
-        .audit
-        .record(
-            Some(&user.id),
-            "SETTINGS_UPDATED",
-            "settings",
-            Some(&user.id),
-            json!({}),
-        )
-        .await;
+    let (updated, changes) = state
+        .settings
+        .update_user_settings_with_changes(&user.id, patch)
+        .await?;
+    if !changes.is_empty() {
+        let mut keys: Vec<String> = changes.keys().cloned().collect();
+        keys.sort();
+        state
+            .audit
+            .record(
+                Some(&user.id),
+                "SETTINGS_UPDATED",
+                "settings",
+                Some(&user.id),
+                json!({
+                    "keys": keys,
+                    "changes": changes,
+                }),
+            )
+            .await;
+    }
     state.sla.notify_wake();
     Ok(Json(updated))
 }

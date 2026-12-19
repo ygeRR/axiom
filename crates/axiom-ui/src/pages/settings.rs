@@ -914,33 +914,37 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
 
                                 <div>
                                     <label class="input-label">{tr!(i18n, "settings.quietHoursStart")}</label>
-                                    <input
-                                        type="number"
-                                        min="0"
-                                        max="23"
-                                        class="input-field"
-                                        prop:value=move || settings.get().quiet_hours_start.to_string()
-                                        on:input=move |ev| {
-                                            if let Ok(h) = event_target_value(&ev).parse::<u8>() {
+                                    <CustomSelect
+                                        icon=IconKind::Clock
+                                        options=Signal::derive(move || {
+                                            (0u8..=23)
+                                                .map(|h| SelectOption::new(h.to_string(), format!("{h:02}:00")))
+                                                .collect()
+                                        })
+                                        value=Signal::derive(move || settings.get().quiet_hours_start.to_string())
+                                        on_change=Callback::new(move |v: String| {
+                                            if let Ok(h) = v.parse::<u8>() {
                                                 settings.update(|s| s.quiet_hours_start = h.min(23));
                                             }
-                                        }
+                                        })
                                     />
                                 </div>
 
                                 <div>
                                     <label class="input-label">{tr!(i18n, "settings.quietHoursEnd")}</label>
-                                    <input
-                                        type="number"
-                                        min="0"
-                                        max="23"
-                                        class="input-field"
-                                        prop:value=move || settings.get().quiet_hours_end.to_string()
-                                        on:input=move |ev| {
-                                            if let Ok(h) = event_target_value(&ev).parse::<u8>() {
+                                    <CustomSelect
+                                        icon=IconKind::Clock
+                                        options=Signal::derive(move || {
+                                            (0u8..=23)
+                                                .map(|h| SelectOption::new(h.to_string(), format!("{h:02}:00")))
+                                                .collect()
+                                        })
+                                        value=Signal::derive(move || settings.get().quiet_hours_end.to_string())
+                                        on_change=Callback::new(move |v: String| {
+                                            if let Ok(h) = v.parse::<u8>() {
                                                 settings.update(|s| s.quiet_hours_end = h.min(23));
                                             }
-                                        }
+                                        })
                                     />
                                 </div>
 
@@ -1453,9 +1457,9 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                     view! {
                         <div class="flex-col gap-4">
                             <div class="glass-panel p-6 flex-col items-center text-center gap-4">
-                                <div class="axiom-brand-logo mt-1" style="height: 54px;">
-                                    <img src="/axiom-logo-light.png?v=2" alt="Axiom" class="axiom-logo-light" />
-                                    <img src="/axiom-logo-dark.png?v=2" alt="Axiom" class="axiom-logo-dark" />
+                                <div class="axiom-brand-logo mt-1" style="height: 76px;">
+                                    <img src="/axiom-logo-light.png?v=3" alt="Axiom" class="axiom-logo-light" />
+                                    <img src="/axiom-logo-dark.png?v=3" alt="Axiom" class="axiom-logo-dark" />
                                 </div>
                                 <div>
                                     <span class="badge badge-muted font-mono">

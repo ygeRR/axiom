@@ -483,9 +483,9 @@ pub fn Sidebar(
                         }
                     >
                         <div style="flex: 1; display: flex; flex-direction: column; align-items: center; gap: 0.25rem; min-width: 0;">
-                            <div class="axiom-brand-logo" style="height: 30px;">
-                                <img src="/axiom-logo-light.png?v=2" alt="Axiom" class="axiom-logo-light" />
-                                <img src="/axiom-logo-dark.png?v=2" alt="Axiom" class="axiom-logo-dark" />
+                            <div class="axiom-brand-logo" style="height: 44px;">
+                                <img src="/axiom-logo-light.png?v=3" alt="Axiom" class="axiom-logo-light" />
+                                <img src="/axiom-logo-dark.png?v=3" alt="Axiom" class="axiom-logo-dark" />
                             </div>
                             <span class="text-muted font-mono" style="font-size: 0.7rem; line-height: 1; letter-spacing: 0.01em;">
                                 {move || prefs.app_version.get()}

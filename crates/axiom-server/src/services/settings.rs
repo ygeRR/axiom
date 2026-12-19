@@ -62,6 +62,18 @@ impl SettingsService {
         user_id: &str,
         patch: Value,
     ) -> Result<Value, AppError> {
+        let (updated, _) = self.update_user_settings_with_changes(user_id, patch).await?;
+        Ok(updated)
+    }
+
+    /// Validates and persists a settings patch, returning `(effective_settings, audit_changes)`.
+    /// Only keys whose effective value actually changed appear in `audit_changes`; large
+    /// `prompt:*` values record lengths instead of raw text.
+    pub async fn update_user_settings_with_changes(
+        &self,
+        user_id: &str,
+        patch: Value,
+    ) -> Result<(Value, Map<String, Value>), AppError> {
         let patch_map = patch
             .as_object()
             .ok_or_else(|| AppError::BadRequest("Settings payload must be a JSON object".to_string()))?;
@@ -75,12 +87,34 @@ impl SettingsService {
             validated.insert(key, clean_val);
         }
 
+        let defaults = serde_json::to_value(UserSettingsDto::default())
+            .map_err(|e| AppError::Internal(e.to_string()))?;
         let uid = user_id.to_string();
         let ts = now_iso();
-        self.db
+        let changes = self
+            .db
             .call(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut diff = Map::new();
                 for (k, v) in validated {
+                    let prev_raw: Option<String> = tx
+                        .query_row(
+                            "SELECT value_json FROM user_settings WHERE user_id = ?1 AND key = ?2",
+                            params![uid, k],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let prev_val: Option<Value> = prev_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    let effective_prev = prev_val
+                        .as_ref()
+                        .or_else(|| defaults.get(&k));
+
+                    if effective_prev == Some(&v) {
+                        continue;
+                    }
+
                     let v_json = serde_json::to_string(&v)?;
                     tx.execute(
                         "INSERT INTO user_settings (user_id, key, value_json, updated_at)
@@ -90,13 +124,27 @@ impl SettingsService {
                              updated_at = excluded.updated_at",
                         params![uid, k, v_json, ts],
                     )?;
+
+                    let entry = if k.starts_with("prompt:") {
+                        serde_json::json!({
+                            "oldLen": prev_val.as_ref().and_then(Value::as_str).map(|s| s.chars().count()),
+                            "newLen": v.as_str().map(|s| s.chars().count()).unwrap_or(0),
+                        })
+                    } else {
+                        serde_json::json!({
+                            "from": effective_prev.cloned().unwrap_or(Value::Null),
+                            "to": v,
+                        })
+                    };
+                    diff.insert(k, entry);
                 }
                 tx.commit()?;
-                Ok(())
+                Ok(diff)
             })
             .await?;
 
-        self.get_user_settings_json(user_id).await
+        let updated = self.get_user_settings_json(user_id).await?;
+        Ok((updated, changes))
     }
 
     pub async fn get_effective_prompt(&self, user_id: &str, key: &str) -> Result<String, AppError> {

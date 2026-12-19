@@ -698,7 +698,7 @@ async fn extractors_auth_user_admin_only_stream_ticket_and_signed_media() {
 async fn users_crud_and_settings_isolation_and_prompt_validation() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::initialize(dir.path(), None).unwrap();
-    let app = build_app_router(state);
+    let app = build_app_router(state.clone());
 
     let setup_resp = app
         .clone()
@@ -899,6 +899,70 @@ async fn users_crud_and_settings_isolation_and_prompt_validation() {
     assert_eq!(saved_admin["theme"], "colorful");
     assert_eq!(saved_admin["undoSendSeconds"], 12);
 
+    // Verify SETTINGS_UPDATED audit record captures changed keys and safe values (never empty `{}`)
+    let audit_rows = state
+        .audit
+        .query_logs(axiom_shared::AuditLogsQuery {
+            action: Some("SETTINGS_UPDATED".to_string()),
+            entity_type: None,
+            limit: Some(10),
+            offset: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(audit_rows.logs.len(), 1);
+    let details = &audit_rows.logs[0].details;
+    assert_eq!(
+        details["keys"],
+        json!(["prompt:analysis", "theme", "undoSendSeconds"])
+    );
+    assert_eq!(
+        details["changes"]["theme"],
+        json!({ "from": "dark", "to": "colorful" })
+    );
+    assert_eq!(
+        details["changes"]["undoSendSeconds"],
+        json!({ "from": 5, "to": 12 })
+    );
+    assert_eq!(
+        details["changes"]["prompt:analysis"],
+        json!({ "oldLen": Value::Null, "newLen": "Return JSON with classification and priority.".chars().count() })
+    );
+    assert!(!details.to_string().contains("Return JSON with classification"));
+
+    // Re-saving identical values must NOT emit an empty SETTINGS_UPDATED audit row
+    let noop_settings = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "theme": "colorful",
+                        "undoSendSeconds": 12,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(noop_settings.status(), StatusCode::OK);
+    let audit_rows_after = state
+        .audit
+        .query_logs(axiom_shared::AuditLogsQuery {
+            action: Some("SETTINGS_UPDATED".to_string()),
+            entity_type: None,
+            limit: Some(10),
+            offset: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(audit_rows_after.logs.len(), 1);
+
     // Viewer1 settings remain unaffected (defaults)
     let v_settings = app
         .oneshot(
@@ -938,7 +1002,7 @@ async fn multi_origin_cookies_work_across_localhost_lan_http_and_cloudflare_tunn
 
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::initialize(dir.path(), None).unwrap();
-    let app = build_app_router(state);
+    let app = build_app_router(state.clone());
 
     let setup_resp = app
         .clone()
