@@ -236,42 +236,58 @@ impl<'a> MakeWriter<'a> for LogTeeMakeWriter {
     }
 }
 
-/// Generates a crisp 32x32 RGBA Axiom badge icon:
-/// - Rounded cobalt-indigo gradient square with subtle highlight border
-/// - Bold geometric white "A" monogram
+/// Generates a crisp 32x32 RGBA Axiom badge icon matching the Axiom brand mark:
+/// - Rounded warm bronze square (#948072) with subtle highlight border
+/// - White paper-plane mark pointing up-right
 /// - Emerald green online indicator dot in the bottom-right corner
 pub fn generate_axiom_icon_rgba() -> (u32, u32, Vec<u8>) {
     let w = ICON_SIZE;
     let h = ICON_SIZE;
     let mut data = vec![0u8; (w * h * 4) as usize];
 
-    let dist_to_segment = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
-        let vx = bx - ax;
-        let vy = by - ay;
-        let wx = px - ax;
-        let wy = py - ay;
-        let len_sq = vx * vx + vy * vy;
-        let t = if len_sq > 0.0 {
-            ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
-        } else {
-            0.0
+    let signed_dist_triangle =
+        |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32| -> f32 {
+            let edge_dist = |x0: f32, y0: f32, x1: f32, y1: f32| -> (f32, f32) {
+                let ex = x1 - x0;
+                let ey = y1 - y0;
+                let wx = px - x0;
+                let wy = py - y0;
+                let len_sq = ex * ex + ey * ey;
+                let t = if len_sq > 0.0 {
+                    ((wx * ex + wy * ey) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = wx - ex * t;
+                let dy = wy - ey * t;
+                let d = (dx * dx + dy * dy).sqrt();
+                let cross = ex * wy - ey * wx;
+                (d, cross)
+            };
+            let (d0, c0) = edge_dist(ax, ay, bx, by);
+            let (d1, c1) = edge_dist(bx, by, cx, cy);
+            let (d2, c2) = edge_dist(cx, cy, ax, ay);
+            let min_d = d0.min(d1).min(d2);
+            let all_pos = c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0;
+            let all_neg = c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0;
+            if all_pos || all_neg {
+                -min_d
+            } else {
+                min_d
+            }
         };
-        let cx = ax + t * vx;
-        let cy = ay + t * vy;
-        ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
-    };
 
     for y in 0..h {
         for x in 0..w {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
 
-            // Signed distance to a rounded square centered at (16, 16), half-size 14.5, radius 6.5
-            let rx = (px - 16.0).abs() - 8.0;
-            let ry = (py - 16.0).abs() - 8.0;
+            // Signed distance to a rounded square centered at (16, 16), half-size 14.5, radius 6.0
+            let rx = (px - 16.0).abs() - 8.5;
+            let ry = (py - 16.0).abs() - 8.5;
             let outside = (rx.max(0.0).powi(2) + ry.max(0.0).powi(2)).sqrt();
             let inside = rx.max(ry).min(0.0);
-            let sdf_box = outside + inside - 6.5;
+            let sdf_box = outside + inside - 6.0;
 
             let bg_alpha = (0.75 - sdf_box).clamp(0.0, 1.0);
             let mut r = 0.0f32;
@@ -281,26 +297,25 @@ pub fn generate_axiom_icon_rgba() -> (u32, u32, Vec<u8>) {
 
             if bg_alpha > 0.0 {
                 let t = (py / h as f32).clamp(0.0, 1.0);
-                // Vertical cobalt -> deep indigo gradient (#2563eb -> #1d4ed8)
-                r = 37.0 * (1.0 - t) + 29.0 * t;
-                g = 99.0 * (1.0 - t) + 78.0 * t;
-                b = 235.0 * (1.0 - t) + 216.0 * t;
+                // Warm brand bronze gradient (#a18d7f -> #8b7667, centered on #948072)
+                r = 161.0 * (1.0 - t) + 139.0 * t;
+                g = 141.0 * (1.0 - t) + 118.0 * t;
+                b = 127.0 * (1.0 - t) + 103.0 * t;
                 a = bg_alpha;
 
                 // Subtle crisp rim highlight
-                if sdf_box > -1.35 && sdf_box <= 0.0 {
-                    let rim = 0.28;
-                    r = r * (1.0 - rim) + 147.0 * rim;
-                    g = g * (1.0 - rim) + 197.0 * rim;
-                    b = b * (1.0 - rim) + 253.0 * rim;
+                if sdf_box > -1.25 && sdf_box <= 0.0 {
+                    let rim = 0.22;
+                    r = r * (1.0 - rim) + 245.0 * rim;
+                    g = g * (1.0 - rim) + 240.0 * rim;
+                    b = b * (1.0 - rim) + 235.0 * rim;
                 }
 
-                // White geometric "A" monogram (slightly shifted left/up to leave room for online dot)
-                let d_left = dist_to_segment(px, py, 14.5, 7.2, 8.2, 23.0);
-                let d_right = dist_to_segment(px, py, 14.5, 7.2, 20.8, 23.0);
-                let d_bar = dist_to_segment(px, py, 10.7, 17.8, 18.3, 17.8);
-                let d_a = d_left.min(d_right).min(d_bar);
-                let glyph_cov = (1.65 - d_a).clamp(0.0, 1.0);
+                // Crisp white two-wing paper plane (matching the Axiom bronze square mark)
+                let d_top_wing = signed_dist_triangle(px, py, 5.8, 15.0, 23.8, 7.2, 13.6, 16.8);
+                let d_bot_wing = signed_dist_triangle(px, py, 15.6, 18.2, 23.8, 7.2, 17.6, 25.0);
+                let d_plane = d_top_wing.min(d_bot_wing);
+                let glyph_cov = (0.65 - d_plane).clamp(0.0, 1.0);
                 if glyph_cov > 0.0 {
                     r = r * (1.0 - glyph_cov) + 255.0 * glyph_cov;
                     g = g * (1.0 - glyph_cov) + 255.0 * glyph_cov;

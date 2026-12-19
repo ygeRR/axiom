@@ -115,8 +115,8 @@ pub fn LoginPage() -> impl IntoView {
 
                 <div style="text-align: center; margin-bottom: 1.5rem;">
                     <div class="axiom-brand-logo mb-3" style="height: 48px;">
-                        <img src="/axiom-logo-light.png" alt="Axiom" class="axiom-logo-light" />
-                        <img src="/axiom-logo-dark.png" alt="Axiom" class="axiom-logo-dark" />
+                        <img src="/axiom-logo-light.png?v=2" alt="Axiom" class="axiom-logo-light" />
+                        <img src="/axiom-logo-dark.png?v=2" alt="Axiom" class="axiom-logo-dark" />
                     </div>
                     <Show when=move || auth.needs_setup.get()>
                         <h1 class="m-0 mb-1" style="font-size: 1.35rem;">

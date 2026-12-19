@@ -80,7 +80,11 @@ pub fn OnboardingWizard() -> impl IntoView {
                     <div class="modal-panel-resp glass-panel" style="width: 780px;">
                         <div class="modal-header-resp">
                             <div class="flex items-center gap-2">
-                                <Icon kind=IconKind::Sparkles size=20 style="color: var(--accent-primary);" />
+                                <img
+                                    src="/axiom-mark.png?v=2"
+                                    alt="Axiom"
+                                    style="width: 22px; height: 22px; border-radius: 5px; flex-shrink: 0; display: block;"
+                                />
                                 <h3 class="m-0">{tr!(i18n, "onboarding.title")}</h3>
                                 <span class="badge badge-muted">
                                     {move || format!("{} {} {} 4", i18n.t("onboarding.step"), active_step.get(), i18n.t("onboarding.of"))}

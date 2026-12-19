@@ -407,16 +407,23 @@ pub fn Sidebar(
                     >
                         <Icon kind=IconKind::Menu size=20 />
                     </button>
-                    <div style="min-width: 0; display: flex; flex-direction: column; line-height: 1.2;">
-                        <span
-                            class="font-bold truncate"
-                            style="font-size: 0.95rem; color: var(--text-primary);"
-                        >
-                            {current_page_title}
-                        </span>
-                        <span class="truncate" style="font-size: 0.68rem; color: var(--text-muted);">
-                            {"Axiom "}{move || prefs.app_version.get()}
-                        </span>
+                    <div style="min-width: 0; display: flex; align-items: center; gap: 0.55rem;">
+                        <img
+                            src="/axiom-mark.png?v=2"
+                            alt="Axiom"
+                            style="width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0; display: block;"
+                        />
+                        <div style="min-width: 0; display: flex; flex-direction: column; line-height: 1.2;">
+                            <span
+                                class="font-bold truncate"
+                                style="font-size: 0.95rem; color: var(--text-primary);"
+                            >
+                                {current_page_title}
+                            </span>
+                            <span class="truncate font-mono" style="font-size: 0.66rem; color: var(--text-muted);">
+                                {move || prefs.app_version.get()}
+                            </span>
+                        </div>
                     </div>
                 </div>
 
@@ -463,17 +470,26 @@ pub fn Sidebar(
                 }
             }>
                 <div class="sidebar-brand flex items-center justify-between px-4 mb-4 w-full" style="gap: 0.5rem;">
-                    <Show when=move || !is_collapsed_rail()>
-                        <div style="white-space: nowrap; flex: 1; text-align: center;">
-                            <h1
-                                class="m-0"
-                                style="font-size: 1.3rem; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 0.4rem;"
-                            >
-                                <span>{"Axiom"}</span>
-                                <span class="text-muted" style="font-size: 0.82rem; font-weight: 400;">
-                                    {"| "}{move || prefs.app_version.get()}
-                                </span>
-                            </h1>
+                    <Show
+                        when=move || !is_collapsed_rail()
+                        fallback=move || view! {
+                            <div style="flex: 1; display: flex; justify-content: center;">
+                                <img
+                                    src="/axiom-mark.png?v=2"
+                                    alt="Axiom"
+                                    style="width: 30px; height: 30px; border-radius: 7px; display: block;"
+                                />
+                            </div>
+                        }
+                    >
+                        <div style="flex: 1; display: flex; flex-direction: column; align-items: center; gap: 0.25rem; min-width: 0;">
+                            <div class="axiom-brand-logo" style="height: 30px;">
+                                <img src="/axiom-logo-light.png?v=2" alt="Axiom" class="axiom-logo-light" />
+                                <img src="/axiom-logo-dark.png?v=2" alt="Axiom" class="axiom-logo-dark" />
+                            </div>
+                            <span class="text-muted font-mono" style="font-size: 0.7rem; line-height: 1; letter-spacing: 0.01em;">
+                                {move || prefs.app_version.get()}
+                            </span>
                         </div>
                     </Show>
                     <button

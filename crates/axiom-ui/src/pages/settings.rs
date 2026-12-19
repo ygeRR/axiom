@@ -1454,8 +1454,8 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                         <div class="flex-col gap-4">
                             <div class="glass-panel p-6 flex-col items-center text-center gap-4">
                                 <div class="axiom-brand-logo mt-1" style="height: 54px;">
-                                    <img src="/axiom-logo-light.png" alt="Axiom" class="axiom-logo-light" />
-                                    <img src="/axiom-logo-dark.png" alt="Axiom" class="axiom-logo-dark" />
+                                    <img src="/axiom-logo-light.png?v=2" alt="Axiom" class="axiom-logo-light" />
+                                    <img src="/axiom-logo-dark.png?v=2" alt="Axiom" class="axiom-logo-dark" />
                                 </div>
                                 <div>
                                     <span class="badge badge-muted font-mono">
