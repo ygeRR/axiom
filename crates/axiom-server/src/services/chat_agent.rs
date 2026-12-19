@@ -36,7 +36,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub const MAX_TOOL_ITERATIONS: usize = 5;
+pub const MAX_TOOL_ITERATIONS: usize = 8;
 
 const TOOL_NAMES: [&str; 24] = [
     "fetch_email",
@@ -525,6 +525,9 @@ impl ChatAgentService {
             "{project_context_block}{}{scope_note}{rag_context}",
             build_rag_chat_prompt_with_xml_tools(&base_rag_prompt)
         );
+        let system_synthesis = format!(
+            "{project_context_block}{base_rag_prompt}{scope_note}{rag_context}\n\nIMPORTANT: You have finished gathering tool results. Do NOT call any more tools or output XML tool tags. Write a clear, complete final answer to the user's question in the same language as the user's question using the gathered results above."
+        );
 
         let mut conversation_msgs: Vec<Value> = history;
         if conversation_msgs
@@ -545,7 +548,21 @@ impl ChatAgentService {
         let mut error_detail: Option<String> = None;
 
         let mut tool_turns = 0usize;
-        while tool_turns < MAX_TOOL_ITERATIONS {
+        let mut synthesis_only = false;
+        let mut synthesis_attempted = false;
+        loop {
+            if !synthesis_only && tool_turns >= MAX_TOOL_ITERATIONS {
+                if final_status == "completed"
+                    && answer_acc.trim().is_empty()
+                    && !executed_tool_calls.is_empty()
+                    && !synthesis_attempted
+                {
+                    synthesis_only = true;
+                    synthesis_attempted = true;
+                } else {
+                    break;
+                }
+            }
             let iter = tool_turns;
             if cancel.is_cancelled() || self.shutdown_token.is_cancelled() {
                 final_status = "cancelled";
@@ -556,7 +573,9 @@ impl ChatAgentService {
                 phase: "generating".to_string(),
             });
 
-            let sys_content = if use_xml_fallback {
+            let sys_content = if synthesis_only {
+                &system_synthesis
+            } else if use_xml_fallback {
                 &system_xml
             } else {
                 &system_openai
@@ -565,7 +584,7 @@ impl ChatAgentService {
             turn_messages.push(json!({ "role": "system", "content": sys_content }));
             turn_messages.extend(conversation_msgs.iter().cloned());
 
-            let tools_opt = if use_xml_fallback {
+            let tools_opt = if synthesis_only || use_xml_fallback {
                 None
             } else {
                 Some(openai_tool_schemas())
@@ -741,8 +760,7 @@ impl ChatAgentService {
 
             let clean_vis = strip_xml_tool_tags(&strip_think_tags(&raw_turn_content));
 
-            if turn_tool_calls.is_empty() {
-                // Final assistant turn
+            if synthesis_only || turn_tool_calls.is_empty() {
                 if !clean_vis.is_empty() {
                     let live_prefix = streamed_live_vis.trim_start();
                     if live_prefix.is_empty() {
@@ -766,6 +784,12 @@ impl ChatAgentService {
                         answer_acc.push_str("\n\n");
                     }
                     answer_acc.push_str(&clean_vis);
+                    break;
+                }
+                if !synthesis_attempted && !executed_tool_calls.is_empty() {
+                    synthesis_only = true;
+                    synthesis_attempted = true;
+                    continue;
                 }
                 break;
             }

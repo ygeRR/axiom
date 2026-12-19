@@ -2258,3 +2258,131 @@ async fn t5_srv_14_chat_agent_excludes_and_rejects_trashed_tombstone_emails() {
         "GET /api/actions leaked trashed email metadata: {actions_body}"
     );
 }
+
+#[tokio::test]
+async fn chat_runs_final_synthesis_turn_when_xml_tool_budget_exhausted() {
+    let (_dir, _state, app, _uid_a, _uid_b, tok_a, _tok_b, _tok_viewer, _sha_a1, mock_state) =
+        setup_test_env().await;
+
+    let c_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/chat")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"title":"Budget Synthesis"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sid = serde_json::from_slice::<Value>(
+        &axum::body::to_bytes(c_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let max_iters = axiom_server::services::chat_agent::MAX_TOOL_ITERATIONS;
+    {
+        let mut q = mock_state.steps.lock().unwrap();
+        q.push_back(MockStep::RejectToolsHttp400);
+        // Emit XML tool calls on every single allowed tool-budget turn
+        for _ in 0..max_iters {
+            q.push_back(MockStep::SseChunks {
+                chunks: vec![(
+                    None,
+                    Some("<get_dashboard_stats>{}</get_dashboard_stats>".to_string()),
+                )],
+                tool_call: None,
+                delay_ms: 0,
+                wait_gate: None,
+            });
+        }
+        // Final synthesis-only turn (must be invoked even after hitting MAX_TOOL_ITERATIONS)
+        q.push_back(MockStep::SseChunks {
+            chunks: vec![(
+                None,
+                Some("Acil görevler bulundu: Bütçe onayı ve tedarikçi yanıtı.".to_string()),
+            )],
+            tool_call: None,
+            delay_ms: 0,
+            wait_gate: None,
+        });
+    }
+
+    let send_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/chat/{sid}/message"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"question":"Bekleyen acil görevler var mı?"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mid = serde_json::from_slice::<Value>(
+        &axum::body::to_bytes(send_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap()["assistantMsgId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ticket = get_stream_ticket(&app, &tok_a).await;
+    let sse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/chat/stream/{mid}?ticket={ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sse_raw = String::from_utf8_lossy(
+        &axum::body::to_bytes(sse.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    let events = parse_sse_events(&sse_raw);
+    let tc_count = events
+        .iter()
+        .filter(|e| e["type"] == "tool_call_result")
+        .count();
+    assert_eq!(tc_count, max_iters);
+    assert!(
+        events.iter().any(|e| {
+            e["type"] == "done"
+                && e["text"] == "Acil görevler bulundu: Bütçe onayı ve tedarikçi yanıtı."
+        }),
+        "Expected final synthesis answer after hitting tool budget: {sse_raw}"
+    );
+    // Verify synthesis request carried no XML tool instructions
+    let reqs = mock_state.requests.lock().unwrap();
+    let synth_req = reqs
+        .iter()
+        .find(|r| {
+            r["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("You have finished gathering tool results"))
+        })
+        .expect("Expected synthesis-only system prompt");
+    assert!(synth_req.get("tools").is_none());
+    assert!(
+        !synth_req["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("AVAILABLE TOOLS")
+    );
+}

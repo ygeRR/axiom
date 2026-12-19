@@ -81,7 +81,7 @@ pub const AUTO_TITLE_PROMPT: &str = r#"Generate a concise, descriptive 3-6 word 
 
 pub const XML_TOOLS_INSTRUCTIONS: &str = r#"
 AVAILABLE TOOLS (XML INVOCATION FALLBACK):
-When you need to inspect or act on emails, attachments, tasks, contacts, or generate downloadable reports, invoke a tool by outputting a single XML block matching `<tool_name>{...JSON arguments...}</tool_name>`:
+When you need to inspect or act on emails, attachments, tasks, contacts, or generate downloadable reports, invoke a tool by outputting one or more XML blocks matching `<tool_name>{...JSON arguments...}</tool_name>`:
 1. <fetch_email>{"email_id": "..."}</fetch_email> — Fetch full email body and attachment metadata by ID.
 2. <archive_email>{"email_id": "..."}</archive_email> — Archive an email by ID.
 3. <change_priority>{"email_id": "...", "priority": "high|medium|low"}</change_priority> — Update an email's priority.
