@@ -272,16 +272,24 @@ pub fn DashboardPage() -> impl IntoView {
     };
 
     let complete_action = move |action_id: String| {
+        error_msg.set(None);
         spawn_local(async move {
-            let _ = api_patch_json::<ActionItemDto, _>(
+            match api_patch_json::<ActionItemDto, _>(
                 &format!("/actions/{action_id}"),
                 &UpdateActionRequest {
                     status: Some(ActionStatus::Done),
                     ..Default::default()
                 },
             )
-            .await;
-            trigger_reload();
+            .await
+            {
+                Ok(_) => trigger_reload(),
+                Err(e) => {
+                    if error_msg.try_get_untracked().is_some() {
+                        error_msg.set(Some(e));
+                    }
+                }
+            }
         });
     };
 
@@ -368,16 +376,24 @@ pub fn DashboardPage() -> impl IntoView {
     };
 
     let snooze_action = move |action_id: String| {
+        error_msg.set(None);
         spawn_local(async move {
-            let _ = api_patch_json::<ActionItemDto, _>(
+            match api_patch_json::<ActionItemDto, _>(
                 &format!("/actions/{action_id}"),
                 &UpdateActionRequest {
                     status: Some(ActionStatus::Snoozed),
                     ..Default::default()
                 },
             )
-            .await;
-            trigger_reload();
+            .await
+            {
+                Ok(_) => trigger_reload(),
+                Err(e) => {
+                    if error_msg.try_get_untracked().is_some() {
+                        error_msg.set(Some(e));
+                    }
+                }
+            }
         });
     };
 

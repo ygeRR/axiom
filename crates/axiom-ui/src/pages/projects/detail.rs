@@ -524,6 +524,42 @@ pub fn ProjectDetailPanel(
         });
     };
 
+    let reopen_subtask = move |sid: String| {
+        if !auth.can_write() || busy.get() {
+            return;
+        }
+        let Some(pid) = project_id.get_untracked() else {
+            return;
+        };
+        busy.set(true);
+        local_error.set(None);
+        spawn_local(async move {
+            let req = UpdateSubtaskRequest {
+                status: Some(SubtaskStatus::Active),
+                ..Default::default()
+            };
+            match api_put_json::<ProjectSubtaskDto, _>(
+                &format!("/projects/{pid}/subtasks/{sid}"),
+                &req,
+            )
+            .await
+            {
+                Ok(_) => {
+                    if busy.try_get_untracked().is_some() {
+                        busy.set(false);
+                        on_mutated.run(Some(i18n.t("projects.subtaskSavedToast")));
+                    }
+                }
+                Err(e) => {
+                    if busy.try_get_untracked().is_some() {
+                        busy.set(false);
+                        local_error.set(Some(e));
+                    }
+                }
+            }
+        });
+    };
+
     let review_subtask = move |sid: String, action: ReviewDecisionAction| {
         if !auth.can_write() || busy.get() {
             return;
@@ -1050,6 +1086,7 @@ pub fn ProjectDetailPanel(
         let sid_chk = sub.id.clone();
         let sid_chk2 = sub.id.clone();
         let sid_done = StoredValue::new(sub.id.clone());
+        let sid_reopen = StoredValue::new(sub.id.clone());
         let sid_approve = StoredValue::new(sub.id.clone());
         let sid_reject = StoredValue::new(sub.id.clone());
         let sid_del = StoredValue::new(sub.id.clone());
@@ -1066,6 +1103,7 @@ pub fn ProjectDetailPanel(
         let prio_cls = priority_badge_class(sub.priority);
         let needs_review = sub.review_status == ReviewStatus::NeedsReview;
         let can_complete = !matches!(sub.status, SubtaskStatus::Done | SubtaskStatus::Archived);
+        let can_reopen = sub.status == SubtaskStatus::Done;
         let dl_str = sub.deadline_at.as_deref().map(format_tr_datetime);
         let linked_emails = StoredValue::new(sub.linked_emails.clone());
 
@@ -1170,6 +1208,17 @@ pub fn ProjectDetailPanel(
                                 >
                                     <Icon kind=IconKind::CheckCircle size=12 />
                                     {tr!(i18n, "actions.markDone")}
+                                </button>
+                            })}
+                            {can_reopen.then(|| view! {
+                                <button
+                                    type="button"
+                                    class="btn btn-secondary btn-xs rounded-full"
+                                    disabled=move || busy.get()
+                                    on:click=move |_| reopen_subtask(sid_reopen.get_value())
+                                >
+                                    <Icon kind=IconKind::RefreshCw size=11 />
+                                    {tr!(i18n, "actions.reopen")}
                                 </button>
                             })}
                             <button

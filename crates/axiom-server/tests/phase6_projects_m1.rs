@@ -849,7 +849,7 @@ async fn project_rename_and_merge_deduplicate_overlapping_links_and_write_termin
 }
 
 #[tokio::test]
-async fn complete_subtask_respects_deliverable_vs_workstream() {
+async fn complete_subtask_marks_deliverables_and_workstreams_done_and_clears_sla() {
     let h = setup_harness();
     let ts = now_iso();
 
@@ -877,6 +877,11 @@ async fn complete_subtask_respects_deliverable_vs_workstream() {
             conn.execute(
                 "INSERT INTO action_items (id, user_id, source_type, source_id, account_id, kind, title, priority, status, created_at, updated_at)
                  VALUES ('act_w1', 'u1', 'email', 'eml_w1', 'acc1', 'inbound', 'Handle workstream item', 'medium', 'todo', ?1, ?1)",
+                params![ts],
+            )?;
+            conn.execute(
+                "INSERT INTO sla_reminders (id, user_id, action_item_id, email_id, remind_at, escalated, created_at)
+                 VALUES ('sla_w1', 'u1', 'act_w1', 'eml_w1', ?1, 0, ?1)",
                 params![ts],
             )?;
             conn.execute(
@@ -1024,15 +1029,50 @@ async fn complete_subtask_respects_deliverable_vs_workstream() {
     assert_eq!(deliv_keep_done.status, SubtaskStatus::Done);
     assert_eq!(deliv_keep_done.open_action_count, 1);
 
-    // 3. Completing a workstream marks linked open actions done while keeping workstream active
+    // 3. Completing a workstream marks BOTH the workstream and its linked open actions done,
+    //    and clears pending SLA reminders on those completed actions.
     let work_after = h
         .svc
         .complete_subtask("u1", &proj.id, &work.id, true)
         .await
         .unwrap();
-    assert_eq!(work_after.status, SubtaskStatus::Active);
-    assert_eq!(work_after.completed_at, None);
+    assert_eq!(work_after.status, SubtaskStatus::Done);
+    assert!(work_after.completed_at.is_some());
     assert_eq!(work_after.open_action_count, 0);
+
+    let sla_w1_fired: Option<String> = h
+        .db
+        .call(|conn| {
+            let v: Option<String> = conn.query_row(
+                "SELECT fired_at FROM sla_reminders WHERE id = 'sla_w1'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(v)
+        })
+        .await
+        .unwrap();
+    assert!(
+        sla_w1_fired.is_some(),
+        "pending SLA reminder for completed workstream action should be marked fired"
+    );
+
+    // 4. Completed workstreams can be cleanly reopened back to Active
+    let work_reopened = h
+        .svc
+        .update_subtask(
+            "u1",
+            &proj.id,
+            &work.id,
+            UpdateSubtaskRequest {
+                status: Some(SubtaskStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(work_reopened.status, SubtaskStatus::Active);
+    assert_eq!(work_reopened.completed_at, None);
 
     let statuses: Vec<(String, String)> = h
         .db

@@ -2039,20 +2039,25 @@ pub struct CreateActionRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateActionRequest {
-    #[serde(default, alias = "task")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "task")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<Priority>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<ActionStatus>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub snooze_until: Option<Option<String>>,
     #[serde(
         default,
+        skip_serializing_if = "Option::is_none",
         alias = "deadline",
         deserialize_with = "deserialize_double_option"
     )]
@@ -2393,6 +2398,34 @@ mod tests {
             serde_json::from_str(r#"{"task":"Call vendor","deadline":null}"#).unwrap();
         assert_eq!(act_upd.title.as_deref(), Some("Call vendor"));
         assert_eq!(act_upd.deadline_at, Some(None));
+
+        // Omitted double-option fields must NOT serialize as `null` when marking an action done
+        let mark_done = UpdateActionRequest {
+            status: Some(ActionStatus::Done),
+            ..Default::default()
+        };
+        let mark_done_json = serde_json::to_value(&mark_done).unwrap();
+        assert!(
+            mark_done_json.get("deadlineAt").is_none(),
+            "status-only PATCH must omit deadlineAt: {mark_done_json}"
+        );
+        assert!(
+            mark_done_json.get("snoozeUntil").is_none(),
+            "status-only PATCH must omit snoozeUntil: {mark_done_json}"
+        );
+        let mark_done_rt: UpdateActionRequest = serde_json::from_value(mark_done_json).unwrap();
+        assert_eq!(mark_done_rt.deadline_at, None);
+        assert_eq!(mark_done_rt.snooze_until, None);
+
+        // Explicit `Some(None)` must still serialize `"deadlineAt": null` so clearing works
+        let clear_dl = UpdateActionRequest {
+            deadline_at: Some(None),
+            ..Default::default()
+        };
+        let clear_dl_json = serde_json::to_value(&clear_dl).unwrap();
+        assert_eq!(clear_dl_json.get("deadlineAt"), Some(&serde_json::Value::Null));
+        let clear_dl_rt: UpdateActionRequest = serde_json::from_value(clear_dl_json).unwrap();
+        assert_eq!(clear_dl_rt.deadline_at, Some(None));
 
         let ch_req: CreateChannelRequest = serde_json::from_str(
             r#"{"type":"telegram","name":"Ops","config":{"botToken":"123","authorizedChatIds":[1]}}"#,

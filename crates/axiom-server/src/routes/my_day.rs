@@ -185,7 +185,7 @@ async fn get_my_day(
         .map(|dt| dt.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Millis, true))
         .unwrap_or_else(|| format!("{}T00:00:00.000Z", tomorrow_date_naive.format("%Y-%m-%d")));
 
-    let daily_plan = state
+    let mut daily_plan = state
         .digest
         .load_cached_daily_plan(&user.id, &local_date)
         .await
@@ -213,6 +213,7 @@ async fn get_my_day(
         has_projects,
         overdue_project_groups,
         focus_project_groups,
+        open_action_ids,
     ) = state
         .db
         .call(move |conn| {
@@ -337,8 +338,10 @@ async fn get_my_day(
             let mut overdue = Vec::new();
             let mut focus = Vec::new();
             let mut follow_ups = Vec::new();
+            let mut open_action_ids: HashSet<String> = HashSet::new();
             for row in a_rows {
                 let mut item = row?;
+                open_action_ids.insert(item.id.clone());
                 if let Some(rems) = rem_map.remove(&item.id) {
                     item.sla_reminders = rems;
                 }
@@ -524,9 +527,21 @@ async fn get_my_day(
                 has_projects,
                 overdue_groups,
                 focus_groups,
+                open_action_ids,
             ))
         })
         .await?;
+
+    // Drop any cached daily_plan focus blocks whose referenced action_item is no longer open
+    // so marking a Daily Plan task Done removes it immediately on reload.
+    if let Some(ref mut plan) = daily_plan {
+        plan.top_focus.retain(|b| {
+            b.action_id
+                .as_deref()
+                .map(|aid| open_action_ids.contains(aid))
+                .unwrap_or(true)
+        });
+    }
 
     Ok(Json(MyDayResponseDto {
         local_date,

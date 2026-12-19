@@ -296,6 +296,23 @@ async fn complete_subtask(
         .projects
         .complete_subtask(&user.id, &id, &sid, complete_linked)
         .await?;
+    state
+        .audit
+        .record(
+            Some(&user.id),
+            "PROJECT_SUBTASK_COMPLETED",
+            "project_subtask",
+            Some(&sid),
+            json!({
+                "projectId": id,
+                "kind": dto.kind.as_str(),
+                "completeLinkedActions": complete_linked,
+            }),
+        )
+        .await;
+    if complete_linked {
+        state.sla.notify_wake();
+    }
     Ok(Json(dto))
 }
 

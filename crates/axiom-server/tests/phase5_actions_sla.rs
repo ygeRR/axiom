@@ -634,3 +634,127 @@ async fn sla_supervisor_fires_due_reminders_promptly_with_utc_quiet_hours() {
 
     token.cancel();
 }
+
+#[tokio::test]
+async fn mark_done_preserves_deadline_and_filters_completed_daily_plan_blocks() {
+    use axiom_shared::{ActionStatus, UpdateActionRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (tok, uid) = setup_admin(&app).await;
+
+    // Pin timezone to UTC so plan_date matches Utc::now().format("%Y-%m-%d")
+    state
+        .settings
+        .update_user_settings(&uid, json!({ "timezoneOffsetMinutes": 0 }))
+        .await
+        .unwrap();
+
+    let today_ymd = Utc::now().format("%Y-%m-%d").to_string();
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let dl = (Utc::now() + ChronoDuration::hours(6)).to_rfc3339_opts(SecondsFormat::Millis, true);
+
+    let uid_c = uid.clone();
+    let today_c = today_ymd.clone();
+    let now_c = now.clone();
+    let dl_c = dl.clone();
+    state
+        .db
+        .call(move |conn| {
+            conn.execute(
+                "INSERT INTO action_items (id, user_id, source_type, source_id, kind, title, priority, status, deadline_at, created_at, updated_at)
+                 VALUES ('a-done-1', ?1, 'manual', 'a-done-1', 'inbound', 'Finish budget check', 'high', 'todo', ?2, ?3, ?3)",
+                params![uid_c, dl_c, now_c],
+            )?;
+            conn.execute(
+                "INSERT INTO action_items (id, user_id, source_type, source_id, kind, title, priority, status, deadline_at, created_at, updated_at)
+                 VALUES ('a-open-2', ?1, 'manual', 'a-open-2', 'inbound', 'Prepare slide deck', 'medium', 'todo', ?2, ?3, ?3)",
+                params![uid_c, dl_c, now_c],
+            )?;
+            let blocks = json!([
+                {
+                    "timeLabel": "09:00",
+                    "title": "Finish budget check",
+                    "rationale": "Due soon",
+                    "priority": "high",
+                    "actionId": "a-done-1"
+                },
+                {
+                    "timeLabel": "11:00",
+                    "title": "Prepare slide deck",
+                    "rationale": "Follow up",
+                    "priority": "medium",
+                    "actionId": "a-open-2"
+                },
+                {
+                    "timeLabel": "14:00",
+                    "title": "Deep focus block",
+                    "rationale": "No specific action",
+                    "priority": "low"
+                }
+            ]);
+            conn.execute(
+                "INSERT INTO daily_plans (user_id, plan_date, executive_summary, blocks_json, sent_via_channels, generated_at)
+                 VALUES (?1, ?2, 'Test plan', ?3, 0, ?4)",
+                params![uid_c, today_c, blocks.to_string(), now_c],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Mark a-done-1 done using the exact UpdateActionRequest struct the UI serializes
+    let patch_body = serde_json::to_value(UpdateActionRequest {
+        status: Some(ActionStatus::Done),
+        ..Default::default()
+    })
+    .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(auth_req(
+            "PATCH",
+            "/api/actions/a-done-1",
+            &tok,
+            Some(patch_body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let patched: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(patched["status"], "done");
+    assert_eq!(
+        patched["deadlineAt"].as_str(),
+        Some(dl.as_str()),
+        "marking an action done must NOT wipe its deadlineAt: {patched}"
+    );
+
+    // GET /api/my-day must drop the completed a-done-1 block from cached dailyPlan.topFocus
+    let resp = app
+        .clone()
+        .oneshot(auth_req("GET", "/api/my-day", &tok, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let my_day: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let blocks = my_day["dailyPlan"]["topFocus"].as_array().unwrap();
+    let block_titles: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| b["title"].as_str())
+        .collect();
+    assert_eq!(
+        block_titles,
+        vec!["Prepare slide deck", "Deep focus block"],
+        "completed action block should be filtered out of cached dailyPlan.topFocus: {blocks:?}"
+    );
+}

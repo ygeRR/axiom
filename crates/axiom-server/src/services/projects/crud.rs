@@ -1004,49 +1004,59 @@ impl ProjectService {
         let sid = subtask_id.to_string();
         let ts = current_ts();
 
-        let dto = self
+        let (dto, completed_actions_count) = self
             .db_app(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let kind_s: String = tx
+                let exists: Option<String> = tx
                     .query_row(
-                        "SELECT kind FROM project_subtasks
+                        "SELECT id FROM project_subtasks
                          WHERE id = ?1 AND project_id = ?2 AND user_id = ?3",
                         params![sid, pid, uid],
                         |r| r.get(0),
                     )
-                    .optional()?
-                    .ok_or_else(|| AppError::NotFound("Subtask not found".to_string()))?;
-
-                let kind = SubtaskKind::from_str(&kind_s)
-                    .map_err(|e| AppError::Internal(format!("Invalid subtask kind: {e}")))?;
-
-                match kind {
-                    SubtaskKind::Deliverable => {
-                        tx.execute(
-                            "UPDATE project_subtasks
-                             SET status = 'done',
-                                 completed_at = COALESCE(completed_at, ?1),
-                                 last_activity_at = ?1,
-                                 updated_at = ?1
-                             WHERE id = ?2 AND project_id = ?3 AND user_id = ?4",
-                            params![ts, sid, pid, uid],
-                        )?;
-                    }
-                    SubtaskKind::Workstream => {
-                        tx.execute(
-                            "UPDATE project_subtasks
-                             SET status = 'active',
-                                 completed_at = NULL,
-                                 last_activity_at = ?1,
-                                 updated_at = ?1
-                             WHERE id = ?2 AND project_id = ?3 AND user_id = ?4",
-                            params![ts, sid, pid, uid],
-                        )?;
-                    }
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(AppError::NotFound("Subtask not found".to_string()));
                 }
 
+                // Mark both Deliverables and Workstreams done when the user explicitly
+                // completes them (completed subtasks remain visible to Project Brain and
+                // can be reopened at any time).
+                tx.execute(
+                    "UPDATE project_subtasks
+                     SET status = 'done',
+                         completed_at = COALESCE(completed_at, ?1),
+                         last_activity_at = ?1,
+                         updated_at = ?1
+                     WHERE id = ?2 AND project_id = ?3 AND user_id = ?4",
+                    params![ts, sid, pid, uid],
+                )?;
+
+                let mut completed_actions_count = 0usize;
                 if complete_linked_actions {
                     tx.execute(
+                        "UPDATE sla_reminders
+                         SET fired_at = ?1
+                         WHERE user_id = ?2
+                           AND fired_at IS NULL
+                           AND action_item_id IN (
+                               SELECT id
+                               FROM action_items
+                               WHERE user_id = ?2
+                                 AND source_type = 'email'
+                                 AND status != 'done'
+                                 AND source_id IN (
+                                     SELECT email_id
+                                     FROM project_email_links
+                                     WHERE user_id = ?2
+                                       AND project_id = ?3
+                                       AND subtask_id = ?4
+                                       AND review_status != 'rejected'
+                                 )
+                           )",
+                        params![ts, uid, pid, sid],
+                    )?;
+                    completed_actions_count = tx.execute(
                         "UPDATE action_items
                          SET status = 'done',
                              snooze_until = NULL,
@@ -1075,11 +1085,18 @@ impl ProjectService {
 
                 let sub = fetch_subtask_by_id_sync(&tx, &uid, &pid, &sid)?;
                 tx.commit()?;
-                Ok(sub)
+                Ok((sub, completed_actions_count))
             })
             .await?;
 
         self.emit_project_updated(user_id, Some(project_id)).await;
+        if completed_actions_count > 0 {
+            self.ws.emit_to_user(
+                user_id,
+                "actions:updated",
+                json!({ "projectId": project_id, "subtaskId": subtask_id }),
+            );
+        }
         Ok(dto)
     }
 
