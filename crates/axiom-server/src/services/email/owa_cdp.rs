@@ -40,7 +40,7 @@ impl OwaSession {
     pub async fn terminate_browser(&mut self) {
         if let Some(ref browser_ws) = self.cdp_ws_url {
             let ws_clone = browser_ws.clone();
-            let _ = tokio::time::timeout(Duration::from_millis(600), async move {
+            let _ = tokio::time::timeout(Duration::from_millis(1200), async move {
                 if let Ok((mut stream, _)) = tokio_tungstenite::connect_async(&ws_clone).await {
                     let close_cmd = json!({
                         "id": 1,
@@ -49,7 +49,7 @@ impl OwaSession {
                     })
                     .to_string();
                     let _ = stream.send(WsMessage::Text(close_cmd.into())).await;
-                    let _ = tokio::time::sleep(Duration::from_millis(250)).await;
+                    let _ = tokio::time::sleep(Duration::from_millis(450)).await;
                     let _ = stream.close(None).await;
                 }
             })
@@ -328,12 +328,29 @@ pub fn find_browser_binary(explicit: Option<&str>) -> Option<PathBuf> {
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
     ];
     for p_str in static_paths {
         let p = Path::new(p_str);
         if p.exists() && p.is_file() {
             return Some(p.to_path_buf());
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app_data);
+            for rel in [
+                r"Microsoft\Edge\Application\msedge.exe",
+                r"Google\Chrome\Application\chrome.exe",
+                r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            ] {
+                let p = base.join(rel);
+                if p.exists() && p.is_file() {
+                    return Some(p);
+                }
+            }
         }
     }
     None
@@ -426,7 +443,118 @@ pub async fn validate_owa_credentials_urls(
     Ok(())
 }
 
-async fn discover_cdp_ws_from_http(ssrf: &SsrfGuard, cdp_http_url: &str) -> AppResult<String> {
+fn is_ignored_cdp_target_url(url_str: &str) -> bool {
+    let u = url_str.trim().to_ascii_lowercase();
+    u.starts_with("devtools://")
+        || u.starts_with("chrome://")
+        || u.starts_with("chrome-extension://")
+        || u.starts_with("chrome-untrusted://")
+        || u.starts_with("edge://")
+        || u.starts_with("extension://")
+        || u.starts_with("view-source:")
+}
+
+fn target_host_lower(target_url: &str) -> Option<String> {
+    url::Url::parse(target_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .filter(|h| !h.is_empty())
+}
+
+fn url_matches_owa_or_target(u_lower: &str, target_host: Option<&str>) -> bool {
+    u_lower.contains("outlook")
+        || u_lower.contains("office")
+        || u_lower.contains("cloud.microsoft")
+        || u_lower.contains("/owa")
+        || target_host.is_some_and(|h| u_lower.contains(h))
+}
+
+fn select_authenticated_owa_page_ws(arr: &[Value], target_url: &str) -> Option<String> {
+    let target_host = target_host_lower(target_url);
+    for item in arr {
+        if item["type"].as_str() != Some("page") {
+            continue;
+        }
+        let u = item["url"].as_str().unwrap_or("").trim();
+        if u.is_empty() || is_ignored_cdp_target_url(u) {
+            continue;
+        }
+        let u_low = u.to_ascii_lowercase();
+        if (u_low.starts_with("http://") || u_low.starts_with("https://"))
+            && !is_sso_login_url(&u_low)
+            && url_matches_owa_or_target(&u_low, target_host.as_deref())
+        {
+            if let Some(ws) = item["webSocketDebuggerUrl"].as_str().filter(|s| !s.is_empty()) {
+                return Some(ws.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn select_best_page_ws_from_targets(
+    arr: &[Value],
+    target_url: &str,
+    allow_blank_fallback: bool,
+) -> Option<String> {
+    // Tier 1: Already on an authenticated / non-login OWA page
+    if let Some(ws) = select_authenticated_owa_page_ws(arr, target_url) {
+        return Some(ws);
+    }
+
+    let target_host = target_host_lower(target_url);
+    let mut http_fallback: Option<String> = None;
+    let mut blank_fallback: Option<String> = None;
+
+    for item in arr {
+        if item["type"].as_str() != Some("page") {
+            continue;
+        }
+        let Some(ws) = item["webSocketDebuggerUrl"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let u = item["url"].as_str().unwrap_or("").trim();
+        if is_ignored_cdp_target_url(u) {
+            continue;
+        }
+        let u_low = u.to_ascii_lowercase();
+        let is_http = u_low.starts_with("http://") || u_low.starts_with("https://");
+
+        // Tier 2: Active OWA / Microsoft / SSO login page
+        if is_http
+            && (is_sso_login_url(&u_low)
+                || url_matches_owa_or_target(&u_low, target_host.as_deref())
+                || u_low.contains("microsoft")
+                || u_low.contains("live.com"))
+        {
+            return Some(ws.to_string());
+        }
+
+        // Tier 3: Any regular http(s) web page (e.g. corporate SAML/SSO IdP)
+        if is_http && http_fallback.is_none() {
+            http_fallback = Some(ws.to_string());
+        }
+
+        // Tier 4: Blank / empty URL fallback (e.g. about:blank or minimal mock targets)
+        if !is_http && blank_fallback.is_none() {
+            blank_fallback = Some(ws.to_string());
+        }
+    }
+
+    if let Some(ws) = http_fallback {
+        return Some(ws);
+    }
+    if allow_blank_fallback {
+        return blank_fallback;
+    }
+    None
+}
+
+async fn discover_cdp_ws_from_http(
+    ssrf: &SsrfGuard,
+    cdp_http_url: &str,
+    target_url: &str,
+) -> AppResult<String> {
     let base = cdp_http_url.trim_end_matches('/');
     let env_allowed = env_owa_urls();
     let (_, client) = ssrf
@@ -439,13 +567,9 @@ async fn discover_cdp_ws_from_http(ssrf: &SsrfGuard, cdp_http_url: &str) -> AppR
     if let Ok(resp) = client.get(format!("{base}/json/list")).send().await {
         if resp.status().is_success() {
             if let Ok(Value::Array(arr)) = resp.json::<Value>().await {
-                for item in &arr {
-                    if item["type"].as_str() == Some("page") {
-                        if let Some(ws) = item["webSocketDebuggerUrl"].as_str() {
-                            ssrf.validate_ws_url(ws, &allowed_ws).await?;
-                            return Ok(ws.to_string());
-                        }
-                    }
+                if let Some(ws) = select_best_page_ws_from_targets(&arr, target_url, true) {
+                    ssrf.validate_ws_url(&ws, &allowed_ws).await?;
+                    return Ok(ws);
                 }
                 for item in &arr {
                     if let Some(ws) = item["webSocketDebuggerUrl"].as_str() {
@@ -498,63 +622,50 @@ async fn is_local_cdp_port_alive(port: u16) -> Option<String> {
     val["webSocketDebuggerUrl"].as_str().map(ToString::to_string)
 }
 
+async fn list_local_cdp_targets(port: u16) -> Option<Vec<Value>> {
+    let client = local_cdp_http_client();
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/json/list"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    match resp.json::<Value>().await.ok()? {
+        Value::Array(arr) => Some(arr),
+        _ => None,
+    }
+}
+
 async fn resolve_local_page_ws_url(port: u16, target_url: &str) -> AppResult<String> {
     let client = local_cdp_http_client();
-    let list_url = format!("http://127.0.0.1:{port}/json/list");
 
     for attempt in 0..25 {
-        if let Ok(resp) = client.get(&list_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(Value::Array(arr)) = resp.json::<Value>().await {
-                    // Prefer an existing OWA / Microsoft login tab
-                    for item in &arr {
-                        if item["type"].as_str() != Some("page") {
-                            continue;
-                        }
-                        let u = item["url"].as_str().unwrap_or("").to_ascii_lowercase();
-                        if u.starts_with("devtools://") || u.starts_with("chrome-extension://") {
-                            continue;
-                        }
-                        if u.contains("outlook")
-                            || u.contains("office")
-                            || u.contains("microsoft")
-                            || u.contains("live.com")
-                            || u.contains("owa")
-                        {
-                            if let Some(ws) = item["webSocketDebuggerUrl"].as_str() {
-                                return Ok(ws.to_string());
-                            }
-                        }
-                    }
-                    // Otherwise take any normal page tab
-                    for item in &arr {
-                        if item["type"].as_str() == Some("page") {
-                            let u = item["url"].as_str().unwrap_or("");
-                            if !u.starts_with("devtools://")
-                                && !u.starts_with("chrome-extension://")
-                            {
-                                if let Some(ws) = item["webSocketDebuggerUrl"].as_str() {
-                                    return Ok(ws.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
+        if let Some(arr) = list_local_cdp_targets(port).await {
+            // During initial warm-up (~2s), wait for a real http(s) web page instead of
+            // grabbing transient Edge internal (`edge://`, `chrome-untrusted://`) or `about:blank` tabs.
+            if let Some(ws) =
+                select_best_page_ws_from_targets(&arr, target_url, attempt >= 10)
+            {
+                return Ok(ws);
             }
         }
 
         if attempt == 6 {
-            // Ask Chrome to open a fresh page tab if none was present
+            // Ask Edge/Chrome to open a fresh page tab if none was present
             let new_url = format!(
                 "http://127.0.0.1:{port}/json/new?{}",
                 url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect::<String>()
             );
-            if let Ok(resp) = client.put(&new_url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        if let Some(ws) = val["webSocketDebuggerUrl"].as_str() {
-                            return Ok(ws.to_string());
-                        }
+            let created_resp = match client.put(&new_url).send().await {
+                Ok(r) if r.status().is_success() => Some(r),
+                _ => client.get(&new_url).send().await.ok().filter(|r| r.status().is_success()),
+            };
+            if let Some(resp) = created_resp {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(ws) = val["webSocketDebuggerUrl"].as_str() {
+                        return Ok(ws.to_string());
                     }
                 }
             }
@@ -563,12 +674,15 @@ async fn resolve_local_page_ws_url(port: u16, target_url: &str) -> AppResult<Str
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    // Final fallback to browser-level WebSocket if /json/list had no page target
-    is_local_cdp_port_alive(port).await.ok_or_else(|| {
-        AppError::BadRequest(format!(
-            "Chrome DevTools on 127.0.0.1:{port} closed before opening OWA tab"
-        ))
-    })
+    if is_local_cdp_port_alive(port).await.is_some() {
+        Err(AppError::BadRequest(format!(
+            "Browser DevTools on 127.0.0.1:{port} is running but did not expose an OWA page tab"
+        )))
+    } else {
+        Err(AppError::BadRequest(format!(
+            "Browser DevTools on 127.0.0.1:{port} closed before opening OWA tab"
+        )))
+    }
 }
 
 fn parse_devtools_ws_line(line: &str) -> Option<(u16, String)> {
@@ -617,14 +731,21 @@ async fn clean_stale_profile_locks(_abs_profile_dir: &Path) {}
 
 enum ResolvedCdpEndpoint {
     DirectWs(String),
-    LocalBrowser { page_ws: String },
+    LocalBrowser { port: u16, page_ws: String },
 }
 
 impl ResolvedCdpEndpoint {
     fn ws_url(&self) -> &str {
         match self {
             Self::DirectWs(ws) => ws,
-            Self::LocalBrowser { page_ws } => page_ws,
+            Self::LocalBrowser { page_ws, .. } => page_ws,
+        }
+    }
+
+    fn cdp_port(&self) -> Option<u16> {
+        match self {
+            Self::DirectWs(_) => None,
+            Self::LocalBrowser { port, .. } => Some(*port),
         }
     }
 
@@ -668,46 +789,120 @@ fn origin_from_url(url_str: &str) -> Option<String> {
     }
 }
 
-/// Interactive login loop over a Page-level CDP WebSocket:
-/// - For real browsers (`wait_for_human_login = true`), keeps the visible browser open up to `max_wait`
-///   until the user completes Microsoft/SSO/MFA authentication and lands in OWA.
-/// - For loopback mock tests (`wait_for_human_login = false`), completes within `3s`.
-async fn run_cdp_interactive_or_probe(
-    ws_url: &str,
-    owa_url: Option<&str>,
-    wait_for_human_login: bool,
-    max_wait: Duration,
-    fetch_messages_in_page: bool,
-) -> AppResult<CdpCaptureResult> {
+type CdpWsStream = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+fn alloc_cdp_cmd(next_id: &mut u64, method: &str, params: Value) -> (u64, String) {
+    let id = *next_id;
+    *next_id += 1;
+    let payload = json!({
+        "id": id,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    (id, payload)
+}
+
+async fn connect_and_enable_cdp_page(ws_url: &str, next_id: &mut u64) -> AppResult<CdpWsStream> {
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| AppError::BadRequest(format!("CDP WebSocket connection to {ws_url} failed: {e}")))?;
-
-    let mut next_id: u64 = 1;
-    let mut alloc_cmd = |method: &str, params: Value| -> (u64, String) {
-        let id = next_id;
-        next_id += 1;
-        let payload = json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        })
-        .to_string();
-        (id, payload)
-    };
-
     for method in ["Network.enable", "Page.enable", "Runtime.enable"] {
-        let (_, msg) = alloc_cmd(method, json!({}));
+        let (_, msg) = alloc_cdp_cmd(next_id, method, json!({}));
         ws_stream
             .send(WsMessage::Text(msg.into()))
             .await
             .map_err(|e| AppError::BadRequest(format!("CDP {method} send failed: {e}")))?;
     }
+    Ok(ws_stream)
+}
+
+/// Polls a local Edge/Chrome DevTools HTTP endpoint after a page target closes
+/// (e.g. Microsoft Entra ID COOP BrowsingContextGroup swap, Edge FRE/splash close,
+/// or SSO redirect into a new tab). Returns `Some(ws_url)` if a live page target
+/// is still available on the same browser, or `None` once the browser has truly closed.
+async fn try_reattach_local_cdp_page(
+    port: u16,
+    target_url: &str,
+    max_wait: Duration,
+) -> Option<String> {
+    let started = Instant::now();
+    let mut consecutive_port_failures: u8 = 0;
+
+    while started.elapsed() < max_wait {
+        if let Some(arr) = list_local_cdp_targets(port).await {
+            consecutive_port_failures = 0;
+            let allow_blank = started.elapsed() >= Duration::from_millis(1500);
+            if let Some(ws) = select_best_page_ws_from_targets(&arr, target_url, allow_blank) {
+                return Some(ws);
+            }
+        } else if is_local_cdp_port_alive(port).await.is_some() {
+            consecutive_port_failures = 0;
+        } else {
+            consecutive_port_failures = consecutive_port_failures.saturating_add(1);
+            if consecutive_port_failures >= 4 {
+                return None;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    None
+}
+
+/// Interactive login loop over a Page-level CDP WebSocket:
+/// - For real browsers (`wait_for_human_login = true`), keeps the visible browser open up to `max_wait`
+///   until the user completes Microsoft/SSO/MFA authentication and lands in OWA, automatically
+///   re-attaching across Edge/Chromium COOP process swaps, FRE tab closes, or multi-tab SSO handoffs.
+/// - For loopback mock tests (`wait_for_human_login = false`), completes within `3s`.
+async fn run_cdp_interactive_or_probe(
+    ws_url: &str,
+    cdp_port: Option<u16>,
+    owa_url: Option<&str>,
+    wait_for_human_login: bool,
+    max_wait: Duration,
+    fetch_messages_in_page: bool,
+) -> AppResult<CdpCaptureResult> {
+    let target_url_hint = owa_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or("https://outlook.office.com/mail/");
+
+    let mut next_id: u64 = 1;
+    let mut active_ws_url = ws_url.to_string();
+    let mut ws_stream = match connect_and_enable_cdp_page(&active_ws_url, &mut next_id).await {
+        Ok(stream) => stream,
+        Err(initial_err) => {
+            if let Some(port) = cdp_port {
+                if let Some(new_ws) = try_reattach_local_cdp_page(
+                    port,
+                    target_url_hint,
+                    max_wait.min(Duration::from_secs(6)),
+                )
+                .await
+                {
+                    active_ws_url = new_ws;
+                    connect_and_enable_cdp_page(&active_ws_url, &mut next_id).await?
+                } else if wait_for_human_login {
+                    return Err(AppError::BadRequest(
+                        "Browser window was closed before OWA sign-in completed. If Microsoft Edge switched to an existing profile window, sign in inside the Axiom browser window or close other Edge windows and try again.".to_string(),
+                    ));
+                } else {
+                    return Err(initial_err);
+                }
+            } else {
+                return Err(initial_err);
+            }
+        }
+    };
+    let mut ws_alive = true;
 
     // Navigate only if not already on OWA/Microsoft login, or when talking to a direct mock WS
     if !wait_for_human_login {
         if let Some(url) = owa_url.filter(|u| !u.trim().is_empty()) {
-            let (_, nav_msg) = alloc_cmd("Page.navigate", json!({ "url": url.trim() }));
+            let (_, nav_msg) = alloc_cdp_cmd(&mut next_id, "Page.navigate", json!({ "url": url.trim() }));
             let _ = ws_stream.send(WsMessage::Text(nav_msg.into())).await;
         }
     }
@@ -716,6 +911,7 @@ async fn run_cdp_interactive_or_probe(
         try {
             const href = String(window.location.href || '');
             const host = String(window.location.hostname || '').toLowerCase();
+            const path = String(window.location.pathname || '');
             const title = String(document.title || '');
             const isLogin = host.includes('login.microsoftonline.com')
                 || host.includes('login.live.com')
@@ -726,15 +922,21 @@ async fn run_cdp_interactive_or_probe(
                 || href.toLowerCase().includes('/owa/auth/logon.aspx')
                 || href.toLowerCase().includes('adfs/ls')
                 || href.toLowerCase().includes('oauth2/v2.0/authorize');
+            const isMailPath = /\/mail(\/|$)/i.test(path)
+                && (host.includes('outlook') || host.includes('office') || host.includes('cloud.microsoft'));
             const hasMailboxDom = !!(
                 document.querySelector('[data-app-section="MailList"]') ||
+                document.querySelector('[data-app-section="MessageList"]') ||
                 document.querySelector('[data-app-section="NavigationPane"]') ||
                 document.querySelector('#MainModule') ||
                 document.querySelector('#O365_MainLink_NavMenu') ||
                 document.querySelector('button[aria-label*="New mail" i]') ||
                 document.querySelector('button[aria-label*="Yeni posta" i]') ||
+                document.querySelector('button[data-testid*="NewMail" i]') ||
+                document.querySelector('[aria-label="Folder pane" i]') ||
                 document.querySelector('[role="listbox"][aria-label*="message" i]') ||
-                document.querySelector('#divMainView')
+                document.querySelector('#divMainView') ||
+                (isMailPath && document.querySelector('[role="main"]'))
             );
             let canary = '';
             const parts = String(document.cookie || '').split(';');
@@ -766,11 +968,13 @@ async fn run_cdp_interactive_or_probe(
     let mut settle_until: Option<Instant> = None;
     let mut pending_eval_id: Option<u64> = None;
     let mut last_probe_at = Instant::now() - Duration::from_secs(5);
+    let mut last_tab_scan_at = Instant::now();
 
     // For direct mock WS servers that only answer `document.title`, also send the simple title eval first
     let mut fallback_title_eval_id: Option<u64> = None;
     if !wait_for_human_login {
-        let (tid, tmsg) = alloc_cmd(
+        let (tid, tmsg) = alloc_cdp_cmd(
+            &mut next_id,
             "Runtime.evaluate",
             json!({ "expression": "document.title", "returnByValue": true }),
         );
@@ -782,209 +986,302 @@ async fn run_cdp_interactive_or_probe(
     let deadline = start + max_wait;
 
     while Instant::now() < deadline {
+        // Proactively scan /json/list while waiting for human login: if Microsoft SSO or Edge
+        // opened the authenticated OWA mailbox in a second tab while leaving our original tab
+        // on about:blank / edge:// / an old login redirect, switch directly to the OWA tab.
+        if wait_for_human_login
+            && !is_authenticated
+            && last_tab_scan_at.elapsed() >= Duration::from_millis(1200)
+        {
+            last_tab_scan_at = Instant::now();
+            let attached_on_non_owa = current_href.is_empty()
+                || current_href.starts_with("about:")
+                || is_ignored_cdp_target_url(&current_href)
+                || is_sso_login_url(&current_href);
+            if attached_on_non_owa {
+                if let Some(port) = cdp_port {
+                    if let Some(arr) = list_local_cdp_targets(port).await {
+                        if let Some(better_ws) =
+                            select_authenticated_owa_page_ws(&arr, target_url_hint)
+                        {
+                            if better_ws != active_ws_url {
+                                if let Ok(new_stream) =
+                                    connect_and_enable_cdp_page(&better_ws, &mut next_id).await
+                                {
+                                    let _ = ws_stream.close(None).await;
+                                    ws_stream = new_stream;
+                                    active_ws_url = better_ws;
+                                    ws_alive = true;
+                                    pending_eval_id = None;
+                                    pending_body_cmds.clear();
+                                    last_probe_at = Instant::now() - Duration::from_secs(5);
+                                    tracing::info!(
+                                        port,
+                                        ws = %active_ws_url,
+                                        "Switched OWA CDP attachment to authenticated OWA tab"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut disconnected = false;
         if last_probe_at.elapsed() >= Duration::from_millis(650) && pending_eval_id.is_none() {
-            let (eid, emsg) = alloc_cmd(
+            let (eid, emsg) = alloc_cdp_cmd(
+                &mut next_id,
                 "Runtime.evaluate",
                 json!({ "expression": probe_js, "returnByValue": true }),
             );
             pending_eval_id = Some(eid);
             last_probe_at = Instant::now();
             if ws_stream.send(WsMessage::Text(emsg.into())).await.is_err() {
-                if wait_for_human_login && !is_authenticated {
-                    return Err(AppError::BadRequest(
-                        "Browser window was closed before OWA sign-in completed.".to_string(),
-                    ));
-                }
-                break;
+                disconnected = true;
             }
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let step_wait = remaining.min(Duration::from_millis(300));
+        if !disconnected {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let step_wait = remaining.min(Duration::from_millis(300));
 
-        match tokio::time::timeout(step_wait, ws_stream.next()).await {
-            Ok(Some(Ok(WsMessage::Text(txt)))) => {
-                let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
-                    continue;
-                };
-                if let Some(id) = msg["id"].as_u64() {
-                    if Some(id) == fallback_title_eval_id {
-                        if let Some(t) = msg["result"]["result"]["value"].as_str() {
-                            if !t.is_empty() {
-                                title = Some(t.to_string());
-                            }
-                            if !wait_for_human_login {
-                                is_authenticated = true;
-                                if settle_until.is_none() {
-                                    settle_until = Some(Instant::now() + Duration::from_millis(350));
-                                }
-                            }
-                        }
-                    } else if Some(id) == pending_eval_id {
-                        pending_eval_id = None;
-                        if let Some(raw_val) = msg["result"]["result"]["value"].as_str() {
-                            if let Ok(probe) = serde_json::from_str::<Value>(raw_val) {
-                                let href = probe["href"].as_str().unwrap_or("");
-                                let t = probe["title"].as_str().unwrap_or("");
-                                let is_login = probe["isLogin"].as_bool().unwrap_or(false)
-                                    || is_sso_login_url(href);
-                                let has_dom = probe["hasMailboxDom"].as_bool().unwrap_or(false);
-                                let canary = probe["canary"].as_str().unwrap_or("");
-
+            match tokio::time::timeout(step_wait, ws_stream.next()).await {
+                Ok(Some(Ok(WsMessage::Text(txt)))) => {
+                    let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    if let Some(id) = msg["id"].as_u64() {
+                        if Some(id) == fallback_title_eval_id {
+                            if let Some(t) = msg["result"]["result"]["value"].as_str() {
                                 if !t.is_empty() {
                                     title = Some(t.to_string());
                                 }
-                                if !href.is_empty() {
-                                    current_href = href.to_string();
-                                }
-                                if !canary.is_empty() {
-                                    captured_headers
-                                        .entry("x-owa-canary".to_string())
-                                        .or_insert_with(|| canary.to_string());
-                                }
-
-                                if is_login {
-                                    saw_login_redirect = true;
-                                    // During background sync (not human login), fail fast if redirected to SSO login
-                                    if !wait_for_human_login && start.elapsed() >= Duration::from_secs(2) {
-                                        let _ = ws_stream.close(None).await;
-                                        return Err(AppError::BadRequest(
-                                            "OWA session requires sign-in — click 'OWA Login' on the account card to sign in with your browser.".to_string(),
-                                        ));
+                                if !wait_for_human_login {
+                                    is_authenticated = true;
+                                    if settle_until.is_none() {
+                                        settle_until =
+                                            Some(Instant::now() + Duration::from_millis(350));
                                     }
-                                } else if href.starts_with("http")
-                                    && !href.starts_with("about:")
-                                    && !href.contains("newtab")
-                                {
-                                    let has_auth_hdr = captured_headers.contains_key("authorization")
-                                        || captured_headers.contains_key("x-owa-canary");
-                                    let is_loopback_mock = href.contains("127.0.0.1")
-                                        || href.contains("localhost");
-                                    if has_dom || has_auth_hdr || (!wait_for_human_login && is_loopback_mock) {
-                                        is_authenticated = true;
-                                        if owa_origin.is_none() {
-                                            owa_origin = origin_from_url(href);
-                                        }
-                                        if settle_until.is_none() {
-                                            settle_until = Some(
-                                                Instant::now()
-                                                    + if fetch_messages_in_page {
-                                                        Duration::from_millis(1800)
-                                                    } else {
-                                                        Duration::from_millis(1200)
-                                                    },
-                                            );
-                                        }
-                                    }
-                                }
-                            } else if !wait_for_human_login && !raw_val.is_empty() {
-                                // Direct mock WS server returning plain string for Runtime.evaluate
-                                title = Some(raw_val.to_string());
-                                is_authenticated = true;
-                                if settle_until.is_none() {
-                                    settle_until = Some(Instant::now() + Duration::from_millis(250));
                                 }
                             }
+                        } else if Some(id) == pending_eval_id {
+                            pending_eval_id = None;
+                            if let Some(raw_val) = msg["result"]["result"]["value"].as_str() {
+                                if let Ok(probe) = serde_json::from_str::<Value>(raw_val) {
+                                    let href = probe["href"].as_str().unwrap_or("");
+                                    let t = probe["title"].as_str().unwrap_or("");
+                                    let is_login = probe["isLogin"].as_bool().unwrap_or(false)
+                                        || is_sso_login_url(href);
+                                    let has_dom =
+                                        probe["hasMailboxDom"].as_bool().unwrap_or(false);
+                                    let canary = probe["canary"].as_str().unwrap_or("");
+
+                                    if !t.is_empty() {
+                                        title = Some(t.to_string());
+                                    }
+                                    if !href.is_empty() {
+                                        current_href = href.to_string();
+                                    }
+                                    if !canary.is_empty() {
+                                        captured_headers
+                                            .entry("x-owa-canary".to_string())
+                                            .or_insert_with(|| canary.to_string());
+                                    }
+
+                                    if is_login {
+                                        saw_login_redirect = true;
+                                        // During background sync (not human login), fail fast if redirected to SSO login
+                                        if !wait_for_human_login
+                                            && start.elapsed() >= Duration::from_secs(2)
+                                        {
+                                            let _ = ws_stream.close(None).await;
+                                            return Err(AppError::BadRequest(
+                                                "OWA session requires sign-in — click 'OWA Login' on the account card to sign in with your browser.".to_string(),
+                                            ));
+                                        }
+                                    } else if href.starts_with("http")
+                                        && !href.starts_with("about:")
+                                        && !href.contains("newtab")
+                                    {
+                                        let has_auth_hdr =
+                                            captured_headers.contains_key("authorization")
+                                                || captured_headers.contains_key("x-owa-canary");
+                                        let is_loopback_mock = href.contains("127.0.0.1")
+                                            || href.contains("localhost");
+                                        if has_dom
+                                            || has_auth_hdr
+                                            || (!wait_for_human_login && is_loopback_mock)
+                                        {
+                                            is_authenticated = true;
+                                            if owa_origin.is_none() {
+                                                owa_origin = origin_from_url(href);
+                                            }
+                                            if settle_until.is_none() {
+                                                settle_until = Some(
+                                                    Instant::now()
+                                                        + if fetch_messages_in_page {
+                                                            Duration::from_millis(1800)
+                                                        } else {
+                                                            Duration::from_millis(1200)
+                                                        },
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else if !wait_for_human_login && !raw_val.is_empty() {
+                                    // Direct mock WS server returning plain string for Runtime.evaluate
+                                    title = Some(raw_val.to_string());
+                                    is_authenticated = true;
+                                    if settle_until.is_none() {
+                                        settle_until =
+                                            Some(Instant::now() + Duration::from_millis(250));
+                                    }
+                                }
+                            }
+                        } else if pending_body_cmds.remove(&id).is_some() {
+                            if let Some(body) = msg["result"]["body"].as_str() {
+                                let decoded =
+                                    if msg["result"]["base64Encoded"].as_bool() == Some(true) {
+                                        B64.decode(body)
+                                            .ok()
+                                            .and_then(|b| String::from_utf8(b).ok())
+                                            .unwrap_or_else(|| body.to_string())
+                                    } else {
+                                        body.to_string()
+                                    };
+                                response_bodies.push(decoded);
+                            }
                         }
-                    } else if pending_body_cmds.remove(&id).is_some() {
-                        if let Some(body) = msg["result"]["body"].as_str() {
-                            let decoded = if msg["result"]["base64Encoded"].as_bool() == Some(true)
-                            {
-                                B64.decode(body)
-                                    .ok()
-                                    .and_then(|b| String::from_utf8(b).ok())
-                                    .unwrap_or_else(|| body.to_string())
-                            } else {
-                                body.to_string()
-                            };
-                            response_bodies.push(decoded);
+                    } else if let Some(method) = msg["method"].as_str() {
+                        let params = &msg["params"];
+                        if method == "Network.requestWillBeSent" {
+                            let req_url = params["request"]["url"].as_str().unwrap_or("");
+                            if !is_sso_login_url(req_url) {
+                                if let Some(hdrs) = params["request"]["headers"].as_object() {
+                                    for (k, v) in hdrs {
+                                        if let Some(vs) = v.as_str() {
+                                            let kl = k.to_ascii_lowercase();
+                                            if (kl == "authorization" && vs.starts_with("Bearer "))
+                                                || kl == "x-owa-canary"
+                                                || kl == "actionid"
+                                                || kl == "x-owa-actionid"
+                                                || kl == "cookie"
+                                                || kl == "user-agent"
+                                            {
+                                                captured_headers.insert(kl, vs.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                if (req_url.contains("outlook")
+                                    || req_url.contains("office")
+                                    || req_url.contains("cloud.microsoft")
+                                    || req_url.contains("/owa/"))
+                                    && owa_origin.is_none()
+                                {
+                                    owa_origin = origin_from_url(req_url);
+                                }
+                            }
+                        } else if method == "Network.responseReceived" {
+                            if let Some(rid) = params["requestId"].as_str() {
+                                let url = params["response"]["url"].as_str().unwrap_or("");
+                                let mime = params["response"]["mimeType"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let looks_mail_json = url.contains("messages")
+                                    || url.contains("FindItem")
+                                    || url.contains("GetItem")
+                                    || url.contains("GetConversationItems")
+                                    || (mime.contains("json")
+                                        && (url.contains("mail") || url.contains("owa")))
+                                    || (!wait_for_human_login && captured_req_ids.is_empty());
+                                if looks_mail_json {
+                                    captured_req_ids.push(rid.to_string());
+                                }
+                            }
+                        } else if method == "Network.loadingFinished" {
+                            if let Some(rid) = params["requestId"].as_str() {
+                                if captured_req_ids.iter().any(|c| c == rid)
+                                    && requested_body_rids.insert(rid.to_string())
+                                {
+                                    let (bid, bmsg) = alloc_cdp_cmd(
+                                        &mut next_id,
+                                        "Network.getResponseBody",
+                                        json!({ "requestId": rid }),
+                                    );
+                                    pending_body_cmds.insert(bid, rid.to_string());
+                                    let _ = ws_stream.send(WsMessage::Text(bmsg.into())).await;
+                                }
+                            }
                         }
                     }
-                } else if let Some(method) = msg["method"].as_str() {
-                    let params = &msg["params"];
-                    if method == "Network.requestWillBeSent" {
-                        let req_url = params["request"]["url"].as_str().unwrap_or("");
-                        if !is_sso_login_url(req_url) {
-                            if let Some(hdrs) = params["request"]["headers"].as_object() {
-                                for (k, v) in hdrs {
-                                    if let Some(vs) = v.as_str() {
-                                        let kl = k.to_ascii_lowercase();
-                                        if (kl == "authorization" && vs.starts_with("Bearer "))
-                                            || kl == "x-owa-canary"
-                                            || kl == "actionid"
-                                            || kl == "x-owa-actionid"
-                                            || kl == "cookie"
-                                            || kl == "user-agent"
-                                        {
-                                            captured_headers.insert(kl, vs.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                            if (req_url.contains("outlook")
-                                || req_url.contains("office")
-                                || req_url.contains("/owa/"))
-                                && owa_origin.is_none()
-                            {
-                                owa_origin = origin_from_url(req_url);
-                            }
-                        }
-                    } else if method == "Network.responseReceived" {
-                        if let Some(rid) = params["requestId"].as_str() {
-                            let url = params["response"]["url"].as_str().unwrap_or("");
-                            let mime = params["response"]["mimeType"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            let looks_mail_json = url.contains("messages")
-                                || url.contains("FindItem")
-                                || url.contains("GetItem")
-                                || url.contains("GetConversationItems")
-                                || (mime.contains("json")
-                                    && (url.contains("mail") || url.contains("owa")))
-                                || (!wait_for_human_login && captured_req_ids.is_empty());
-                            if looks_mail_json {
-                                captured_req_ids.push(rid.to_string());
-                            }
-                        }
-                    } else if method == "Network.loadingFinished" {
-                        if let Some(rid) = params["requestId"].as_str() {
-                            if captured_req_ids.iter().any(|c| c == rid)
-                                && requested_body_rids.insert(rid.to_string())
-                            {
-                                let (bid, bmsg) = alloc_cmd(
+
+                    // Also request any captured response bodies not yet requested once authenticated
+                    if is_authenticated {
+                        for rid in &captured_req_ids {
+                            if requested_body_rids.insert(rid.clone()) {
+                                let (bid, bmsg) = alloc_cdp_cmd(
+                                    &mut next_id,
                                     "Network.getResponseBody",
                                     json!({ "requestId": rid }),
                                 );
-                                pending_body_cmds.insert(bid, rid.to_string());
+                                pending_body_cmds.insert(bid, rid.clone());
                                 let _ = ws_stream.send(WsMessage::Text(bmsg.into())).await;
                             }
                         }
                     }
                 }
+                Ok(Some(Ok(WsMessage::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                    disconnected = true;
+                }
+                Ok(Some(Ok(_))) => {}
+                Err(_) => {}
+            }
+        }
 
-                // Also request any captured response bodies not yet requested once authenticated
-                if is_authenticated {
-                    for rid in &captured_req_ids {
-                        if requested_body_rids.insert(rid.clone()) {
-                            let (bid, bmsg) =
-                                alloc_cmd("Network.getResponseBody", json!({ "requestId": rid }));
-                            pending_body_cmds.insert(bid, rid.clone());
-                            let _ = ws_stream.send(WsMessage::Text(bmsg.into())).await;
+        if disconnected {
+            ws_alive = false;
+            if is_authenticated {
+                break;
+            }
+            if let Some(port) = cdp_port {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    if let Some(new_ws) = try_reattach_local_cdp_page(
+                        port,
+                        target_url_hint,
+                        remaining.min(Duration::from_secs(8)),
+                    )
+                    .await
+                    {
+                        if let Ok(new_stream) =
+                            connect_and_enable_cdp_page(&new_ws, &mut next_id).await
+                        {
+                            ws_stream = new_stream;
+                            active_ws_url = new_ws;
+                            ws_alive = true;
+                            pending_eval_id = None;
+                            pending_body_cmds.clear();
+                            last_probe_at = Instant::now() - Duration::from_secs(5);
+                            tracing::info!(
+                                port,
+                                ws = %active_ws_url,
+                                "Re-attached OWA CDP after Edge/Chromium page target close or swap"
+                            );
+                            continue;
                         }
                     }
                 }
             }
-            Ok(Some(Ok(WsMessage::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
-                if wait_for_human_login && !is_authenticated {
-                    return Err(AppError::BadRequest(
-                        "Browser window was closed before OWA sign-in completed.".to_string(),
-                    ));
-                }
-                break;
+
+            if wait_for_human_login && !is_authenticated {
+                return Err(AppError::BadRequest(
+                    "Browser window was closed before OWA sign-in completed. If Microsoft Edge switched to an existing profile window, sign in inside the Axiom browser window or close other Edge windows and try again.".to_string(),
+                ));
             }
-            Ok(Some(Ok(_))) => {}
-            Err(_) => {}
+            break;
         }
 
         if let Some(until) = settle_until {
@@ -1007,10 +1304,25 @@ async fn run_cdp_interactive_or_probe(
         ));
     }
 
+    // If the target closed right after auth confirmation, re-attach once so cookies and
+    // in-page message fetch can still complete cleanly.
+    if !ws_alive && is_authenticated {
+        if let Some(port) = cdp_port {
+            if let Some(new_ws) =
+                try_reattach_local_cdp_page(port, target_url_hint, Duration::from_secs(3)).await
+            {
+                if let Ok(new_stream) = connect_and_enable_cdp_page(&new_ws, &mut next_id).await {
+                    ws_stream = new_stream;
+                    ws_alive = true;
+                }
+            }
+        }
+    }
+
     // Grab cookies via Network.getAllCookies
     let mut cookie_pairs: Vec<String> = Vec::new();
-    let (cid, cmsg) = alloc_cmd("Network.getAllCookies", json!({}));
-    if ws_stream.send(WsMessage::Text(cmsg.into())).await.is_ok() {
+    let (cid, cmsg) = alloc_cdp_cmd(&mut next_id, "Network.getAllCookies", json!({}));
+    if ws_alive && ws_stream.send(WsMessage::Text(cmsg.into())).await.is_ok() {
         let cookie_deadline = Instant::now() + Duration::from_millis(1200);
         while Instant::now() < cookie_deadline {
             match tokio::time::timeout(Duration::from_millis(300), ws_stream.next()).await {
@@ -1047,7 +1359,7 @@ async fn run_cdp_interactive_or_probe(
     }
 
     // In-page authenticated fetch for OWA messages when syncing real OWA accounts
-    if fetch_messages_in_page && is_authenticated && current_href.starts_with("http") {
+    if ws_alive && fetch_messages_in_page && is_authenticated && current_href.starts_with("http") {
         let auth_bearer = captured_headers
             .get("authorization")
             .cloned()
@@ -1057,7 +1369,8 @@ async fn run_cdp_interactive_or_probe(
             .cloned()
             .unwrap_or_default();
         let in_page_fetch_js = build_in_page_owa_fetch_script(&auth_bearer, &canary_hdr);
-        let (fid, fmsg) = alloc_cmd(
+        let (fid, fmsg) = alloc_cdp_cmd(
+            &mut next_id,
             "Runtime.evaluate",
             json!({
                 "expression": in_page_fetch_js,
@@ -1470,25 +1783,25 @@ impl OwaCdpConnector {
             }
         }
 
+        let target_url = owa_opt.unwrap_or_else(|| "https://outlook.office.com/mail/".to_string());
+
         if let Some(ws) = ws_opt {
             self.ctx.ssrf.validate_ws_url(&ws, &env_owa_urls()).await?;
             return Ok(ResolvedCdpEndpoint::DirectWs(ws));
         }
         if let Some(http) = http_opt {
-            let ws = discover_cdp_ws_from_http(&self.ctx.ssrf, &http).await?;
+            let ws = discover_cdp_ws_from_http(&self.ctx.ssrf, &http, &target_url).await?;
             return Ok(ResolvedCdpEndpoint::DirectWs(ws));
         }
 
-        let target_url = owa_opt.unwrap_or_else(|| "https://outlook.office.com/mail/".to_string());
         validate_owa_url(&self.ctx.ssrf, &target_url).await?;
 
-        // Check if existing child process has exited
+        // Check if existing launcher child process has exited (do NOT drop cdp_port yet —
+        // Windows Edge can hand off to a child browser process while keeping DevTools alive).
         if let Some(ref mut child) = session.child {
             match child.try_wait() {
                 Ok(Some(_)) | Err(_) => {
                     session.child = None;
-                    session.cdp_port = None;
-                    session.cdp_ws_url = None;
                 }
                 Ok(None) => {}
             }
@@ -1496,7 +1809,7 @@ impl OwaCdpConnector {
 
         // If user asked for a VISIBLE browser window (!want_headless) while a headless instance is running,
         // shut down the headless instance first so the visible login window can open on the profile.
-        if !want_headless && session.is_headless && session.child.is_some() {
+        if !want_headless && session.is_headless && (session.child.is_some() || session.cdp_port.is_some()) {
             session.terminate_browser().await;
         }
 
@@ -1505,7 +1818,7 @@ impl OwaCdpConnector {
             if let Some(browser_ws) = is_local_cdp_port_alive(port).await {
                 session.cdp_ws_url = Some(browser_ws);
                 let page_ws = resolve_local_page_ws_url(port, &target_url).await?;
-                return Ok(ResolvedCdpEndpoint::LocalBrowser { page_ws });
+                return Ok(ResolvedCdpEndpoint::LocalBrowser { port, page_ws });
             } else {
                 session.terminate_browser().await;
             }
@@ -1528,7 +1841,7 @@ impl OwaCdpConnector {
             AppError::Internal(format!("Failed creating browser profile dir: {e}"))
         })?;
 
-        // Crucial: remove any stale DevToolsActivePort & orphaned profile locks BEFORE spawning Chrome!
+        // Crucial: remove any stale DevToolsActivePort & orphaned profile locks BEFORE spawning Chrome/Edge!
         let port_file = abs_profile_dir.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&port_file);
         clean_stale_profile_locks(&abs_profile_dir).await;
@@ -1538,8 +1851,13 @@ impl OwaCdpConnector {
         cmd.arg("--remote-debugging-port=0")
             .arg("--remote-allow-origins=*")
             .arg(format!("--user-data-dir={}", abs_profile_dir.display()))
+            .arg("--profile-directory=Default")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
+            .arg("--disable-background-mode")
+            .arg("--no-service-autorun")
+            .arg("--disable-sync")
+            .arg("--disable-features=msEdgeFRE,msImplicitSignIn,AutomaticProfileSwitching,StartupBoost,Sidebar,msEdgeAccountConsistency")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -1579,6 +1897,14 @@ impl OwaCdpConnector {
         session.child = Some(child);
         session.is_headless = want_headless;
 
+        let read_port_file = |pf: &Path| -> Option<(u16, String)> {
+            let content = std::fs::read_to_string(pf).ok()?;
+            let mut lines = content.lines();
+            let (port_str, path_str) = (lines.next()?, lines.next()?);
+            let port = port_str.trim().parse::<u16>().ok()?;
+            Some((port, format!("ws://127.0.0.1:{port}{}", path_str.trim())))
+        };
+
         let mut discovered: Option<(u16, String)> = None;
         let spawn_deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < spawn_deadline {
@@ -1587,20 +1913,25 @@ impl OwaCdpConnector {
                 break;
             }
             if port_file.exists() {
-                if let Ok(content) = std::fs::read_to_string(&port_file) {
-                    let mut lines = content.lines();
-                    if let (Some(port_str), Some(path_str)) = (lines.next(), lines.next()) {
-                        if let Ok(port) = port_str.trim().parse::<u16>() {
-                            let ws = format!("ws://127.0.0.1:{port}{}", path_str.trim());
-                            discovered = Some((port, ws));
-                            break;
-                        }
-                    }
+                if let Some(pair) = read_port_file(&port_file) {
+                    discovered = Some(pair);
+                    break;
                 }
             }
             if let Some(ref mut c) = session.child {
                 if let Ok(Some(status)) = c.try_wait() {
                     session.child = None;
+                    // On Windows, msedge.exe can occasionally spawn its broker and exit 0 right as
+                    // DevToolsActivePort is flushed; re-check briefly before declaring early exit.
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    if let Ok(pair) = ws_rx.try_recv() {
+                        discovered = Some(pair);
+                        break;
+                    }
+                    if let Some(pair) = read_port_file(&port_file) {
+                        discovered = Some(pair);
+                        break;
+                    }
                     return Err(AppError::BadRequest(format!(
                         "Browser exited early ({status}) before starting DevTools. Close any other window sharing this profile or check display permissions."
                     )));
@@ -1633,7 +1964,7 @@ impl OwaCdpConnector {
         session.cdp_ws_url = Some(live_browser_ws);
 
         let page_ws = resolve_local_page_ws_url(port, &target_url).await?;
-        Ok(ResolvedCdpEndpoint::LocalBrowser { page_ws })
+        Ok(ResolvedCdpEndpoint::LocalBrowser { port, page_ws })
     }
 
     pub async fn interactive_login(&self, req: &OwaLoginRequest) -> AppResult<OwaLoginResponse> {
@@ -1664,6 +1995,7 @@ impl OwaCdpConnector {
 
             let cap_res = run_cdp_interactive_or_probe(
                 endpoint.ws_url(),
+                endpoint.cdp_port(),
                 owa_opt.as_deref(),
                 wait_human,
                 max_wait,
@@ -2118,6 +2450,7 @@ impl EmailConnector for OwaCdpConnector {
         let (_, _, owa_opt, _) = self.resolve_cdp_endpoints(None);
         let _ = run_cdp_interactive_or_probe(
             endpoint.ws_url(),
+            endpoint.cdp_port(),
             owa_opt.as_deref(),
             false,
             Duration::from_secs(12),
@@ -2198,6 +2531,7 @@ impl EmailConnector for OwaCdpConnector {
             let (_, _, owa_opt, _) = self.resolve_cdp_endpoints(None);
             let res = run_cdp_interactive_or_probe(
                 endpoint.ws_url(),
+                endpoint.cdp_port(),
                 owa_opt.as_deref(),
                 false,
                 if endpoint.is_direct_mock() {
@@ -3000,4 +3334,479 @@ fn extract_owa_received_at(
     let fallback = (batch_anchor - ChronoDuration::milliseconds(idx as i64))
         .to_rfc3339_opts(SecondsFormat::Millis, true);
     (fallback, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn init_test_tls() {
+        #[cfg(not(windows))]
+        #[allow(deprecated)]
+        {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+    }
+
+    #[test]
+    fn select_best_page_ws_skips_edge_internal_targets_and_prioritizes_owa() {
+        let edge_only = vec![
+            json!({ "type": "page", "url": "edge://welcome/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/1" }),
+            json!({ "type": "page", "url": "edge://sidebar-app/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/2" }),
+            json!({ "type": "page", "url": "chrome-untrusted://edge-hub/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/3" }),
+            json!({ "type": "page", "url": "extension://abc/bg.html", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/4" }),
+        ];
+        assert_eq!(
+            select_best_page_ws_from_targets(&edge_only, "https://outlook.office.com/mail/", true),
+            None,
+            "internal edge://, chrome-untrusted://, and extension:// targets must never be selected"
+        );
+
+        let mixed = vec![
+            json!({ "type": "page", "url": "edge://welcome/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/fre" }),
+            json!({ "type": "page", "url": "about:blank", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/blank" }),
+            json!({ "type": "page", "url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/sso" }),
+            json!({ "type": "page", "url": "https://outlook.cloud.microsoft/mail/0/inbox", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/owa" }),
+        ];
+        assert_eq!(
+            select_best_page_ws_from_targets(&mixed, "https://outlook.office.com/mail/", false)
+                .as_deref(),
+            Some("ws://127.0.0.1:9222/devtools/page/owa")
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_local_page_ws_skips_edge_internal_targets_during_cold_start() {
+        init_test_tls();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+
+        let app = Router::new().route(
+            "/json/list",
+            get(move || {
+                let hits_c = hits_c.clone();
+                async move {
+                    let n = hits_c.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        // Exact Windows Microsoft Edge cold-start behavior: internal edge:// targets
+                        // appear before the outlook.office.com tab commits.
+                        Json(json!([
+                            {
+                                "id": "edge-fre",
+                                "type": "page",
+                                "url": "edge://welcome/",
+                                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/edge-fre")
+                            },
+                            {
+                                "id": "edge-sidebar",
+                                "type": "page",
+                                "url": "chrome-untrusted://edge-hub-apps/",
+                                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/edge-sidebar")
+                            }
+                        ]))
+                    } else {
+                        Json(json!([
+                            {
+                                "id": "edge-fre",
+                                "type": "page",
+                                "url": "edge://welcome/",
+                                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/edge-fre")
+                            },
+                            {
+                                "id": "owa-1",
+                                "type": "page",
+                                "url": "https://outlook.office.com/mail/",
+                                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/owa-1")
+                            }
+                        ]))
+                    }
+                }
+            }),
+        );
+
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws = resolve_local_page_ws_url(port, "https://outlook.office.com/mail/")
+            .await
+            .unwrap();
+        srv.abort();
+
+        assert_eq!(
+            ws,
+            format!("ws://127.0.0.1:{port}/devtools/page/owa-1"),
+            "must skip edge:// and chrome-untrusted:// targets and wait for the real OWA page"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_login_survives_edge_coop_target_close_and_reattaches() {
+        init_test_tls();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stage = Arc::new(AtomicUsize::new(0));
+        let stage_list = stage.clone();
+        let stage_t1 = stage.clone();
+
+        let app = Router::new()
+            .route(
+                "/json/version",
+                get(move || async move {
+                    Json(json!({
+                        "Browser": "Edg/144.0.0.0",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/1")
+                    }))
+                }),
+            )
+            .route(
+                "/json/list",
+                get(move || {
+                    let stage_list = stage_list.clone();
+                    async move {
+                        if stage_list.load(Ordering::SeqCst) == 0 {
+                            Json(json!([{
+                                "id": "t1",
+                                "type": "page",
+                                "url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+                                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t1")
+                            }]))
+                        } else {
+                            Json(json!([{
+                                "id": "t2",
+                                "type": "page",
+                                "url": "https://outlook.office.com/mail/0/inbox",
+                                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t2")
+                            }]))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/devtools/page/t1",
+                get(move |ws: WebSocketUpgrade| {
+                    let stage_t1 = stage_t1.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            while let Some(Ok(AxumWsMsg::Text(txt))) = socket.recv().await {
+                                let req: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                                let id = req["id"].as_u64().unwrap_or(0);
+                                let method = req["method"].as_str().unwrap_or("");
+                                if method == "Runtime.evaluate" {
+                                    let probe = json!({
+                                        "href": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+                                        "host": "login.microsoftonline.com",
+                                        "title": "Sign in to your account",
+                                        "isLogin": true,
+                                        "hasMailboxDom": false,
+                                        "canary": ""
+                                    })
+                                    .to_string();
+                                    let _ = socket
+                                        .send(AxumWsMsg::Text(
+                                            json!({
+                                                "id": id,
+                                                "result": { "result": { "value": probe } }
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ))
+                                        .await;
+                                    // Simulate Edge COOP / SSO target swap: t1 closes while t2 opens OWA inbox!
+                                    stage_t1.store(1, Ordering::SeqCst);
+                                    let _ = socket.close().await;
+                                    break;
+                                } else {
+                                    let _ = socket
+                                        .send(AxumWsMsg::Text(
+                                            json!({ "id": id, "result": {} }).to_string().into(),
+                                        ))
+                                        .await;
+                                }
+                            }
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/devtools/page/t2",
+                get(move |ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        while let Some(Ok(AxumWsMsg::Text(txt))) = socket.recv().await {
+                            let req: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                            let id = req["id"].as_u64().unwrap_or(0);
+                            let method = req["method"].as_str().unwrap_or("");
+                            if method == "Runtime.evaluate" {
+                                let probe = json!({
+                                    "href": "https://outlook.office.com/mail/0/inbox",
+                                    "host": "outlook.office.com",
+                                    "title": "Mail - User - Outlook",
+                                    "isLogin": false,
+                                    "hasMailboxDom": true,
+                                    "canary": "edge-canary-123"
+                                })
+                                .to_string();
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({
+                                            "id": id,
+                                            "result": { "result": { "value": probe } }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            } else if method == "Network.getAllCookies" {
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({
+                                            "id": id,
+                                            "result": {
+                                                "cookies": [
+                                                    { "name": "X-OWA-CANARY", "value": "edge-canary-123" }
+                                                ]
+                                            }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            } else {
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({ "id": id, "result": {} }).to_string().into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    })
+                }),
+            );
+
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws_t1 = format!("ws://127.0.0.1:{port}/devtools/page/t1");
+        let res = run_cdp_interactive_or_probe(
+            &ws_t1,
+            Some(port),
+            Some("https://outlook.office.com/mail/"),
+            true,
+            Duration::from_secs(10),
+            false,
+        )
+        .await;
+        srv.abort();
+
+        let cap = res.expect("must re-attach to t2 after Edge target swap instead of failing with browser closed");
+        assert!(cap.is_authenticated);
+        assert_eq!(cap.owa_origin.as_deref(), Some("https://outlook.office.com"));
+        assert_eq!(
+            cap.headers.get("x-owa-canary").map(String::as_str),
+            Some("edge-canary-123")
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_login_switches_to_new_owa_tab_even_when_old_tab_stays_open() {
+        init_test_tls();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let app = Router::new()
+            .route(
+                "/json/list",
+                get(move || async move {
+                    Json(json!([
+                        {
+                            "id": "t1",
+                            "type": "page",
+                            "url": "about:blank",
+                            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t1")
+                        },
+                        {
+                            "id": "t2",
+                            "type": "page",
+                            "url": "https://outlook.office.com/mail/0/inbox",
+                            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t2")
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/devtools/page/t1",
+                get(move |ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        while let Some(Ok(AxumWsMsg::Text(txt))) = socket.recv().await {
+                            let req: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                            let id = req["id"].as_u64().unwrap_or(0);
+                            let method = req["method"].as_str().unwrap_or("");
+                            if method == "Runtime.evaluate" {
+                                let probe = json!({
+                                    "href": "about:blank",
+                                    "host": "",
+                                    "title": "",
+                                    "isLogin": false,
+                                    "hasMailboxDom": false,
+                                    "canary": ""
+                                })
+                                .to_string();
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({
+                                            "id": id,
+                                            "result": { "result": { "value": probe } }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            } else {
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({ "id": id, "result": {} }).to_string().into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    })
+                }),
+            )
+            .route(
+                "/devtools/page/t2",
+                get(move |ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        while let Some(Ok(AxumWsMsg::Text(txt))) = socket.recv().await {
+                            let req: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                            let id = req["id"].as_u64().unwrap_or(0);
+                            let method = req["method"].as_str().unwrap_or("");
+                            if method == "Runtime.evaluate" {
+                                let probe = json!({
+                                    "href": "https://outlook.office.com/mail/0/inbox",
+                                    "host": "outlook.office.com",
+                                    "title": "Mail - Outlook",
+                                    "isLogin": false,
+                                    "hasMailboxDom": true,
+                                    "canary": "tab2-canary"
+                                })
+                                .to_string();
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({
+                                            "id": id,
+                                            "result": { "result": { "value": probe } }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            } else if method == "Network.getAllCookies" {
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({
+                                            "id": id,
+                                            "result": {
+                                                "cookies": [{ "name": "X-OWA-CANARY", "value": "tab2-canary" }]
+                                            }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            } else {
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({ "id": id, "result": {} }).to_string().into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    })
+                }),
+            );
+
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws_t1 = format!("ws://127.0.0.1:{port}/devtools/page/t1");
+        let res = run_cdp_interactive_or_probe(
+            &ws_t1,
+            Some(port),
+            Some("https://outlook.office.com/mail/"),
+            true,
+            Duration::from_secs(10),
+            false,
+        )
+        .await;
+        srv.abort();
+
+        let cap = res.expect("must switch to authenticated OWA tab t2 even if t1 stays open on about:blank");
+        assert!(cap.is_authenticated);
+        assert_eq!(cap.headers.get("x-owa-canary").map(String::as_str), Some("tab2-canary"));
+    }
+
+    #[tokio::test]
+    async fn interactive_login_errors_promptly_when_browser_actually_closes() {
+        init_test_tls();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let shutdown_tx = Arc::new(std::sync::Mutex::new(Some(shutdown_tx)));
+
+        let app = Router::new().route(
+            "/devtools/page/t1",
+            get(move |ws: WebSocketUpgrade| {
+                let shutdown_tx = shutdown_tx.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let _ = socket.close().await;
+                        if let Some(tx) = shutdown_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    })
+                }
+            }),
+        );
+
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let started = Instant::now();
+        let ws_t1 = format!("ws://127.0.0.1:{port}/devtools/page/t1");
+        let err = run_cdp_interactive_or_probe(
+            &ws_t1,
+            Some(port),
+            Some("https://outlook.office.com/mail/"),
+            true,
+            Duration::from_secs(30),
+            false,
+        )
+        .await
+        .err()
+        .expect("must error when browser genuinely exits");
+        srv.abort();
+
+        assert!(
+            err.to_string().contains("Browser window was closed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "should fail promptly after browser closes, took {:?}",
+            started.elapsed()
+        );
+    }
 }
