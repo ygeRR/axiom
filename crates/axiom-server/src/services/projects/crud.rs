@@ -1330,6 +1330,11 @@ impl ProjectService {
                 )?;
 
                 tx.execute(
+                    "DELETE FROM project_discovery_evaluated WHERE user_id = ?1 AND email_id = ?2",
+                    params![uid, email_id],
+                )?;
+
+                tx.execute(
                     "UPDATE projects SET last_activity_at = ?1, updated_at = ?1
                      WHERE id = ?2 AND user_id = ?3",
                     params![ts, pid, uid],

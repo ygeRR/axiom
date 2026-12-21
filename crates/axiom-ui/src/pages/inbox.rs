@@ -21,7 +21,9 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 const SPLIT_WIDTH_STORAGE_KEY: &str = "axiom_inbox_split_width";
-const PAGE_LIMIT: usize = 25;
+const PAGE_LIMIT_STORAGE_KEY: &str = "axiom_inbox_page_limit";
+const DEFAULT_PAGE_LIMIT: usize = 25;
+const PAGE_LIMIT_OPTIONS: &[usize] = &[25, 50, 100, 200];
 
 fn scroll_inbox_list_to_top() {
     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
@@ -78,6 +80,13 @@ pub fn InboxPage() -> impl IntoView {
     let total_items = RwSignal::new(0i64);
     let oldest_email_at = RwSignal::new(Option::<String>::None);
     let current_page = RwSignal::new(0usize);
+    let saved_page_limit = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|ls| ls.get_item(PAGE_LIMIT_STORAGE_KEY).ok().flatten())
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| PAGE_LIMIT_OPTIONS.contains(n))
+        .unwrap_or(DEFAULT_PAGE_LIMIT);
+    let page_limit = RwSignal::new(saved_page_limit);
 
     let filter_account = RwSignal::new(String::new());
     let sort_mode = RwSignal::new("newest".to_string());
@@ -158,16 +167,17 @@ pub fn InboxPage() -> impl IntoView {
         let mode = list_mode.get();
         let tab = active_tab.get();
         let page = current_page.get();
+        let limit = page_limit.get();
         let aid = filter_account.get();
         let sort = sort_mode.get();
         let q = search_applied.get();
-        let offset = page * PAGE_LIMIT;
+        let offset = page * limit;
         let my_gen = list_gen.get_untracked().wrapping_add(1);
         list_gen.set(my_gen);
 
         loading.set(true);
         spawn_local(async move {
-            let mut qs = format!("limit={PAGE_LIMIT}&offset={offset}&sort={sort}");
+            let mut qs = format!("limit={limit}&offset={offset}&sort={sort}");
             if !aid.is_empty() {
                 qs.push_str(&format!("&accountId={}", js_sys::encode_uri_component(&aid)));
             }
@@ -1461,36 +1471,76 @@ pub fn InboxPage() -> impl IntoView {
 
                         // Pagination Footer
                         <div class="inbox-pagination">
-                            <button
-                                type="button"
-                                class="btn btn-ghost text-xs"
-                                disabled=move || { current_page.get() == 0 }
-                                on:click=move |_| {
-                                    current_page.update(|p| *p = p.saturating_sub(1));
-                                    scroll_inbox_list_to_top();
-                                }
-                            >
-                                {tr!(i18n, "inbox.prev")}
-                            </button>
-                            <span class="text-xs text-muted">
-                                {move || {
-                                    let pages = (total_items.get().max(1) as usize).div_ceil(PAGE_LIMIT);
-                                    format!("{} {} {} {}", i18n.t("inbox.page"), current_page.get() + 1, i18n.t("inbox.of"), pages.max(1))
-                                }}
-                            </span>
-                            <button
-                                type="button"
-                                class="btn btn-ghost text-xs"
-                                disabled=move || {
-                                    ((current_page.get() + 1) * PAGE_LIMIT) as i64 >= total_items.get()
-                                }
-                                on:click=move |_| {
-                                    current_page.update(|p| *p += 1);
-                                    scroll_inbox_list_to_top();
-                                }
-                            >
-                                {tr!(i18n, "common.next")}
-                            </button>
+                            <div class="flex items-center gap-1" title=move || i18n.t("inbox.perPageLabel")>
+                                <CustomSelect
+                                    compact=true
+                                    inline_auto=true
+                                    options=Signal::derive(move || {
+                                        PAGE_LIMIT_OPTIONS
+                                            .iter()
+                                            .map(|n| {
+                                                let s = n.to_string();
+                                                SelectOption::new(
+                                                    s.clone(),
+                                                    i18n.tf("inbox.perPageOption", &[("count", &s)]),
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                    value=Signal::derive(move || page_limit.get().to_string())
+                                    on_change=Callback::new(move |val: String| {
+                                        if let Ok(parsed) = val.parse::<usize>() {
+                                            if PAGE_LIMIT_OPTIONS.contains(&parsed) {
+                                                page_limit.set(parsed);
+                                                current_page.set(0);
+                                                if let Some(ls) = web_sys::window()
+                                                    .and_then(|w| w.local_storage().ok().flatten())
+                                                {
+                                                    let _ = ls.set_item(
+                                                        PAGE_LIMIT_STORAGE_KEY,
+                                                        &parsed.to_string(),
+                                                    );
+                                                }
+                                                scroll_inbox_list_to_top();
+                                            }
+                                        }
+                                    })
+                                />
+                            </div>
+                            <div class="flex items-center gap-1">
+                                <button
+                                    type="button"
+                                    class="btn btn-ghost text-xs"
+                                    disabled=move || { current_page.get() == 0 }
+                                    on:click=move |_| {
+                                        current_page.update(|p| *p = p.saturating_sub(1));
+                                        scroll_inbox_list_to_top();
+                                    }
+                                >
+                                    {tr!(i18n, "inbox.prev")}
+                                </button>
+                                <span class="text-xs text-muted">
+                                    {move || {
+                                        let limit = page_limit.get().max(1);
+                                        let pages = (total_items.get().max(1) as usize).div_ceil(limit);
+                                        format!("{} {} {} {}", i18n.t("inbox.page"), current_page.get() + 1, i18n.t("inbox.of"), pages.max(1))
+                                    }}
+                                </span>
+                                <button
+                                    type="button"
+                                    class="btn btn-ghost text-xs"
+                                    disabled=move || {
+                                        let limit = page_limit.get().max(1);
+                                        ((current_page.get() + 1) * limit) as i64 >= total_items.get()
+                                    }
+                                    on:click=move |_| {
+                                        current_page.update(|p| *p += 1);
+                                        scroll_inbox_list_to_top();
+                                    }
+                                >
+                                    {tr!(i18n, "common.next")}
+                                </button>
+                            </div>
                         </div>
                     </div>
                 </Show>

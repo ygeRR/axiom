@@ -8,12 +8,12 @@ use axum::{Json, Router};
 use axiom_shared::projects::{
     ApplyProposalRequest, BulkApproveResponse, BulkApproveReviewRequest, CompleteSubtaskRequest,
     CreateMemoryFactRequest, CreateProjectRequest, CreateSkillRequest, CreateSubtaskRequest,
-    DiscoverProjectsRequest, DiscoveryStatusDto, ExecuteProposalRequest, ManualLinkEmailRequest,
-    MergeProjectRequest, MergeSubtaskRequest, ProjectDetailDto, ProjectLinkedEmailDto,
-    ProjectMemoryFactDto, ProjectProposalDto, ProjectReviewQueueDto, ProjectSkillDto,
-    ProjectStakeholderDto, ProjectSubtaskDto, ProjectSummaryDto, ReviewDecisionRequest,
-    ReviewLinkRequest, ReviewSkillRequest, UpdateMemoryFactRequest, UpdateProjectRequest,
-    UpdateSkillRequest, UpdateSubtaskRequest, UpsertStakeholderRequest,
+    DiscoverProjectsRequest, DiscoveryPreviewDto, DiscoveryStatusDto, ExecuteProposalRequest,
+    ManualLinkEmailRequest, MergeProjectRequest, MergeSubtaskRequest, ProjectDetailDto,
+    ProjectLinkedEmailDto, ProjectMemoryFactDto, ProjectProposalDto, ProjectReviewQueueDto,
+    ProjectSkillDto, ProjectStakeholderDto, ProjectSubtaskDto, ProjectSummaryDto,
+    ReviewDecisionRequest, ReviewLinkRequest, ReviewSkillRequest, UpdateMemoryFactRequest,
+    UpdateProjectRequest, UpdateSkillRequest, UpdateSubtaskRequest, UpsertStakeholderRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,6 +22,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_projects).post(create_project))
         .route("/discover", post(discover_projects))
+        .route("/discover/preview", get(get_discovery_preview))
         .route("/discover/status", get(get_discovery_status))
         .route("/review-queue", get(get_review_queue))
         .route(
@@ -77,6 +78,19 @@ pub fn router() -> Router<AppState> {
 struct ListProjectsQuery {
     #[serde(default, alias = "include_archived")]
     include_archived: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveryPreviewQuery {
+    #[serde(default)]
+    days: Option<u32>,
+    #[serde(default, alias = "all_mail")]
+    all_mail: Option<bool>,
+    #[serde(default, alias = "include_previously_skipped")]
+    include_previously_skipped: Option<bool>,
+    #[serde(default, alias = "account_id")]
+    account_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -159,6 +173,24 @@ async fn discover_projects(
         )
         .await;
     Ok((StatusCode::ACCEPTED, Json(status)))
+}
+
+async fn get_discovery_preview(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<DiscoveryPreviewQuery>,
+) -> AppResult<Json<DiscoveryPreviewDto>> {
+    let preview = state
+        .projects
+        .get_discovery_preview(
+            &user.id,
+            q.days,
+            q.all_mail.unwrap_or(false),
+            q.include_previously_skipped.unwrap_or(false),
+            q.account_id.as_deref(),
+        )
+        .await?;
+    Ok(Json(preview))
 }
 
 async fn get_discovery_status(

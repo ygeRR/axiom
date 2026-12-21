@@ -45,6 +45,7 @@ fn test_migrations_001_to_005_idempotency_and_pragmas() {
             (7, "007_personal_assistant".to_string()),
             (8, "008_calendar_events".to_string()),
             (9, "009_projects_and_skills".to_string()),
+            (10, "010_project_discovery_state".to_string()),
         ]
     );
 
@@ -66,7 +67,7 @@ fn test_migrations_001_to_005_idempotency_and_pragmas() {
     let mig_count: i64 = conn2
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(mig_count, 9);
+    assert_eq!(mig_count, 10);
 
     let username: String = conn2
         .query_row("SELECT username FROM users WHERE id = 'u1'", [], |r| r.get(0))
@@ -258,6 +259,12 @@ fn test_fk_cascade_delete_integrity_full_graph() {
              VALUES (?1, ?2, ?3, ?4, ?5, 'Team Sync', ?6, 'confirmed', ?6, ?6)",
             params![format!("cal_{suffix}"), uid, acc_id, email_id, format!("ics_{suffix}@example.com"), ts],
         ).unwrap();
+
+        conn.execute(
+            "INSERT INTO project_discovery_evaluated (user_id, email_id, evaluated_at)
+             VALUES (?1, ?2, ?3)",
+            params![uid, email_id, ts],
+        ).unwrap();
     }
 
     // Test 1: Delete User A's email_account
@@ -273,6 +280,7 @@ fn test_fk_cascade_delete_integrity_full_graph() {
         "rag_chunks",
         "filter_rules",
         "calendar_events",
+        "project_discovery_evaluated",
     ] {
         let cnt: i64 = conn
             .query_row(
@@ -331,6 +339,7 @@ fn test_fk_cascade_delete_integrity_full_graph() {
         "background_jobs",
         "daily_plans",
         "calendar_events",
+        "project_discovery_evaluated",
     ] {
         let cnt: i64 = conn
             .query_row(

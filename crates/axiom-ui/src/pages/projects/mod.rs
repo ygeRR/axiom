@@ -7,9 +7,9 @@ use crate::context::{use_auth, use_ws};
 use crate::i18n::{use_i18n, I18nContext};
 use crate::icons::{Icon, IconKind};
 use axiom_shared::projects::{
-    CreateProjectRequest, DiscoverProjectsRequest, DiscoveryStatusDto, LinkSource, MemoryFactType,
-    ProjectLinkedEmailDto, ProjectReviewQueueDto, ProjectStatus, ProjectSummaryDto, ReviewStatus,
-    SubtaskKind, SubtaskStatus,
+    CreateProjectRequest, DiscoverProjectsRequest, DiscoveryPreviewDto, DiscoveryStatusDto,
+    LinkSource, MemoryFactType, ProjectLinkedEmailDto, ProjectReviewQueueDto, ProjectStatus,
+    ProjectSummaryDto, ReviewStatus, SubtaskKind, SubtaskStatus,
 };
 use axiom_shared::{Priority, UserSettingsDto};
 use detail::ProjectDetailPanel;
@@ -417,7 +417,11 @@ pub fn ProjectsPage() -> impl IntoView {
 
     let discovery_status = RwSignal::new(DiscoveryStatusDto::default());
     let discover_modal_open = RwSignal::new(false);
-    let discover_days = RwSignal::new(60u32);
+    let discover_days = RwSignal::new(Some(60u32));
+    let discover_include_skipped = RwSignal::new(false);
+    let discovery_preview = RwSignal::new(Option::<DiscoveryPreviewDto>::None);
+    let preview_loading = RwSignal::new(false);
+    let preview_gen = RwSignal::new(0u64);
     let discover_starting = RwSignal::new(false);
 
     let new_modal_open = RwSignal::new(false);
@@ -599,18 +603,72 @@ pub fn ProjectsPage() -> impl IntoView {
         });
     };
 
+    // Refresh live Discovery email coverage preview whenever modal opens, window/toggle changes, or projects reload
+    Effect::new(move |_| {
+        let open = discover_modal_open.get();
+        let days = discover_days.get();
+        let include_skipped = discover_include_skipped.get();
+        let _seq = reload_seq.get();
+        if !open {
+            return;
+        }
+        let my_gen = preview_gen.get_untracked().wrapping_add(1);
+        preview_gen.set(my_gen);
+        preview_loading.set(true);
+        spawn_local(async move {
+            let url = match days {
+                Some(d) => format!(
+                    "/projects/discover/preview?days={d}&allMail=false&includePreviouslySkipped={include_skipped}"
+                ),
+                None => format!(
+                    "/projects/discover/preview?allMail=true&includePreviouslySkipped={include_skipped}"
+                ),
+            };
+            match api_get::<DiscoveryPreviewDto>(&url).await {
+                Ok(prev) => {
+                    if preview_gen.try_get_untracked() == Some(my_gen)
+                        && discovery_preview.try_get_untracked().is_some()
+                    {
+                        discovery_preview.set(Some(prev));
+                    }
+                }
+                Err(e) => {
+                    if preview_gen.try_get_untracked() == Some(my_gen)
+                        && error_msg.try_get_untracked().is_some()
+                    {
+                        error_msg.set(Some(e));
+                    }
+                }
+            }
+            if preview_gen.try_get_untracked() == Some(my_gen)
+                && preview_loading.try_get_untracked().is_some()
+            {
+                preview_loading.set(false);
+            }
+        });
+    });
+
     let start_discovery = move |_| {
         if !auth.can_write() || discover_starting.get() || discovery_status.get().running {
             return;
         }
+        if discovery_preview
+            .get_untracked()
+            .is_some_and(|p| p.eligible_emails == 0)
+        {
+            return;
+        }
         let days = discover_days.get_untracked();
+        let include_skipped = discover_include_skipped.get_untracked();
         discover_starting.set(true);
         error_msg.set(None);
         banner_msg.set(None);
         spawn_local(async move {
             let req = DiscoverProjectsRequest {
-                days: Some(days),
-                max_threads: Some(80),
+                days,
+                all_mail: days.is_none(),
+                include_previously_skipped: include_skipped,
+                max_threads: None,
                 account_id: None,
             };
             match api_post_json::<DiscoveryStatusDto, _>("/projects/discover", &req).await {
@@ -783,7 +841,10 @@ pub fn ProjectsPage() -> impl IntoView {
                         <button
                             type="button"
                             class="btn btn-secondary btn-sm rounded-full"
-                            on:click=move |_| discover_modal_open.set(true)
+                            on:click=move |_| {
+                                discover_include_skipped.set(false);
+                                discover_modal_open.set(true);
+                            }
                         >
                             <Icon
                                 kind=IconKind::Sparkles
@@ -831,8 +892,13 @@ pub fn ProjectsPage() -> impl IntoView {
             <Show when=move || discovery_status.get().running>
                 {move || {
                     let st = discovery_status.get();
-                    let pct = (st.processed_threads * 100)
-                        .checked_div(st.total_threads)
+                    let (done_cnt, total_cnt) = if st.total_emails > 0 {
+                        (st.processed_emails, st.total_emails)
+                    } else {
+                        (st.processed_threads, st.total_threads)
+                    };
+                    let pct = (done_cnt * 100)
+                        .checked_div(total_cnt)
                         .unwrap_or(0)
                         .min(100);
                     view! {
@@ -846,9 +912,9 @@ pub fn ProjectsPage() -> impl IntoView {
                                     {tr!(i18n, "projects.discoveryRunningTitle")}
                                 </span>
                                 <span class="text-muted">
-                                    {i18n.tf("projects.discoveryProgressCounts", &[
-                                        ("processed", &st.processed_threads.to_string()),
-                                        ("total", &st.total_threads.to_string()),
+                                    {i18n.tf("projects.discoveryProgressEmails", &[
+                                        ("processed", &st.processed_emails.to_string()),
+                                        ("total", &st.total_emails.to_string()),
                                         ("projects", &st.discovered_projects.to_string()),
                                         ("subtasks", &st.discovered_subtasks.to_string()),
                                     ])}
@@ -894,7 +960,10 @@ pub fn ProjectsPage() -> impl IntoView {
                             <button
                                 type="button"
                                 class="btn btn-secondary btn-sm rounded-full"
-                                on:click=move |_| discover_modal_open.set(true)
+                                on:click=move |_| {
+                                    discover_include_skipped.set(false);
+                                    discover_modal_open.set(true);
+                                }
                             >
                                 <Icon kind=IconKind::Sparkles size=14 />
                                 {tr!(i18n, "projects.discoverBtn")}
@@ -1106,7 +1175,7 @@ pub fn ProjectsPage() -> impl IntoView {
                 <div class="modal-backdrop-resp" on:click=move |_| discover_modal_open.set(false)>
                     <div
                         class="modal-panel-resp glass-panel"
-                        style="width: 540px; max-width: 95vw;"
+                        style="width: 580px; max-width: 95vw;"
                         on:click=move |ev| ev.stop_propagation()
                     >
                         <div class="modal-header-resp">
@@ -1128,36 +1197,172 @@ pub fn ProjectsPage() -> impl IntoView {
                                 <label class="text-xs font-semibold text-secondary">
                                     {tr!(i18n, "projects.discoverWindowLabel")}
                                 </label>
-                                <div class="pill-group" style="width: fit-content;">
+                                <div class="pill-group" style="width: fit-content; flex-wrap: wrap;">
                                     <button
                                         type="button"
-                                        class=move || if discover_days.get() == 30 { "pill-btn active" } else { "pill-btn" }
-                                        on:click=move |_| discover_days.set(30)
+                                        class=move || if discover_days.get() == Some(30) { "pill-btn active" } else { "pill-btn" }
+                                        on:click=move |_| discover_days.set(Some(30))
                                     >
                                         {tr!(i18n, "accounts.last30Days")}
                                     </button>
                                     <button
                                         type="button"
-                                        class=move || if discover_days.get() == 60 { "pill-btn active" } else { "pill-btn" }
-                                        on:click=move |_| discover_days.set(60)
+                                        class=move || if discover_days.get() == Some(60) { "pill-btn active" } else { "pill-btn" }
+                                        on:click=move |_| discover_days.set(Some(60))
                                     >
                                         {tr!(i18n, "accounts.last60Days")}
                                     </button>
                                     <button
                                         type="button"
-                                        class=move || if discover_days.get() == 90 { "pill-btn active" } else { "pill-btn" }
-                                        on:click=move |_| discover_days.set(90)
+                                        class=move || if discover_days.get() == Some(90) { "pill-btn active" } else { "pill-btn" }
+                                        on:click=move |_| discover_days.set(Some(90))
                                     >
                                         {tr!(i18n, "accounts.last90Days")}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class=move || if discover_days.get().is_none() { "pill-btn active" } else { "pill-btn" }
+                                        on:click=move |_| discover_days.set(None)
+                                    >
+                                        {tr!(i18n, "projects.discoverAllMail")}
                                     </button>
                                 </div>
                             </div>
 
+                            // Live Email Coverage Breakdown
+                            {move || {
+                                let is_loading = preview_loading.get();
+                                match discovery_preview.get() {
+                                    None => view! {
+                                        <div
+                                            class="p-3 text-xs text-muted"
+                                            style="border-radius: var(--radius-md); background: var(--bg-tertiary); border: 1px solid var(--border-color);"
+                                        >
+                                            {tr!(i18n, "projects.discoverPreviewLoading")}
+                                        </div>
+                                    }.into_any(),
+                                    Some(prev) => {
+                                        let inc_skipped = discover_include_skipped.get();
+                                        let running_now = discovery_status.get().running;
+                                        let opacity_style = if is_loading { "opacity: 0.65; transition: opacity 0.15s ease;" } else { "transition: opacity 0.15s ease;" };
+                                        let pending_style = if prev.pending_analysis_emails > 0 { "color: var(--warning);" } else { "" };
+                                        view! {
+                                            <div
+                                                class="p-3 flex-col gap-2"
+                                                style=format!("border-radius: var(--radius-md); background: var(--bg-tertiary); border: 1px solid var(--border-color); {opacity_style}")
+                                            >
+                                                <div class="flex items-center justify-between gap-2 flex-wrap">
+                                                    <span class="text-xs font-semibold" style="color: var(--text-primary);">
+                                                        {tr!(i18n, "projects.discoverPreviewTitle")}
+                                                    </span>
+                                                    <span class="badge badge-muted text-xs">
+                                                        {i18n.tf("projects.discoverPreviewTotal", &[
+                                                            ("total", &prev.total_emails_in_window.to_string()),
+                                                        ])}
+                                                    </span>
+                                                </div>
+
+                                                <div
+                                                    class="flex items-center justify-between gap-2 flex-wrap p-2 text-xs"
+                                                    style="border-radius: var(--radius-sm); background: color-mix(in srgb, var(--accent-primary) 10%, var(--bg-secondary)); border: 1px solid color-mix(in srgb, var(--accent-primary) 28%, transparent);"
+                                                >
+                                                    <span class="font-semibold" style="color: var(--text-primary);">
+                                                        {tr!(i18n, "projects.discoverPreviewReady")}
+                                                    </span>
+                                                    <span class="font-semibold" style="color: var(--accent-primary);">
+                                                        {i18n.tf("projects.discoverPreviewReadyCount", &[
+                                                            ("emails", &prev.eligible_emails.to_string()),
+                                                            ("threads", &prev.eligible_threads.to_string()),
+                                                        ])}
+                                                    </span>
+                                                </div>
+
+                                                <div class="flex-col gap-1 text-xs" style="padding: 0 0.15rem;">
+                                                    <div class="flex items-center justify-between gap-2">
+                                                        <span class="text-secondary">{tr!(i18n, "projects.discoverPreviewLinked")}</span>
+                                                        <span class="font-semibold">{prev.already_linked_emails}</span>
+                                                    </div>
+                                                    <div class="flex items-center justify-between gap-2">
+                                                        <span class="text-secondary flex items-center gap-1">
+                                                            {tr!(i18n, "projects.discoverPreviewSkipped")}
+                                                            {(inc_skipped && prev.previously_skipped_emails > 0).then(|| view! {
+                                                                <span class="badge badge-accent text-xs">{tr!(i18n, "projects.discoverIncludedBadge")}</span>
+                                                            })}
+                                                        </span>
+                                                        <span class="font-semibold">{prev.previously_skipped_emails}</span>
+                                                    </div>
+                                                    <div class="flex items-center justify-between gap-2">
+                                                        <span class="text-secondary">{tr!(i18n, "projects.discoverPreviewDismissed")}</span>
+                                                        <span class="font-semibold">{prev.dismissed_or_archived_emails}</span>
+                                                    </div>
+                                                    <div class="flex items-center justify-between gap-2">
+                                                        <span class="text-secondary">{tr!(i18n, "projects.discoverPreviewNoise")}</span>
+                                                        <span class="font-semibold">{prev.excluded_noise_emails}</span>
+                                                    </div>
+                                                    <div class="flex items-center justify-between gap-2">
+                                                        <span
+                                                            class="text-secondary"
+                                                            style=pending_style
+                                                        >
+                                                            {tr!(i18n, "projects.discoverPreviewPendingAi")}
+                                                        </span>
+                                                        <span
+                                                            class="font-semibold"
+                                                            style=pending_style
+                                                        >
+                                                            {prev.pending_analysis_emails}
+                                                        </span>
+                                                    </div>
+                                                </div>
+
+                                                {(prev.previously_skipped_emails > 0).then(|| view! {
+                                                    <label
+                                                        class="flex items-center gap-2 text-xs pt-2"
+                                                        style="border-top: 1px solid var(--border-light); cursor: pointer; color: var(--text-secondary);"
+                                                    >
+                                                        <input
+                                                            type="checkbox"
+                                                            prop:checked=move || discover_include_skipped.get()
+                                                            on:change=move |_| discover_include_skipped.update(|v| *v = !*v)
+                                                        />
+                                                        <span>
+                                                            {i18n.tf("projects.discoverRecheckSkippedLabel", &[
+                                                                ("count", &prev.previously_skipped_emails.to_string()),
+                                                            ])}
+                                                        </span>
+                                                    </label>
+                                                })}
+
+                                                {(!running_now && prev.eligible_emails == 0).then(|| view! {
+                                                    <div
+                                                        class="p-2 text-xs"
+                                                        style="border-radius: var(--radius-sm); background: color-mix(in srgb, var(--success) 12%, transparent); border: 1px solid color-mix(in srgb, var(--success) 30%, transparent); color: var(--text-primary);"
+                                                    >
+                                                        {if prev.total_emails_in_window > 0 {
+                                                            i18n.tf("projects.discoverAllAccountedFor", &[
+                                                                ("total", &prev.total_emails_in_window.to_string()),
+                                                            ])
+                                                        } else {
+                                                            i18n.t("projects.discoverNoEmailsInWindow")
+                                                        }}
+                                                    </div>
+                                                })}
+                                            </div>
+                                        }.into_any()
+                                    }
+                                }
+                            }}
+
                             {move || {
                                 let st = discovery_status.get();
                                 if st.running {
-                                    let pct = (st.processed_threads * 100)
-                                        .checked_div(st.total_threads)
+                                    let (done_cnt, total_cnt) = if st.total_emails > 0 {
+                                        (st.processed_emails, st.total_emails)
+                                    } else {
+                                        (st.processed_threads, st.total_threads)
+                                    };
+                                    let pct = (done_cnt * 100)
+                                        .checked_div(total_cnt)
                                         .unwrap_or(0)
                                         .min(100);
                                     view! {
@@ -1170,9 +1375,9 @@ pub fn ProjectsPage() -> impl IntoView {
                                                 <div style=format!("height: 100%; width: {pct}%; background: var(--accent-primary); transition: width 0.25s ease;") />
                                             </div>
                                             <div class="text-xs text-secondary">
-                                                {i18n.tf("projects.discoveryProgressCounts", &[
-                                                    ("processed", &st.processed_threads.to_string()),
-                                                    ("total", &st.total_threads.to_string()),
+                                                {i18n.tf("projects.discoveryProgressEmails", &[
+                                                    ("processed", &st.processed_emails.to_string()),
+                                                    ("total", &st.total_emails.to_string()),
                                                     ("projects", &st.discovered_projects.to_string()),
                                                     ("subtasks", &st.discovered_subtasks.to_string()),
                                                 ])}
@@ -1184,25 +1389,38 @@ pub fn ProjectsPage() -> impl IntoView {
                                         <div class="alert alert-error text-xs">{err}</div>
                                     }.into_any()
                                 } else if st.finished_at.is_some() {
+                                    let has_staged = st.discovered_projects > 0
+                                        || st.discovered_subtasks > 0
+                                        || st.linked_emails > 0;
                                     view! {
                                         <div class="alert alert-success text-xs flex items-center justify-between gap-2 flex-wrap">
                                             <span>
-                                                {i18n.tf("projects.discoveryCompleteSummary", &[
-                                                    ("projects", &st.discovered_projects.to_string()),
-                                                    ("subtasks", &st.discovered_subtasks.to_string()),
-                                                    ("emails", &st.linked_emails.to_string()),
-                                                ])}
+                                                {if st.total_emails == 0 {
+                                                    i18n.tf("projects.discoverAllAccountedFor", &[
+                                                        ("total", &st.total_emails_in_window.to_string()),
+                                                    ])
+                                                } else {
+                                                    i18n.tf("projects.discoveryCompleteEmailsSummary", &[
+                                                        ("processed", &st.processed_emails.to_string()),
+                                                        ("linked", &st.linked_emails.to_string()),
+                                                        ("projects", &st.discovered_projects.to_string()),
+                                                        ("subtasks", &st.discovered_subtasks.to_string()),
+                                                        ("noProject", &st.no_project_emails.to_string()),
+                                                    ])
+                                                }}
                                             </span>
-                                            <button
-                                                type="button"
-                                                class="btn btn-primary btn-xs rounded-full"
-                                                on:click=move |_| {
-                                                    discover_modal_open.set(false);
-                                                    active_tab.set(ProjectsTab::Review);
-                                                }
-                                            >
-                                                {tr!(i18n, "projects.openReviewQueueBtn")}
-                                            </button>
+                                            {has_staged.then(|| view! {
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-primary btn-xs rounded-full"
+                                                    on:click=move |_| {
+                                                        discover_modal_open.set(false);
+                                                        active_tab.set(ProjectsTab::Review);
+                                                    }
+                                                >
+                                                    {tr!(i18n, "projects.openReviewQueueBtn")}
+                                                </button>
+                                            })}
                                         </div>
                                     }.into_any()
                                 } else {
@@ -1222,7 +1440,12 @@ pub fn ProjectsPage() -> impl IntoView {
                                     <button
                                         type="button"
                                         class="btn btn-primary btn-sm rounded-full"
-                                        disabled=move || discover_starting.get() || discovery_status.get().running
+                                        disabled=move || {
+                                            discover_starting.get()
+                                                || discovery_status.get().running
+                                                || preview_loading.get()
+                                                || discovery_preview.get().is_some_and(|p| p.eligible_emails == 0)
+                                        }
                                         on:click=start_discovery
                                     >
                                         <Icon kind=IconKind::Sparkles size=14 />

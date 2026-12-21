@@ -10,9 +10,9 @@ use crate::services::outbound::OutboundService;
 use crate::services::settings::SettingsService;
 use crate::services::ws::WsHub;
 use axiom_shared::projects::{
-    DiscoverProjectsRequest, DiscoveryStatusDto, MemoryFactType, ProjectLinkedAttachmentDto,
-    ProjectLinkedEmailDto, ProjectMemoryFactDto, ProjectProposalDto, ProjectSkillDto,
-    ProjectStakeholderDto, ProjectSubtaskDto, ProjectSummaryDto,
+    DiscoverProjectsRequest, DiscoveryPreviewDto, DiscoveryStatusDto, MemoryFactType,
+    ProjectLinkedAttachmentDto, ProjectLinkedEmailDto, ProjectMemoryFactDto, ProjectProposalDto,
+    ProjectSkillDto, ProjectStakeholderDto, ProjectSubtaskDto, ProjectSummaryDto,
 };
 use axiom_shared::{normalize_subject_for_thread, truncate_utf8_safe};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -68,6 +68,22 @@ impl ProjectService {
             Some(brain) => brain.get_discovery_status(user_id),
             None => DiscoveryStatusDto::default(),
         }
+    }
+
+    pub async fn get_discovery_preview(
+        &self,
+        user_id: &str,
+        days: Option<u32>,
+        all_mail: bool,
+        include_previously_skipped: bool,
+        account_id: Option<&str>,
+    ) -> AppResult<DiscoveryPreviewDto> {
+        let brain = self.brain.as_ref().ok_or_else(|| {
+            AppError::Internal("ProjectBrainService is not configured".to_string())
+        })?;
+        brain
+            .get_discovery_preview(user_id, days, all_mail, include_previously_skipped, account_id)
+            .await
     }
 
     pub(crate) async fn db_app<F, T>(&self, f: F) -> AppResult<T>

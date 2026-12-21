@@ -11,10 +11,10 @@ use axum::routing::post;
 use axum::{Json as AxumJson, Router};
 use axiom_shared::projects::{
     BulkApproveResponse, CreateMemoryFactRequest, CreateProjectRequest, CreateSubtaskRequest,
-    DiscoveryStatusDto, LinkSource, ManualLinkEmailRequest, MemoryFactType, ProjectDetailDto,
-    ProjectProposalDto, ProjectReviewQueueDto, ProjectStatus, ProjectSummaryDto, ProposalStatus,
-    ProposalType, ReviewStatus, SubtaskKind, SubtaskStatus, UpdateMemoryFactRequest,
-    UpdateProjectRequest, UpdateSubtaskRequest, UpsertStakeholderRequest,
+    DiscoveryPreviewDto, DiscoveryStatusDto, LinkSource, ManualLinkEmailRequest, MemoryFactType,
+    ProjectDetailDto, ProjectProposalDto, ProjectReviewQueueDto, ProjectStatus, ProjectSummaryDto,
+    ProposalStatus, ProposalType, ReviewStatus, SubtaskKind, SubtaskStatus,
+    UpdateMemoryFactRequest, UpdateProjectRequest, UpdateSubtaskRequest, UpsertStakeholderRequest,
 };
 use axiom_shared::Priority;
 use rusqlite::params;
@@ -3965,4 +3965,539 @@ async fn discovery_bootstrap_skips_hallucinated_clusters_blocks_planted_stakehol
         .find(|s| s.email_address == "partner@venue.org")
         .unwrap();
     assert_eq!(partner.role_label, "Event Service Provider");
+}
+
+#[tokio::test]
+async fn discovery_preview_exact_accounting_and_idempotent_rerun_with_opt_in_recheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (tok, uid) = setup_admin_http(&app).await;
+    let ts = now_iso();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::days(120))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let seen_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let llm_calls_c = llm_calls.clone();
+    let seen_prompts_c = seen_prompts.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/api/v1/models/load",
+            post(|AxumJson(body): AxumJson<Value>| async move {
+                let model = body["model"].as_str().unwrap_or("");
+                (
+                    StatusCode::OK,
+                    AxumJson(json!({ "type": "llm", "instance_id": model, "status": "loaded" })),
+                )
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |AxumJson(body): AxumJson<Value>| {
+                let llm_calls_c = llm_calls_c.clone();
+                let seen_prompts_c = seen_prompts_c.clone();
+                async move {
+                    let call_idx = llm_calls_c.fetch_add(1, Ordering::SeqCst);
+                    let prompt = user_prompt_text(&body);
+                    seen_prompts_c.lock().unwrap().push(prompt.clone());
+                    let clusters = if call_idx == 0 && prompt.contains("thr-proj") {
+                        // Cluster thr-proj into a new project, intentionally omit thr-isolated
+                        json!([
+                            {
+                                "projectName": "Alpha Launch",
+                                "projectDescription": "Coordinating Alpha launch milestones",
+                                "livingBrief": "Alpha launch preparation across partner threads.",
+                                "confidence": 0.9,
+                                "rationale": "Launch deliverables",
+                                "subtasks": [
+                                    {
+                                        "title": "Launch Checklist",
+                                        "kind": "deliverable",
+                                        "priority": "high",
+                                        "threadIds": ["thr-proj"]
+                                    }
+                                ],
+                                "unassignedThreadIds": []
+                            }
+                        ])
+                    } else {
+                        // Opt-in re-check intentionally returns empty clusters for non-project mail
+                        json!([])
+                    };
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": json!({ "clusters": clusters }).to_string()
+                                }
+                            }]
+                        })),
+                    )
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    register_mock_lmstudio_provider(&app, &tok, &format!("http://127.0.0.1:{port}")).await;
+
+    state
+        .db
+        .call({
+            let uid = uid.clone();
+            let ts = ts.clone();
+            let old_ts = old_ts.clone();
+            move |conn| {
+                seed_account(conn, "acc-prev", &uid, "me@example.com", &ts);
+
+                // Seed 1 active project and 1 archived project
+                conn.execute(
+                    "INSERT INTO projects (
+                        id, user_id, name, description, living_brief, status, review_status,
+                        confidence, color, created_by, last_activity_at, created_at, updated_at
+                     ) VALUES ('proj-act', ?1, 'Existing Active', '', '', 'active', 'approved', 1.0, '#6366f1', 'user', ?2, ?2, ?2)",
+                    params![uid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO projects (
+                        id, user_id, name, description, living_brief, status, review_status,
+                        confidence, color, created_by, last_activity_at, created_at, updated_at
+                     ) VALUES ('proj-arch', ?1, 'Old Archived', '', '', 'archived', 'approved', 1.0, '#6366f1', 'user', ?2, ?2, ?2)",
+                    params![uid, ts],
+                )?;
+
+                let threads = [
+                    ("thr-linked", "Already Linked", &ts),
+                    ("thr-rej", "Dismissed Suggestion", &ts),
+                    ("thr-arch", "Archived Project Thread", &ts),
+                    ("thr-spam", "Buy Now Spam", &ts),
+                    ("thr-news", "Weekly Newsletter", &ts),
+                    ("thr-pend", "Pending AI Email", &ts),
+                    ("thr-trash", "Trashed Email", &ts),
+                    ("thr-proj", "Alpha Launch Plan", &ts),
+                    ("thr-isolated", "One-Off Cafe Receipt", &ts),
+                    ("thr-old", "Very Old Thread", &old_ts),
+                ];
+                for (tid, subj, rec) in threads {
+                    seed_thread(conn, tid, &uid, "acc-prev", subj, rec);
+                }
+
+                let emails = [
+                    ("eml-linked", "thr-linked", "a@ex.com", "Already Linked", "actionable", "completed", 0, &ts),
+                    ("eml-rej", "thr-rej", "b@ex.com", "Dismissed Suggestion", "actionable", "completed", 0, &ts),
+                    ("eml-arch", "thr-arch", "c@ex.com", "Archived Project Thread", "actionable", "completed", 0, &ts),
+                    ("eml-spam", "thr-spam", "spam@ex.com", "Buy Now Spam", "spam", "completed", 0, &ts),
+                    ("eml-news", "thr-news", "news@ex.com", "Weekly Newsletter", "newsletter", "completed", 0, &ts),
+                    ("eml-pend", "thr-pend", "p@ex.com", "Pending AI Email", "", "pending", 0, &ts),
+                    ("eml-trash", "thr-trash", "t@ex.com", "Trashed Email", "actionable", "completed", 1, &ts),
+                    ("eml-p1", "thr-proj", "lead@alpha.org", "Alpha Launch Plan", "actionable", "completed", 0, &ts),
+                    ("eml-p2", "thr-proj", "ops@alpha.org", "Re: Alpha Launch Plan", "informational", "completed", 0, &ts),
+                    ("eml-iso", "thr-isolated", "cafe@local.org", "One-Off Cafe Receipt", "informational", "completed", 0, &ts),
+                    ("eml-old", "thr-old", "hist@ex.com", "Very Old Thread", "actionable", "completed", 0, &old_ts),
+                ];
+                for (eid, tid, from, subj, cls, astatus, trashed, rec) in emails {
+                    conn.execute(
+                        "INSERT INTO emails (
+                            id, user_id, account_id, thread_id, provider_message_id, folder_name,
+                            from_address, from_name, to_json, cc_json, subject, snippet, body_plain,
+                            ai_summary, classification, analysis_status, is_sent_by_me, is_trashed,
+                            received_at, created_at
+                         ) VALUES (
+                            ?1, ?2, 'acc-prev', ?3, ?1, 'INBOX', ?4, 'Sender', '[]', '[]',
+                            ?5, ?5, ?5, ?5, ?6, ?7, 0, ?8, ?9, ?9
+                         )",
+                        params![eid, uid, tid, from, subj, cls, astatus, trashed, rec],
+                    )?;
+                }
+
+                // Link eml-linked (approved), eml-rej (rejected), eml-arch (archived project)
+                conn.execute(
+                    "INSERT INTO project_email_links (
+                        id, user_id, project_id, email_id, thread_id, link_source, review_status,
+                        confidence, rationale, created_at, updated_at
+                     ) VALUES
+                        ('lnk-1', ?1, 'proj-act', 'eml-linked', 'thr-linked', 'user', 'approved', 1.0, '', ?2, ?2),
+                        ('lnk-2', ?1, 'proj-act', 'eml-rej', 'thr-rej', 'ai_bootstrap', 'rejected', 0.7, '', ?2, ?2),
+                        ('lnk-3', ?1, 'proj-arch', 'eml-arch', 'thr-arch', 'user', 'approved', 1.0, '', ?2, ?2)",
+                    params![uid, ts],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    // 1) Preview for 60 days: 9 non-trashed emails in window, exact 6-bucket sum invariant
+    let (st, val) = send_json(
+        &app,
+        "GET",
+        "/api/projects/discover/preview?days=60&allMail=false",
+        &tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let prev60: DiscoveryPreviewDto = serde_json::from_value(val).unwrap();
+    assert_eq!(prev60.days, Some(60));
+    assert!(!prev60.all_mail);
+    assert_eq!(prev60.total_emails_in_window, 9);
+    assert_eq!(prev60.already_linked_emails, 1);
+    assert_eq!(prev60.dismissed_or_archived_emails, 2);
+    assert_eq!(prev60.excluded_noise_emails, 2);
+    assert_eq!(prev60.pending_analysis_emails, 1);
+    assert_eq!(prev60.previously_skipped_emails, 0);
+    assert_eq!(prev60.eligible_emails, 3);
+    assert_eq!(prev60.eligible_threads, 2);
+    assert_eq!(
+        prev60.already_linked_emails
+            + prev60.dismissed_or_archived_emails
+            + prev60.excluded_noise_emails
+            + prev60.pending_analysis_emails
+            + prev60.previously_skipped_emails
+            + prev60.eligible_emails,
+        prev60.total_emails_in_window
+    );
+
+    // 2) Preview for All Mail includes the 120-day-old email too
+    let (st, val) = send_json(
+        &app,
+        "GET",
+        "/api/projects/discover/preview?allMail=true",
+        &tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let prev_all: DiscoveryPreviewDto = serde_json::from_value(val).unwrap();
+    assert_eq!(prev_all.days, None);
+    assert!(prev_all.all_mail);
+    assert_eq!(prev_all.total_emails_in_window, 10);
+    assert_eq!(prev_all.eligible_emails, 4);
+    assert_eq!(prev_all.eligible_threads, 3);
+
+    // 3) Run Discovery #1 for 60 days
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/discover",
+        &tok,
+        Some(json!({ "days": 60 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let mut run1 = DiscoveryStatusDto::default();
+    for _ in 0..80 {
+        let (_, v) = send_json(&app, "GET", "/api/projects/discover/status", &tok, None).await;
+        run1 = serde_json::from_value(v).unwrap();
+        if !run1.running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(run1.phase, "complete", "Run 1 failed: {run1:?}");
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(run1.total_emails, 3);
+    assert_eq!(run1.processed_emails, 3);
+    assert_eq!(run1.linked_emails, 2);
+    assert_eq!(run1.no_project_emails, 1);
+    assert_eq!(run1.discovered_projects, 1);
+    assert_eq!(run1.total_emails_in_window, 9);
+
+    // Verify prompt included archivedProjectNames context
+    {
+        let prompts = seen_prompts.lock().unwrap();
+        assert!(prompts[0].contains("Old Archived"));
+        assert!(!prompts[0].contains("thr-rej"));
+        assert!(!prompts[0].contains("thr-arch"));
+    }
+
+    // 4) Preview after Run #1: 0 eligible emails, 1 previously_skipped, 3 already_linked
+    let (st, val) = send_json(
+        &app,
+        "GET",
+        "/api/projects/discover/preview?days=60&allMail=false",
+        &tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let prev_after1: DiscoveryPreviewDto = serde_json::from_value(val).unwrap();
+    assert_eq!(prev_after1.total_emails_in_window, 9);
+    assert_eq!(prev_after1.already_linked_emails, 3);
+    assert_eq!(prev_after1.previously_skipped_emails, 1);
+    assert_eq!(prev_after1.eligible_emails, 0);
+    assert_eq!(prev_after1.eligible_threads, 0);
+
+    // 5) Dismiss one newly suggested link (eml-p2) and verify it stays excluded under dismissed_or_archived
+    state
+        .db
+        .call({
+            let uid = uid.clone();
+            move |conn| {
+                conn.execute(
+                    "UPDATE project_email_links SET review_status = 'rejected'
+                     WHERE user_id = ?1 AND email_id = 'eml-p2'",
+                    params![uid],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let (st, val) = send_json(
+        &app,
+        "GET",
+        "/api/projects/discover/preview?days=60&allMail=false",
+        &tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let prev_dismissed: DiscoveryPreviewDto = serde_json::from_value(val).unwrap();
+    assert_eq!(prev_dismissed.already_linked_emails, 2);
+    assert_eq!(prev_dismissed.dismissed_or_archived_emails, 3);
+    assert_eq!(prev_dismissed.eligible_emails, 0);
+
+    // 6) Run Discovery #2 with default settings => 100% idempotent, ZERO LLM calls!
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/discover",
+        &tok,
+        Some(json!({ "days": 60 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let mut run2 = DiscoveryStatusDto::default();
+    for _ in 0..80 {
+        let (_, v) = send_json(&app, "GET", "/api/projects/discover/status", &tok, None).await;
+        run2 = serde_json::from_value(v).unwrap();
+        if !run2.running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(run2.phase, "complete");
+    assert_eq!(
+        llm_calls.load(Ordering::SeqCst),
+        1,
+        "Second Discovery run with no new emails must invoke 0 LLM calls"
+    );
+    assert_eq!(run2.total_emails, 0);
+    assert_eq!(run2.processed_emails, 0);
+    assert_eq!(run2.discovered_projects, 0);
+    assert_eq!(run2.total_emails_in_window, 9);
+
+    // 7) Opt-in includePreviouslySkipped=true re-evaluates ONLY thr-isolated (eml-iso), never dismissed/archived/linked
+    let (st, val) = send_json(
+        &app,
+        "GET",
+        "/api/projects/discover/preview?days=60&allMail=false&includePreviouslySkipped=true",
+        &tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let prev_optin: DiscoveryPreviewDto = serde_json::from_value(val).unwrap();
+    assert_eq!(prev_optin.previously_skipped_emails, 1);
+    assert_eq!(prev_optin.eligible_emails, 1);
+    assert_eq!(prev_optin.eligible_threads, 1);
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/discover",
+        &tok,
+        Some(json!({ "days": 60, "includePreviouslySkipped": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let mut run3 = DiscoveryStatusDto::default();
+    for _ in 0..80 {
+        let (_, v) = send_json(&app, "GET", "/api/projects/discover/status", &tok, None).await;
+        run3 = serde_json::from_value(v).unwrap();
+        if !run3.running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(run3.phase, "complete");
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(run3.total_emails, 1);
+    assert_eq!(run3.processed_emails, 1);
+    assert_eq!(run3.no_project_emails, 1);
+    {
+        let prompts = seen_prompts.lock().unwrap();
+        assert!(prompts[1].contains("thr-isolated"));
+        assert!(!prompts[1].contains("thr-proj"));
+        assert!(!prompts[1].contains("thr-rej"));
+        assert!(!prompts[1].contains("thr-arch"));
+    }
+}
+
+#[tokio::test]
+async fn discovery_scans_more_than_80_threads_without_silent_cap_and_tracks_exact_emails() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path(), None).unwrap();
+    let app = build_app_router(state.clone());
+    let (tok, uid) = setup_admin_http(&app).await;
+    let ts = now_iso();
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_c = llm_calls.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/api/v1/models/load",
+            post(|AxumJson(body): AxumJson<Value>| async move {
+                let model = body["model"].as_str().unwrap_or("");
+                (
+                    StatusCode::OK,
+                    AxumJson(json!({ "type": "llm", "instance_id": model, "status": "loaded" })),
+                )
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |AxumJson(body): AxumJson<Value>| {
+                let llm_calls_c = llm_calls_c.clone();
+                async move {
+                    llm_calls_c.fetch_add(1, Ordering::SeqCst);
+                    let prompt = user_prompt_text(&body);
+                    let tids: Vec<String> = (0..85)
+                        .map(|i| format!("bthr-{i:03}"))
+                        .filter(|tid| prompt.contains(tid))
+                        .collect();
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": json!({
+                                        "clusters": [{
+                                            "projectName": "Bulk Mailbox Initiative",
+                                            "projectDescription": "Spans >80 threads across 4 discovery batches",
+                                            "livingBrief": "All 85 threads grouped cleanly without duplicates.",
+                                            "confidence": 0.9,
+                                            "rationale": "Shared initiative",
+                                            "subtasks": [{
+                                                "title": "Main Workstream",
+                                                "kind": "workstream",
+                                                "priority": "medium",
+                                                "threadIds": tids
+                                            }]
+                                        }]
+                                    }).to_string()
+                                }
+                            }]
+                        })),
+                    )
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    register_mock_lmstudio_provider(&app, &tok, &format!("http://127.0.0.1:{port}")).await;
+
+    // Seed 85 threads with 105 emails total (first 20 threads have 2 emails each; next 65 have 1 email each)
+    state
+        .db
+        .call({
+            let uid = uid.clone();
+            let ts = ts.clone();
+            move |conn| {
+                seed_account(conn, "acc-bulk", &uid, "me@example.com", &ts);
+                for i in 0..85 {
+                    let tid = format!("bthr-{i:03}");
+                    let subj = format!("Initiative Thread {i:03}");
+                    seed_thread(conn, &tid, &uid, "acc-bulk", &subj, &ts);
+                    let msg_count = if i < 20 { 2 } else { 1 };
+                    for m in 0..msg_count {
+                        let eid = format!("beml-{i:03}-{m}");
+                        conn.execute(
+                            "INSERT INTO emails (
+                                id, user_id, account_id, thread_id, provider_message_id, folder_name,
+                                from_address, from_name, to_json, cc_json, subject, snippet, body_plain,
+                                ai_summary, classification, analysis_status, is_sent_by_me, is_trashed,
+                                received_at, created_at
+                             ) VALUES (
+                                ?1, ?2, 'acc-bulk', ?3, ?1, 'INBOX', 'peer@org.com', 'Peer', '[]', '[]',
+                                ?4, ?4, ?4, ?4, 'actionable', 'completed', 0, 0, ?5, ?5
+                             )",
+                            params![eid, uid, tid, subj, ts],
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    // Start Discovery without maxThreads => scans ALL 85 threads / 105 emails across 4 batches (25+25+25+10)
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/projects/discover",
+        &tok,
+        Some(json!({ "days": 60 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+
+    let mut final_st = DiscoveryStatusDto::default();
+    for _ in 0..160 {
+        let (_, v) = send_json(&app, "GET", "/api/projects/discover/status", &tok, None).await;
+        final_st = serde_json::from_value(v).unwrap();
+        if !final_st.running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(final_st.phase, "complete", "Bulk discovery failed: {final_st:?}");
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 4, "85 threads at 25/batch = 4 LLM batches");
+    assert_eq!(final_st.total_threads, 85);
+    assert_eq!(final_st.processed_threads, 85);
+    assert_eq!(final_st.total_emails, 105);
+    assert_eq!(final_st.processed_emails, 105);
+    assert_eq!(final_st.linked_emails, 105);
+    assert_eq!(final_st.no_project_emails, 0);
+    assert_eq!(
+        final_st.discovered_projects, 1,
+        "Cross-batch name deduplication must keep exactly 1 project"
+    );
+    assert_eq!(final_st.discovered_subtasks, 1);
+
+    // Subsequent preview must show 0 ready to scan and 105 already linked
+    let (st, val) = send_json(
+        &app,
+        "GET",
+        "/api/projects/discover/preview?days=60&allMail=false",
+        &tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let prev: DiscoveryPreviewDto = serde_json::from_value(val).unwrap();
+    assert_eq!(prev.total_emails_in_window, 105);
+    assert_eq!(prev.already_linked_emails, 105);
+    assert_eq!(prev.eligible_emails, 0);
 }

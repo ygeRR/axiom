@@ -971,9 +971,41 @@ pub struct DiscoverProjectsRequest {
     #[serde(default)]
     pub days: Option<u32>,
     #[serde(default)]
+    pub all_mail: bool,
+    #[serde(default)]
+    pub include_previously_skipped: bool,
+    #[serde(default)]
     pub max_threads: Option<usize>,
     #[serde(default)]
     pub account_id: Option<String>,
+}
+
+/// Live pre-scan breakdown accounting for 100% of non-trashed emails in the selected window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryPreviewDto {
+    #[serde(default)]
+    pub days: Option<u32>,
+    #[serde(default)]
+    pub all_mail: bool,
+    #[serde(default)]
+    pub include_previously_skipped: bool,
+    #[serde(default)]
+    pub total_emails_in_window: usize,
+    #[serde(default)]
+    pub eligible_emails: usize,
+    #[serde(default)]
+    pub eligible_threads: usize,
+    #[serde(default)]
+    pub already_linked_emails: usize,
+    #[serde(default)]
+    pub dismissed_or_archived_emails: usize,
+    #[serde(default)]
+    pub excluded_noise_emails: usize,
+    #[serde(default)]
+    pub pending_analysis_emails: usize,
+    #[serde(default)]
+    pub previously_skipped_emails: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -987,6 +1019,24 @@ pub struct DiscoveryStatusDto {
     pub total_threads: usize,
     #[serde(default)]
     pub processed_threads: usize,
+    #[serde(default)]
+    pub total_emails: usize,
+    #[serde(default)]
+    pub processed_emails: usize,
+    #[serde(default)]
+    pub total_emails_in_window: usize,
+    #[serde(default)]
+    pub already_linked_emails: usize,
+    #[serde(default)]
+    pub dismissed_or_archived_emails: usize,
+    #[serde(default)]
+    pub excluded_noise_emails: usize,
+    #[serde(default)]
+    pub pending_analysis_emails: usize,
+    #[serde(default)]
+    pub previously_skipped_emails: usize,
+    #[serde(default)]
+    pub no_project_emails: usize,
     #[serde(default)]
     pub discovered_projects: usize,
     #[serde(default)]
