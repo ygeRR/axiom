@@ -1,3 +1,4 @@
+pub mod ai_draft_bar;
 pub mod ai_queue_modal;
 pub mod chat_markdown;
 pub mod command_palette;

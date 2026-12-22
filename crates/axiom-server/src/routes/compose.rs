@@ -1,13 +1,15 @@
 use crate::error::{AppError, AppResult};
 use crate::middleware::auth::AuthUser;
+use crate::services::pipeline::DraftGenerationOptions;
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use axiom_shared::{
     CancelComposeResponse, ComposeForwardRequest, ComposeQueuedResponse, ComposeReplyRequest,
-    ComposeSendRequest, GenerateDraftRequest, GenerateDraftResponse, PendingOutboundDto,
-    SaveDraftResponse, SaveNewDraftRequest, SaveProviderDraftRequest,
+    ComposeSendRequest, DraftMode, GenerateDraftRequest, GenerateDraftResponse,
+    GenerateNewDraftRequest, GenerateNewDraftResponse, PendingOutboundDto, SaveDraftResponse,
+    SaveNewDraftRequest, SaveProviderDraftRequest,
 };
 
 pub fn router() -> Router<AppState> {
@@ -20,6 +22,7 @@ pub fn router() -> Router<AppState> {
         .route("/save-provider-draft/{emailId}", post(save_provider_draft))
         .route("/save-new-draft", post(save_new_draft))
         .route("/draft", post(generate_draft))
+        .route("/draft-new", post(generate_new_draft))
 }
 
 async fn compose_send(
@@ -119,9 +122,35 @@ async fn generate_draft(
     if !user.role.can_write() {
         return Err(AppError::Forbidden("Write permission required".to_string()));
     }
+    let mode = req.mode.unwrap_or(DraftMode::Reply);
     let draft = state
         .pipeline
-        .generate_draft_reply(&user.id, &req.email_id, req.tone.as_deref())
+        .generate_draft_with(
+            &user.id,
+            &req.email_id,
+            DraftGenerationOptions {
+                tone: req.tone,
+                instructions: req.instructions,
+                current_draft: req.current_draft,
+                mode,
+                persist: mode != DraftMode::Forward,
+            },
+        )
         .await?;
     Ok(Json(GenerateDraftResponse { draft }))
+}
+
+async fn generate_new_draft(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<GenerateNewDraftRequest>,
+) -> AppResult<Json<GenerateNewDraftResponse>> {
+    if !user.role.can_write() {
+        return Err(AppError::Forbidden("Write permission required".to_string()));
+    }
+    let res = state
+        .pipeline
+        .generate_new_compose_draft(&user.id, req)
+        .await?;
+    Ok(Json(res))
 }

@@ -1426,18 +1426,72 @@ pub struct SaveNewDraftRequest {
     pub body: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftMode {
+    #[default]
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerateDraftRequest {
     pub email_id: String,
     #[serde(default)]
     pub tone: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub current_draft: Option<String>,
+    #[serde(default)]
+    pub mode: Option<DraftMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerateDraftResponse {
     pub draft: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateNewDraftRequest {
+    pub account_id: String,
+    #[serde(default)]
+    pub to: Vec<RecipientDto>,
+    #[serde(default)]
+    pub cc: Vec<RecipientDto>,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub tone: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub current_draft: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateNewDraftResponse {
+    #[serde(default)]
+    pub subject: Option<String>,
+    pub draft: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateLocalDraftRequest {
+    pub body_markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateLocalDraftResponse {
+    pub saved: bool,
+    pub has_draft: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

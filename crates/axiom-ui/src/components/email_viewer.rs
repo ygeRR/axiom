@@ -1,17 +1,18 @@
 use crate::api::{
     api_delete, api_download_blob, api_get, api_patch_json, api_post_json, format_tr_datetime,
 };
-use crate::components::select::{CustomSelect, SelectOption};
+use crate::components::ai_draft_bar::{AiDraftBar, DraftBarAction};
 use crate::context::{use_auth, use_preferences};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use axiom_shared::{
     render_outbound_preview_html, ActionItemDto, ActionKind, ArchiveEmailResponse, ComposeMode,
-    ContactDto, ContactPolicy, CreateActionRequest, EmailAttachmentSummaryDto, EmailDetailDto,
-    GenerateDraftRequest, GenerateDraftResponse, MarkReadRequest, MarkReadResponse, Priority,
-    SaveDraftResponse, SaveProviderDraftRequest, SetSenderPolicyRequest, ThreadMessageSummaryDto,
-    APP_REPOSITORY_URL,
+    ContactDto, ContactPolicy, CreateActionRequest, DraftMode, EmailAttachmentSummaryDto,
+    EmailDetailDto, GenerateDraftRequest, GenerateDraftResponse, MarkReadRequest, MarkReadResponse,
+    Priority, SaveDraftResponse, SaveProviderDraftRequest, SetSenderPolicyRequest,
+    ThreadMessageSummaryDto, UpdateLocalDraftRequest, UpdateLocalDraftResponse, APP_REPOSITORY_URL,
 };
+use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
@@ -81,6 +82,12 @@ pub fn EmailViewer(
     let draft_tone = RwSignal::new("professional".to_string());
     let draft_status = RwSignal::new(Option::<(bool, String)>::None);
     let draft_text = RwSignal::new(String::new());
+    let undo_stack = RwSignal::new(Vec::<String>::new());
+    let assist_success_nonce = RwSignal::new(0u64);
+    let assist_focus_nonce = RwSignal::new(0u64);
+    let last_saved_draft = RwSignal::new(String::new());
+    let autosave_seq = RwSignal::new(0u64);
+    let autosave_badge = RwSignal::new(false);
     let banner_msg = RwSignal::new(Option::<(bool, String)>::None);
     let confirm_delete = RwSignal::new(false);
     let reload_nonce = RwSignal::new(0u64);
@@ -97,10 +104,14 @@ pub fn EmailViewer(
         banner_msg.set(None);
         draft_status.set(None);
         draft_preview_mode.set(false);
+        undo_stack.set(Vec::new());
+        autosave_badge.set(false);
+        autosave_seq.update(|n| *n = n.wrapping_add(1));
 
         let Some(eid) = eid_opt else {
             detail.set(None);
             draft_text.set(String::new());
+            last_saved_draft.set(String::new());
             draft_panel_open.set(false);
             loading.set(false);
             return;
@@ -120,7 +131,8 @@ pub fn EmailViewer(
                     if detail.try_get_untracked().is_some() {
                         let initial_draft = dto.draft_reply.clone().unwrap_or_default();
                         let has_initial_draft = !initial_draft.trim().is_empty();
-                        draft_text.set(initial_draft);
+                        draft_text.set(initial_draft.clone());
+                        last_saved_draft.set(initial_draft);
                         draft_panel_open.set(has_initial_draft);
                         detail.set(Some(dto));
                     }
@@ -272,7 +284,89 @@ pub fn EmailViewer(
         });
     };
 
-    let generate_ai_draft = move |_| {
+    let open_draft_panel = move |_| {
+        if detail.get_untracked().is_none() {
+            return;
+        }
+        draft_panel_open.set(true);
+        draft_preview_mode.set(false);
+        draft_status.set(None);
+        banner_msg.set(None);
+        assist_focus_nonce.update(|n| *n = n.wrapping_add(1));
+
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Ok(Some(el)) = doc.query_selector(".email-viewer-scroll") {
+                el.set_scroll_top(0);
+            }
+        }
+    };
+
+    let schedule_local_autosave = move |new_body: String| {
+        let Some(d) = detail.get_untracked() else {
+            return;
+        };
+        let target_eid = d.id;
+        autosave_badge.set(false);
+        let my_seq = autosave_seq.get_untracked().wrapping_add(1);
+        autosave_seq.set(my_seq);
+        spawn_local(async move {
+            TimeoutFuture::new(1200).await;
+            if autosave_seq.try_get_untracked() != Some(my_seq)
+                || generating_draft.try_get_untracked() == Some(true)
+            {
+                return;
+            }
+            let still_same_email = selected_email_id
+                .try_get_untracked()
+                .flatten()
+                .as_deref()
+                == Some(target_eid.as_str());
+            if !still_same_email {
+                return;
+            }
+            if last_saved_draft.try_get_untracked().as_deref() == Some(new_body.as_str()) {
+                return;
+            }
+            let prev_had = last_saved_draft
+                .try_get_untracked()
+                .is_some_and(|s| !s.trim().is_empty());
+            if let Ok(res) = api_patch_json::<UpdateLocalDraftResponse, _>(
+                &format!("/emails/{target_eid}/draft"),
+                &UpdateLocalDraftRequest {
+                    body_markdown: new_body.clone(),
+                },
+            )
+            .await
+            {
+                if autosave_seq.try_get_untracked() == Some(my_seq)
+                    && selected_email_id
+                        .try_get_untracked()
+                        .flatten()
+                        .as_deref()
+                        == Some(target_eid.as_str())
+                {
+                    if last_saved_draft.try_get_untracked().is_some() {
+                        last_saved_draft.set(new_body.clone());
+                    }
+                    if autosave_badge.try_get_untracked().is_some() {
+                        autosave_badge.set(true);
+                    }
+                    detail.update(|opt| {
+                        if let Some(cur) = opt {
+                            if cur.id == target_eid {
+                                cur.draft_reply = if res.has_draft { Some(new_body) } else { None };
+                            }
+                        }
+                    });
+                    if prev_had != res.has_draft {
+                        on_mutated.run(());
+                    }
+                }
+            }
+        });
+    };
+
+    let run_ai_draft = Callback::new(move |action: DraftBarAction| {
         let Some(d) = detail.get_untracked() else {
             return;
         };
@@ -281,16 +375,20 @@ pub fn EmailViewer(
         }
         let target_eid = d.id.clone();
         let tone_sel = draft_tone.get_untracked();
+        let existing = draft_text.get_untracked();
+        let current_draft = if action.regenerate || existing.trim().is_empty() {
+            None
+        } else {
+            Some(existing.clone())
+        };
+        let instructions = (!action.instructions.trim().is_empty())
+            .then(|| action.instructions.trim().to_string());
+
         draft_panel_open.set(true);
         generating_draft.set(true);
         draft_status.set(None);
         banner_msg.set(None);
-
-        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-            if let Ok(Some(el)) = doc.query_selector(".email-viewer-scroll") {
-                el.set_scroll_top(0);
-            }
-        }
+        autosave_badge.set(false);
 
         spawn_local(async move {
             match api_post_json::<GenerateDraftResponse, _>(
@@ -298,6 +396,9 @@ pub fn EmailViewer(
                 &GenerateDraftRequest {
                     email_id: target_eid.clone(),
                     tone: Some(tone_sel),
+                    instructions,
+                    current_draft,
+                    mode: Some(DraftMode::Reply),
                 },
             )
             .await
@@ -309,7 +410,21 @@ pub fn EmailViewer(
                         .as_deref()
                         == Some(target_eid.as_str());
                     if still_same_email && draft_text.try_get_untracked().is_some() {
+                        let had_before = last_saved_draft
+                            .try_get_untracked()
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !existing.trim().is_empty() && existing != res.draft {
+                            undo_stack.update(|stack| {
+                                if stack.len() >= 10 {
+                                    stack.remove(0);
+                                }
+                                stack.push(existing);
+                            });
+                        }
                         draft_text.set(res.draft.clone());
+                        last_saved_draft.set(res.draft.clone());
+                        autosave_seq.update(|n| *n = n.wrapping_add(1));
+                        assist_success_nonce.update(|n| *n = n.wrapping_add(1));
                         draft_panel_open.set(true);
                         draft_status.set(Some((true, i18n.t("emailDetail.draftGenerated"))));
                         detail.update(|opt| {
@@ -319,8 +434,10 @@ pub fn EmailViewer(
                                 }
                             }
                         });
+                        if !had_before {
+                            on_mutated.run(());
+                        }
                     }
-                    on_mutated.run(());
                 }
                 Err(e) => {
                     if draft_status.try_get_untracked().is_some() {
@@ -333,7 +450,14 @@ pub fn EmailViewer(
                 generating_draft.set(false);
             }
         });
-    };
+    });
+
+    let undo_ai_draft = Callback::new(move |_: ()| {
+        if let Some(prev) = undo_stack.try_update(|stack| stack.pop()).flatten() {
+            draft_text.set(prev.clone());
+            schedule_local_autosave(prev);
+        }
+    });
 
     let save_provider_draft = move |_| {
         let Some(d) = detail.get_untracked() else {
@@ -361,6 +485,8 @@ pub fn EmailViewer(
                 Ok(_) => {
                     if draft_status.try_get_untracked().is_some() {
                         draft_status.set(Some((true, i18n.t("emailDetail.draftSaved"))));
+                        last_saved_draft.set(body.clone());
+                        autosave_badge.set(false);
                         detail.update(|opt| {
                             if let Some(cur) = opt {
                                 if cur.id == target_eid {
@@ -600,13 +726,11 @@ pub fn EmailViewer(
                                             type="button"
                                             class="btn btn-primary btn-sm rounded-full text-xs"
                                             disabled=move || generating_draft.get()
-                                            on:click=generate_ai_draft
+                                            on:click=open_draft_panel
                                         >
-                                            <Icon
-                                                kind=IconKind::Sparkles
-                                                size=14
-                                                class=if generating_draft.get() { "animate-spin" } else { "" }
-                                            />
+                                            <span class=move || if generating_draft.get() { "inline-flex animate-spin" } else { "inline-flex" }>
+                                                <Icon kind=IconKind::Sparkles size=14 />
+                                            </span>
                                             {move || if generating_draft.get() {
                                                 i18n.t("emailDetail.generatingDraft")
                                             } else {
@@ -690,49 +814,33 @@ pub fn EmailViewer(
                                                     {tr!(i18n, "compose.tabOutlookPreview")}
                                                 </button>
                                             </div>
+                                            <Show when=move || autosave_badge.get()>
+                                                <span class="badge badge-muted text-xs">
+                                                    {tr!(i18n, "draftAssist.autoSaved")}
+                                                </span>
+                                            </Show>
                                         </div>
-                                        <div class="flex items-center gap-2 flex-wrap">
-                                            <CustomSelect
-                                                compact=true
-                                                align_right=true
-                                                style="width: 145px;"
-                                                options=Signal::derive(move || {
-                                                    vec![
-                                                        SelectOption::new("professional", i18n.t("settings.tone.professional")),
-                                                        SelectOption::new("friendly", i18n.t("settings.tone.friendly")),
-                                                        SelectOption::new("brief", i18n.t("settings.tone.brief")),
-                                                        SelectOption::new("detailed", i18n.t("settings.tone.detailed")),
-                                                    ]
-                                                })
-                                                value=draft_tone
-                                                on_change=Callback::new(move |v: String| draft_tone.set(v))
-                                            />
-                                            <button
-                                                type="button"
-                                                class="btn btn-secondary btn-sm rounded-full text-xs"
-                                                disabled=move || generating_draft.get()
-                                                on:click=generate_ai_draft
-                                            >
-                                                <Icon
-                                                    kind=IconKind::RefreshCw
-                                                    size=12
-                                                    class=if generating_draft.get() { "animate-spin" } else { "" }
-                                                />
-                                                {move || if generating_draft.get() {
-                                                    i18n.t("emailDetail.generatingDraft")
-                                                } else {
-                                                    i18n.t("emailDetail.regen")
-                                                }}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="btn btn-ghost btn-sm rounded-full text-xs"
-                                                disabled=move || generating_draft.get()
-                                                on:click=move |_| draft_panel_open.set(false)
-                                            >
-                                                <Icon kind=IconKind::X size=13 />
-                                            </button>
-                                        </div>
+                                        <button
+                                            type="button"
+                                            class="btn btn-ghost btn-sm rounded-full text-xs"
+                                            disabled=move || generating_draft.get()
+                                            on:click=move |_| draft_panel_open.set(false)
+                                        >
+                                            <Icon kind=IconKind::X size=13 />
+                                        </button>
+                                    </div>
+
+                                    <div class="mb-2">
+                                        <AiDraftBar
+                                            has_draft=Signal::derive(move || !draft_text.get().trim().is_empty())
+                                            busy=Signal::derive(move || generating_draft.get())
+                                            tone=draft_tone
+                                            can_undo=Signal::derive(move || !undo_stack.get().is_empty())
+                                            success_nonce=Signal::derive(move || assist_success_nonce.get())
+                                            autofocus_nonce=Signal::derive(move || assist_focus_nonce.get())
+                                            on_submit=run_ai_draft
+                                            on_undo=undo_ai_draft
+                                        />
                                     </div>
 
                                     <Show when=move || draft_status.get().is_some()>
@@ -766,7 +874,11 @@ pub fn EmailViewer(
                                                         }
                                                     }
                                                     prop:value=move || draft_text.get()
-                                                    on:input=move |ev| draft_text.set(event_target_value(&ev))
+                                                    on:input=move |ev| {
+                                                        let val = event_target_value(&ev);
+                                                        draft_text.set(val.clone());
+                                                        schedule_local_autosave(val);
+                                                    }
                                                 />
                                                 <Show when=move || prefs.enable_sent_via_axiom.get()>
                                                     <div

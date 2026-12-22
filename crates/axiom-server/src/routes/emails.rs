@@ -19,7 +19,7 @@ use axiom_shared::{
     EmailActionSummaryDto, EmailAddressDto, EmailAttachmentSummaryDto, EmailDetailDto,
     EmailDetailQuery, EmailListItemDto, EmailListQuery, EmailListResponseDto, MarkReadRequest,
     MarkReadResponse, Priority, ReindexRequest, ReindexResponseDto, RequeueResponseDto, Sentiment,
-    ThreadMessageSummaryDto,
+    ThreadMessageSummaryDto, UpdateLocalDraftRequest, UpdateLocalDraftResponse,
 };
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -36,6 +36,7 @@ pub fn router() -> Router<AppState> {
         .route("/reindex-rag", post(reindex_emails_rag))
         .route("/{id}", get(get_email_detail).delete(delete_email))
         .route("/{id}/read", patch(mark_email_read))
+        .route("/{id}/draft", patch(update_local_draft))
         .route("/{id}/archive", post(archive_email))
         .route("/{id}/attachments/download-all", get(download_all_attachments))
         .route(
@@ -853,6 +854,51 @@ async fn mark_email_read(
     Ok(Json(MarkReadResponse {
         success: true,
         is_read,
+    }))
+}
+
+async fn update_local_draft(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateLocalDraftRequest>,
+) -> AppResult<Json<UpdateLocalDraftResponse>> {
+    if !user.role.can_write() {
+        return Err(AppError::Forbidden("Write permission required".to_string()));
+    }
+    if req.body_markdown.chars().count() > 50_000 {
+        return Err(AppError::BadRequest(
+            "Draft body cannot exceed 50000 characters".to_string(),
+        ));
+    }
+
+    let has_draft = !req.body_markdown.trim().is_empty();
+    let stored: Option<String> = if has_draft {
+        Some(req.body_markdown)
+    } else {
+        None
+    };
+    let uid = user.id.clone();
+    let eid = id.clone();
+
+    let updated = state
+        .db
+        .call(move |conn| {
+            let rows = conn.execute(
+                "UPDATE emails SET draft_reply = ?1 WHERE id = ?2 AND user_id = ?3 AND is_trashed = 0",
+                params![stored, eid, uid],
+            )?;
+            Ok(rows)
+        })
+        .await?;
+
+    if updated == 0 {
+        return Err(AppError::NotFound("Email not found".to_string()));
+    }
+
+    Ok(Json(UpdateLocalDraftResponse {
+        saved: true,
+        has_draft,
     }))
 }
 

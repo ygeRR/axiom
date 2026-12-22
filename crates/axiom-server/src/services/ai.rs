@@ -2985,7 +2985,7 @@ pub fn sanitize_prompt_xml_delimiters(input: &str) -> String {
     static XML_BOUNDARY_RE: OnceLock<Regex> = OnceLock::new();
     let re = XML_BOUNDARY_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)<(\s*/?\s*(?:email_data|attachments|threads_data|projects_context|existing_projects|project_context)\b)",
+            r"(?i)<(\s*/?\s*(?:email_data|attachments|threads_data|thread_context|projects_context|existing_projects|project_context|current_draft|user_instructions|compose_context)\b)",
         )
         .expect("valid prompt XML boundary regex")
     });

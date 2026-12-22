@@ -3029,3 +3029,63 @@ h3 { font-size: 1.1rem; line-height: 1.45rem; }
 [data-theme="colorful"] .axiom-brand-logo .axiom-logo-dark {
   display: none;
 }
+
+/* ── Guided AI Draft Assistance Bar ── */
+.ai-draft-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+}
+
+.ai-draft-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.ai-draft-hint-input {
+  flex: 1 1 200px;
+  min-width: 0;
+  padding: 0.42rem 0.65rem;
+  font-size: 0.8rem;
+}
+
+.ai-draft-chips-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--border-light);
+}
+
+.ai-draft-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.ai-draft-chip:hover:not(:disabled) {
+  background: var(--bg-glass-hover);
+  border-color: var(--accent-primary);
+  color: var(--text-primary);
+}
+
+.ai-draft-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

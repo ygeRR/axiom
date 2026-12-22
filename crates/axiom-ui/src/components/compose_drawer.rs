@@ -1,4 +1,5 @@
-use crate::api::{api_get, api_post_json, format_tr_datetime};
+use crate::api::{api_get, api_patch_json, api_post_json, format_tr_datetime};
+use crate::components::ai_draft_bar::{AiDraftBar, DraftBarAction};
 use crate::components::email_viewer::ComposeLaunchPayload;
 use crate::components::select::{CustomSelect, SelectOption};
 use crate::context::{use_preferences, use_undo_send};
@@ -6,11 +7,14 @@ use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use axiom_shared::{
     render_outbound_preview_html, ComposeForwardRequest, ComposeMode, ComposeQueuedResponse,
-    ComposeReplyRequest, ComposeSendRequest, EmailAccountDto, EmailDetailDto,
+    ComposeReplyRequest, ComposeSendRequest, DraftMode, EmailAccountDto, EmailDetailDto,
+    GenerateDraftRequest, GenerateDraftResponse, GenerateNewDraftRequest, GenerateNewDraftResponse,
     OutboundAttachmentInput, RecipientDto, SaveDraftResponse, SaveNewDraftRequest,
-    SaveProviderDraftRequest, APP_REPOSITORY_URL,
+    SaveProviderDraftRequest, UpdateLocalDraftRequest, UpdateLocalDraftResponse,
+    APP_REPOSITORY_URL,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use gloo_timers::future::TimeoutFuture;
 use js_sys::{ArrayBuffer, Uint8Array};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -56,6 +60,14 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
     let body_md = RwSignal::new(String::new());
     let attachments = RwSignal::new(Vec::<OutboundAttachmentInput>::new());
     let sending = RwSignal::new(false);
+    let generating_draft = RwSignal::new(false);
+    let draft_tone = RwSignal::new("professional".to_string());
+    let undo_stack = RwSignal::new(Vec::<String>::new());
+    let assist_success_nonce = RwSignal::new(0u64);
+    let draft_gen = RwSignal::new(0u64);
+    let last_saved_reply = RwSignal::new(String::new());
+    let autosave_seq = RwSignal::new(0u64);
+    let autosave_badge = RwSignal::new(false);
     let err_msg = RwSignal::new(Option::<String>::None);
     let info_msg = RwSignal::new(Option::<String>::None);
     let orig_email = RwSignal::new(Option::<EmailDetailDto>::None);
@@ -70,6 +82,11 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
             orig_email.set(None);
             quote_expanded.set(true);
             preview_mode.set(false);
+            generating_draft.set(false);
+            undo_stack.set(Vec::new());
+            autosave_badge.set(false);
+            draft_gen.update(|n| *n = n.wrapping_add(1));
+            autosave_seq.update(|n| *n = n.wrapping_add(1));
             to_str.set(payload.to.clone());
             cc_str.set(payload.cc.clone());
             bcc_str.set(String::new());
@@ -82,8 +99,10 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                     .and_then(|ls| ls.get_item(DRAFT_STORAGE_KEY).ok().flatten())
                     .unwrap_or_default();
                 body_md.set(saved);
+                last_saved_reply.set(String::new());
             } else {
                 body_md.set(payload.body_markdown.clone());
+                last_saved_reply.set(payload.body_markdown.clone());
             }
 
             let preset_aid = payload.account_id.clone().unwrap_or_default();
@@ -124,6 +143,7 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                                     if let Some(ref existing_draft) = detail.draft_reply {
                                         if !existing_draft.trim().is_empty() {
                                             body_md.set(existing_draft.clone());
+                                            last_saved_reply.set(existing_draft.clone());
                                         }
                                     }
                                 }
@@ -147,6 +167,214 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
             if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
                 let _ = ls.set_item(DRAFT_STORAGE_KEY, &body);
             }
+        }
+    });
+
+    // Debounced local DB auto-save for Reply / ReplyAll modes (never pushes to Outlook)
+    let schedule_reply_autosave = move |new_body: String| {
+        let Some(payload) = launch.get_untracked() else {
+            return;
+        };
+        if !matches!(payload.mode, ComposeMode::Reply | ComposeMode::ReplyAll) {
+            return;
+        }
+        let Some(target_eid) = payload.email_id.filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        autosave_badge.set(false);
+        let my_seq = autosave_seq.get_untracked().wrapping_add(1);
+        autosave_seq.set(my_seq);
+        spawn_local(async move {
+            TimeoutFuture::new(1200).await;
+            if autosave_seq.try_get_untracked() != Some(my_seq)
+                || generating_draft.try_get_untracked() == Some(true)
+            {
+                return;
+            }
+            let still_same = launch
+                .try_get_untracked()
+                .flatten()
+                .and_then(|p| p.email_id)
+                .as_deref()
+                == Some(target_eid.as_str());
+            if !still_same {
+                return;
+            }
+            if last_saved_reply.try_get_untracked().as_deref() == Some(new_body.as_str()) {
+                return;
+            }
+            if api_patch_json::<UpdateLocalDraftResponse, _>(
+                &format!("/emails/{target_eid}/draft"),
+                &UpdateLocalDraftRequest {
+                    body_markdown: new_body.clone(),
+                },
+            )
+            .await
+            .is_ok()
+                && autosave_seq.try_get_untracked() == Some(my_seq)
+            {
+                if last_saved_reply.try_get_untracked().is_some() {
+                    last_saved_reply.set(new_body);
+                }
+                if autosave_badge.try_get_untracked().is_some() {
+                    autosave_badge.set(true);
+                }
+            }
+        });
+    };
+
+    let run_compose_ai = Callback::new(move |action: DraftBarAction| {
+        let Some(payload) = launch.get_untracked() else {
+            return;
+        };
+        if generating_draft.get_untracked() || sending.get_untracked() {
+            return;
+        }
+        let existing = body_md.get_untracked();
+        let tone_sel = draft_tone.get_untracked();
+        let current_draft = if action.regenerate || existing.trim().is_empty() {
+            None
+        } else {
+            Some(existing.clone())
+        };
+        let instructions = (!action.instructions.trim().is_empty())
+            .then(|| action.instructions.trim().to_string());
+
+        let my_gen = draft_gen.get_untracked().wrapping_add(1);
+        draft_gen.set(my_gen);
+        generating_draft.set(true);
+        err_msg.set(None);
+        info_msg.set(None);
+        autosave_badge.set(false);
+
+        match (payload.mode, payload.email_id.filter(|s| !s.trim().is_empty())) {
+            (ComposeMode::Reply | ComposeMode::ReplyAll | ComposeMode::Forward, Some(target_eid)) => {
+                let draft_mode = match payload.mode {
+                    ComposeMode::ReplyAll => DraftMode::ReplyAll,
+                    ComposeMode::Forward => DraftMode::Forward,
+                    _ => DraftMode::Reply,
+                };
+                spawn_local(async move {
+                    match api_post_json::<GenerateDraftResponse, _>(
+                        "/compose/draft",
+                        &GenerateDraftRequest {
+                            email_id: target_eid,
+                            tone: Some(tone_sel),
+                            instructions,
+                            current_draft,
+                            mode: Some(draft_mode),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            if draft_gen.try_get_untracked() == Some(my_gen)
+                                && body_md.try_get_untracked().is_some()
+                            {
+                                if !existing.trim().is_empty() && existing != res.draft {
+                                    undo_stack.update(|stack| {
+                                        if stack.len() >= 10 {
+                                            stack.remove(0);
+                                        }
+                                        stack.push(existing);
+                                    });
+                                }
+                                body_md.set(res.draft.clone());
+                                if draft_mode != DraftMode::Forward {
+                                    last_saved_reply.set(res.draft);
+                                    autosave_seq.update(|n| *n = n.wrapping_add(1));
+                                }
+                                assist_success_nonce.update(|n| *n = n.wrapping_add(1));
+                                info_msg.set(Some(i18n.t("emailDetail.draftGenerated")));
+                            }
+                        }
+                        Err(e) => {
+                            if draft_gen.try_get_untracked() == Some(my_gen)
+                                && err_msg.try_get_untracked().is_some()
+                            {
+                                err_msg.set(Some(e));
+                            }
+                        }
+                    }
+                    if draft_gen.try_get_untracked() == Some(my_gen)
+                        && generating_draft.try_get_untracked().is_some()
+                    {
+                        generating_draft.set(false);
+                    }
+                });
+            }
+            _ => {
+                let aid = account_id.get_untracked();
+                let to = parse_recipient_list(&to_str.get_untracked());
+                let cc = parse_recipient_list(&cc_str.get_untracked());
+                let cur_subject = subject.get_untracked();
+                spawn_local(async move {
+                    match api_post_json::<GenerateNewDraftResponse, _>(
+                        "/compose/draft-new",
+                        &GenerateNewDraftRequest {
+                            account_id: aid,
+                            to,
+                            cc,
+                            subject: cur_subject,
+                            tone: Some(tone_sel),
+                            instructions,
+                            current_draft,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            if draft_gen.try_get_untracked() == Some(my_gen)
+                                && body_md.try_get_untracked().is_some()
+                            {
+                                if !existing.trim().is_empty() && existing != res.draft {
+                                    undo_stack.update(|stack| {
+                                        if stack.len() >= 10 {
+                                            stack.remove(0);
+                                        }
+                                        stack.push(existing);
+                                    });
+                                }
+                                body_md.set(res.draft);
+                                let mut filled_subject = false;
+                                if subject.get_untracked().trim().is_empty() {
+                                    if let Some(suggested_subj) = res.subject {
+                                        if !suggested_subj.trim().is_empty() {
+                                            subject.set(suggested_subj);
+                                            filled_subject = true;
+                                        }
+                                    }
+                                }
+                                assist_success_nonce.update(|n| *n = n.wrapping_add(1));
+                                info_msg.set(Some(if filled_subject {
+                                    i18n.t("draftAssist.subjectSuggested")
+                                } else {
+                                    i18n.t("emailDetail.draftGenerated")
+                                }));
+                            }
+                        }
+                        Err(e) => {
+                            if draft_gen.try_get_untracked() == Some(my_gen)
+                                && err_msg.try_get_untracked().is_some()
+                            {
+                                err_msg.set(Some(e));
+                            }
+                        }
+                    }
+                    if draft_gen.try_get_untracked() == Some(my_gen)
+                        && generating_draft.try_get_untracked().is_some()
+                    {
+                        generating_draft.set(false);
+                    }
+                });
+            }
+        }
+    });
+
+    let undo_compose_draft = Callback::new(move |_: ()| {
+        if let Some(prev) = undo_stack.try_update(|stack| stack.pop()).flatten() {
+            body_md.set(prev.clone());
+            schedule_reply_autosave(prev);
         }
     });
 
@@ -318,7 +546,15 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
             };
             sending.set(false);
             match res {
-                Ok(_) => info_msg.set(Some(i18n.t("emailDetail.draftSaved"))),
+                Ok(_) => {
+                    if matches!(payload.mode, ComposeMode::Reply | ComposeMode::ReplyAll)
+                        && last_saved_reply.try_get_untracked().is_some()
+                    {
+                        last_saved_reply.set(body_md.get_untracked());
+                        autosave_badge.set(false);
+                    }
+                    info_msg.set(Some(i18n.t("emailDetail.draftSaved")));
+                }
                 Err(e) => err_msg.set(Some(e)),
             }
         });
@@ -464,8 +700,15 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                         </div>
 
                         <div>
-                            <div class="flex items-center justify-between gap-2 mb-1">
-                                <label class="input-label m-0">{tr!(i18n, "compose.bodyMarkdown")}</label>
+                            <div class="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                                <div class="flex items-center gap-2">
+                                    <label class="input-label m-0">{tr!(i18n, "compose.bodyMarkdown")}</label>
+                                    <Show when=move || autosave_badge.get()>
+                                        <span class="badge badge-muted text-xs">
+                                            {tr!(i18n, "draftAssist.autoSaved")}
+                                        </span>
+                                    </Show>
+                                </div>
                                 <div class="flex items-center gap-1">
                                     <button
                                         type="button"
@@ -485,6 +728,19 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                                     </button>
                                 </div>
                             </div>
+
+                            <div class="mb-2">
+                                <AiDraftBar
+                                    has_draft=Signal::derive(move || !body_md.get().trim().is_empty())
+                                    busy=Signal::derive(move || generating_draft.get())
+                                    tone=draft_tone
+                                    can_undo=Signal::derive(move || !undo_stack.get().is_empty())
+                                    success_nonce=Signal::derive(move || assist_success_nonce.get())
+                                    on_submit=run_compose_ai
+                                    on_undo=undo_compose_draft
+                                />
+                            </div>
+
                             <Show
                                 when=move || preview_mode.get()
                                 fallback=move || view! {
@@ -492,9 +748,14 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                                         <textarea
                                             class="input-field"
                                             rows="8"
+                                            disabled=move || generating_draft.get()
                                             placeholder=move || i18n.t("inbox.composeBody")
                                             prop:value=move || body_md.get()
-                                            on:input=move |ev| body_md.set(event_target_value(&ev))
+                                            on:input=move |ev| {
+                                                let val = event_target_value(&ev);
+                                                body_md.set(val.clone());
+                                                schedule_reply_autosave(val);
+                                            }
                                         />
                                         <Show when=move || prefs.enable_sent_via_axiom.get()>
                                             <div
