@@ -159,6 +159,7 @@ pub struct AppState {
     pub stream_tickets: StreamTicketStore,
     pub oauth_states: OAuthStateStore,
     pub shutdown_requested: Arc<AtomicBool>,
+    pub restart_requested: Arc<AtomicBool>,
     pub shutdown_token: CancellationToken,
 }
 
@@ -171,6 +172,7 @@ impl AppState {
         }
 
         std::fs::create_dir_all(data_dir)?;
+        crate::services::backup::apply_pending_restore_if_present(data_dir)?;
         std::fs::create_dir_all(data_dir.join("storage"))?;
 
         let db = DbPool::new(data_dir.join("sqlite.db"))?;
@@ -349,6 +351,7 @@ impl AppState {
             stream_tickets,
             oauth_states,
             shutdown_requested: Arc::new(AtomicBool::new(false)),
+            restart_requested: Arc::new(AtomicBool::new(false)),
             shutdown_token,
         })
     }

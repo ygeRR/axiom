@@ -2,6 +2,7 @@ pub mod agy_cli;
 pub mod ai;
 pub mod ai_queue;
 pub mod audit;
+pub mod backup;
 pub mod chat_agent;
 pub mod crypto;
 pub mod digest;

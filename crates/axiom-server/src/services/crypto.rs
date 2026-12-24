@@ -33,6 +33,16 @@ impl CryptoService {
         Ok(Self { master_key })
     }
 
+    pub fn from_raw_key_bytes(bytes: [u8; 32]) -> Self {
+        Self {
+            master_key: Zeroizing::new(bytes),
+        }
+    }
+
+    pub fn export_master_key_hex(&self) -> Zeroizing<String> {
+        Zeroizing::new(hex::encode(self.master_key.as_ref()))
+    }
+
     pub fn jwt_secret(&self) -> Zeroizing<Vec<u8>> {
         if let Ok(env_secret) = std::env::var("JWT_SECRET") {
             let trimmed = env_secret.trim();

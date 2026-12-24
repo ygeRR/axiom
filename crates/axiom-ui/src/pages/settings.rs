@@ -1,4 +1,7 @@
-use crate::api::{api_delete, api_get, api_post_json, api_put_json, format_tr_datetime};
+use crate::api::{
+    api_delete, api_get, api_post_download_blob_auto, api_post_form_data, api_post_json,
+    api_put_json, clear_tokens, format_tr_datetime,
+};
 use crate::components::select::{CustomSelect, SelectOption};
 use crate::context::{use_auth, use_preferences};
 use crate::i18n::use_i18n;
@@ -7,10 +10,12 @@ use crate::pages::accounts::AccountsPage;
 use crate::pages::providers::ProvidersPage;
 use axiom_shared::{
     app_version_tag, AiTone, AuditLogEntry, AuditLogsResponse, ChannelKind, ChannelTestResultDto,
-    CreateChannelRequest, DailyPlanDto, GenerateDailyPlanRequest, NotificationChannelDto,
-    ReindexRequest, ReindexResponseDto, RequeueResponseDto, UpdateChannelRequest, UserSettingsDto,
-    VersionResponse, APP_LICENSE, APP_LICENSE_NAME, APP_LICENSE_URL, APP_REPOSITORY_URL,
+    CreateChannelRequest, DailyPlanDto, ExportBackupRequest, GenerateDailyPlanRequest,
+    ImportBackupResponseDto, NotificationChannelDto, ReindexRequest, ReindexResponseDto,
+    RequeueResponseDto, UpdateChannelRequest, UserSettingsDto, VersionResponse, APP_LICENSE,
+    APP_LICENSE_NAME, APP_LICENSE_URL, APP_REPOSITORY_URL,
 };
+use gloo_timers::future::TimeoutFuture;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
@@ -79,6 +84,20 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
     let maint_msg = RwSignal::new(String::new());
     let maint_err = RwSignal::new(String::new());
     let confirm_full_reset = RwSignal::new(false);
+
+    // Workspace Backup & Restore State (Maintenance)
+    let backup_include_attachments = RwSignal::new(true);
+    let backup_encrypt_enabled = RwSignal::new(false);
+    let backup_export_passphrase = RwSignal::new(String::new());
+    let backup_export_passphrase_confirm = RwSignal::new(String::new());
+    let backup_exporting = RwSignal::new(false);
+
+    let backup_file_input_ref = NodeRef::<leptos::html::Input>::new();
+    let backup_selected_name = RwSignal::new(String::new());
+    let backup_import_encrypted = RwSignal::new(false);
+    let backup_import_passphrase = RwSignal::new(String::new());
+    let confirm_backup_import = RwSignal::new(false);
+    let backup_importing = RwSignal::new(false);
 
     // System Logs State
     let audit_logs = RwSignal::new(Vec::<AuditLogEntry>::new());
@@ -461,6 +480,133 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                 Err(e) => maint_err.set(e),
             }
             maint_busy.set(false);
+        });
+    };
+
+    let run_backup_export = move |_| {
+        if backup_exporting.get_untracked() || backup_importing.get_untracked() {
+            return;
+        }
+        maint_msg.set(String::new());
+        maint_err.set(String::new());
+
+        let encrypt = backup_encrypt_enabled.get_untracked();
+        let passphrase = if encrypt {
+            let pw = backup_export_passphrase.get_untracked();
+            let pw_confirm = backup_export_passphrase_confirm.get_untracked();
+            if pw.chars().count() < 8 {
+                maint_err.set(i18n.t("settings.passwordMinLengthErr"));
+                return;
+            }
+            if pw != pw_confirm {
+                maint_err.set(i18n.t("settings.backupPassphraseMismatch"));
+                return;
+            }
+            Some(pw)
+        } else {
+            None
+        };
+
+        let req = ExportBackupRequest {
+            include_attachments: backup_include_attachments.get_untracked(),
+            encrypt_with_passphrase: encrypt,
+            passphrase,
+        };
+
+        backup_exporting.set(true);
+        spawn_local(async move {
+            match api_post_download_blob_auto("/backup/export", &req, "axiom-backup.zip").await {
+                Ok(filename) => {
+                    maint_msg.set(i18n.tf("settings.backupExportSuccess", &[("file", &filename)]));
+                    backup_export_passphrase.set(String::new());
+                    backup_export_passphrase_confirm.set(String::new());
+                }
+                Err(e) => maint_err.set(e),
+            }
+            if backup_exporting.try_get_untracked().is_some() {
+                backup_exporting.set(false);
+            }
+        });
+    };
+
+    let run_backup_import = move |_| {
+        if backup_importing.get_untracked() || backup_exporting.get_untracked() {
+            return;
+        }
+        maint_msg.set(String::new());
+        maint_err.set(String::new());
+
+        let Some(input_el) = backup_file_input_ref.get_untracked() else {
+            maint_err.set(i18n.t("settings.backupSelectFileErr"));
+            return;
+        };
+        let Some(file) = input_el.files().and_then(|fl| fl.get(0)) else {
+            maint_err.set(i18n.t("settings.backupSelectFileErr"));
+            return;
+        };
+
+        let fd = match web_sys::FormData::new() {
+            Ok(f) => f,
+            Err(e) => {
+                maint_err.set(format!("FormData error: {e:?}"));
+                return;
+            }
+        };
+        if let Err(e) = fd.append_with_blob_and_filename("file", &file, &file.name()) {
+            maint_err.set(format!("Failed attaching file: {e:?}"));
+            return;
+        }
+        if backup_import_encrypted.get_untracked() {
+            let pw = backup_import_passphrase.get_untracked();
+            if pw.trim().is_empty() {
+                maint_err.set(i18n.t("settings.backupImportPassphraseRequired"));
+                return;
+            }
+            let _ = fd.append_with_str("passphrase", &pw);
+        }
+
+        confirm_backup_import.set(false);
+        backup_importing.set(true);
+        spawn_local(async move {
+            match api_post_form_data::<ImportBackupResponseDto>("/backup/import", &fd).await {
+                Ok(res) => {
+                    maint_msg.set(i18n.tf(
+                        "settings.backupImportSuccessRestarting",
+                        &[
+                            ("emails", &res.stats.emails.to_string()),
+                            ("projects", &res.stats.projects.to_string()),
+                        ],
+                    ));
+                    backup_import_passphrase.set(String::new());
+                    clear_tokens();
+
+                    if res.restart_initiated {
+                        TimeoutFuture::new(1600).await;
+                        for _ in 0..24 {
+                            if api_get::<Value>("/health").await.is_ok() {
+                                if let Some(win) = web_sys::window() {
+                                    let _ = win.location().set_href("/login");
+                                }
+                                return;
+                            }
+                            TimeoutFuture::new(500).await;
+                        }
+                    }
+                    if backup_importing.try_get_untracked().is_some() {
+                        backup_importing.set(false);
+                    }
+                }
+                Err(e) => {
+                    let lower = e.to_ascii_lowercase();
+                    if lower.contains("encrypted") || lower.contains("passphrase") {
+                        backup_import_encrypted.set(true);
+                    }
+                    maint_err.set(e);
+                    if backup_importing.try_get_untracked().is_some() {
+                        backup_importing.set(false);
+                    }
+                }
+            }
         });
     };
 
@@ -1319,6 +1465,203 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                 </Show>
                             </div>
                         </div>
+
+                        // Workspace Backup & Restore Card (Admin Maintenance)
+                        <Show when=move || auth.is_admin()>
+                            <div class="glass-panel p-6 flex-col gap-4">
+                                <div>
+                                    <h3 class="m-0 flex items-center gap-2">
+                                        <Icon kind=IconKind::Archive size=17 style="color: var(--accent-primary);" />
+                                        {tr!(i18n, "settings.backupTitle")}
+                                    </h3>
+                                    <p class="text-xs text-secondary m-0 mt-1">
+                                        {tr!(i18n, "settings.backupDesc")}
+                                    </p>
+                                </div>
+
+                                <div class="grid-2col">
+                                    // Export Column
+                                    <div
+                                        class="p-4 flex-col gap-3"
+                                        style="border-radius: var(--radius-md); background: var(--bg-tertiary); border: 1px solid var(--border-light);"
+                                    >
+                                        <div class="font-semibold text-sm flex items-center gap-2">
+                                            <Icon kind=IconKind::Download size=14 style="color: var(--accent-primary);" />
+                                            {tr!(i18n, "settings.backupExportHeading")}
+                                        </div>
+
+                                        <label class="flex items-center gap-2 text-xs cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=move || backup_include_attachments.get()
+                                                on:change=move |ev| backup_include_attachments.set(event_target_checked(&ev))
+                                            />
+                                            <span>{tr!(i18n, "settings.backupIncludeAttachments")}</span>
+                                        </label>
+
+                                        <label class="flex items-center gap-2 text-xs cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=move || backup_encrypt_enabled.get()
+                                                on:change=move |ev| {
+                                                    let checked = event_target_checked(&ev);
+                                                    backup_encrypt_enabled.set(checked);
+                                                    if !checked {
+                                                        backup_export_passphrase.set(String::new());
+                                                        backup_export_passphrase_confirm.set(String::new());
+                                                    }
+                                                }
+                                            />
+                                            <span>{tr!(i18n, "settings.backupEncryptCheckbox")}</span>
+                                        </label>
+
+                                        <Show
+                                            when=move || backup_encrypt_enabled.get()
+                                            fallback=move || view! {
+                                                <p class="text-xs text-muted m-0">
+                                                    {tr!(i18n, "settings.backupPlainKeyHint")}
+                                                </p>
+                                            }
+                                        >
+                                            <div class="flex-col gap-2">
+                                                <input
+                                                    type="password"
+                                                    class="input-field"
+                                                    placeholder=move || i18n.t("settings.backupPassphrasePlaceholder")
+                                                    prop:value=move || backup_export_passphrase.get()
+                                                    on:input=move |ev| backup_export_passphrase.set(event_target_value(&ev))
+                                                />
+                                                <input
+                                                    type="password"
+                                                    class="input-field"
+                                                    placeholder=move || i18n.t("settings.backupPassphraseConfirmPlaceholder")
+                                                    prop:value=move || backup_export_passphrase_confirm.get()
+                                                    on:input=move |ev| backup_export_passphrase_confirm.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                        </Show>
+
+                                        <div class="flex justify-start pt-1">
+                                            <button
+                                                type="button"
+                                                class="btn btn-primary btn-sm rounded-full"
+                                                disabled=move || backup_exporting.get() || backup_importing.get()
+                                                on:click=run_backup_export
+                                            >
+                                                <Icon kind=IconKind::Download size=13 />
+                                                {move || if backup_exporting.get() {
+                                                    i18n.t("settings.backupExportingBtn")
+                                                } else {
+                                                    i18n.t("settings.backupExportBtn")
+                                                }}
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    // Import Column
+                                    <div
+                                        class="p-4 flex-col gap-3"
+                                        style="border-radius: var(--radius-md); background: var(--bg-tertiary); border: 1px solid var(--border-light);"
+                                    >
+                                        <div class="font-semibold text-sm flex items-center gap-2">
+                                            <Icon kind=IconKind::Database size=14 style="color: var(--accent-primary);" />
+                                            {tr!(i18n, "settings.backupImportHeading")}
+                                        </div>
+
+                                        <div>
+                                            <input
+                                                node_ref=backup_file_input_ref
+                                                type="file"
+                                                accept=".zip,application/zip"
+                                                class="input-field text-xs"
+                                                disabled=move || backup_importing.get() || backup_exporting.get()
+                                                on:change=move |_| {
+                                                    confirm_backup_import.set(false);
+                                                    let fname = backup_file_input_ref
+                                                        .get_untracked()
+                                                        .and_then(|el| el.files())
+                                                        .and_then(|fl| fl.get(0))
+                                                        .map(|f| f.name())
+                                                        .unwrap_or_default();
+                                                    backup_selected_name.set(fname);
+                                                }
+                                            />
+                                        </div>
+
+                                        <label class="flex items-center gap-2 text-xs cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=move || backup_import_encrypted.get()
+                                                on:change=move |ev| {
+                                                    let checked = event_target_checked(&ev);
+                                                    backup_import_encrypted.set(checked);
+                                                    if !checked {
+                                                        backup_import_passphrase.set(String::new());
+                                                    }
+                                                }
+                                            />
+                                            <span>{tr!(i18n, "settings.backupImportEncryptedCheckbox")}</span>
+                                        </label>
+
+                                        <Show when=move || backup_import_encrypted.get()>
+                                            <input
+                                                type="password"
+                                                class="input-field"
+                                                placeholder=move || i18n.t("settings.backupImportPassphrasePlaceholder")
+                                                prop:value=move || backup_import_passphrase.get()
+                                                on:input=move |ev| backup_import_passphrase.set(event_target_value(&ev))
+                                            />
+                                        </Show>
+
+                                        <p class="text-xs text-muted m-0">
+                                            {tr!(i18n, "settings.backupImportSafetyHint")}
+                                        </p>
+
+                                        <div class="flex items-center gap-2 flex-wrap pt-1">
+                                            <Show
+                                                when=move || confirm_backup_import.get()
+                                                fallback=move || view! {
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-secondary btn-sm rounded-full"
+                                                        disabled=move || {
+                                                            backup_importing.get()
+                                                                || backup_exporting.get()
+                                                                || backup_selected_name.get().trim().is_empty()
+                                                        }
+                                                        on:click=move |_| confirm_backup_import.set(true)
+                                                    >
+                                                        <Icon kind=IconKind::Archive size=13 />
+                                                        {move || if backup_importing.get() {
+                                                            i18n.t("settings.backupImportingBtn")
+                                                        } else {
+                                                            i18n.t("settings.backupImportBtn")
+                                                        }}
+                                                    </button>
+                                                }
+                                            >
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-primary btn-sm rounded-full"
+                                                    disabled=move || backup_importing.get()
+                                                    on:click=run_backup_import
+                                                >
+                                                    {tr!(i18n, "settings.backupImportConfirmBtn")}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-ghost btn-sm rounded-full"
+                                                    disabled=move || backup_importing.get()
+                                                    on:click=move |_| confirm_backup_import.set(false)
+                                                >
+                                                    {tr!(i18n, "common.cancel")}
+                                                </button>
+                                            </Show>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </Show>
 
                         // Stop Server Process Card (Criterion Parity)
                         <Show when=move || auth.is_admin()>

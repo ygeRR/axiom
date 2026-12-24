@@ -401,6 +401,133 @@ pub async fn api_download_blob_auto(path: &str, fallback_filename: &str) -> Resu
     Ok(resolved_name)
 }
 
+pub async fn api_post_download_blob_auto<B: Serialize>(
+    path: &str,
+    body: &B,
+    fallback_filename: &str,
+) -> Result<String, String> {
+    let win = web_sys::window().ok_or_else(|| "Missing browser window".to_string())?;
+    let rel_path = path.strip_prefix("/api").unwrap_or(path);
+    let url = format!("{API_BASE}{rel_path}");
+    let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
+
+    let mut resp_opt: Option<WebResponse> = None;
+    for attempt in 0..2 {
+        let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
+        headers
+            .set("Content-Type", "application/json")
+            .map_err(|e| format!("{e:?}"))?;
+        if let Some(tok) = read_storage(TOKEN_STORAGE_KEY) {
+            headers
+                .set("Authorization", &format!("Bearer {tok}"))
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        let init = RequestInit::new();
+        init.set_method("POST");
+        init.set_credentials(RequestCredentials::Include);
+        init.set_headers(&headers);
+        init.set_body(&wasm_bindgen::JsValue::from_str(&payload));
+
+        let req =
+            WebRequest::new_with_str_and_init(&url, &init).map_err(|e| format!("{e:?}"))?;
+        let resp_js = JsFuture::from(win.fetch_with_request(&req))
+            .await
+            .map_err(|e| format!("Export failed: {e:?}"))?;
+        let resp: WebResponse = resp_js.dyn_into().map_err(|e| format!("{e:?}"))?;
+        if resp.status() == 401 && attempt == 0 && try_refresh_session().await {
+            continue;
+        }
+        resp_opt = Some(resp);
+        break;
+    }
+
+    let resp = resp_opt.ok_or_else(|| "Unauthorized".to_string())?;
+    let status = resp.status();
+    if !resp.ok() {
+        let text_js = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
+            .await
+            .unwrap_or_else(|_| "".into());
+        let txt = text_js.as_string().unwrap_or_default();
+        return Err(extract_error_message(&txt, status));
+    }
+
+    let resolved_name = resp
+        .headers()
+        .get("content-disposition")
+        .ok()
+        .flatten()
+        .and_then(|cd| parse_content_disposition_filename(&cd))
+        .unwrap_or_else(|| fallback_filename.to_string());
+
+    let blob_js = JsFuture::from(resp.blob().map_err(|e| format!("{e:?}"))?)
+        .await
+        .map_err(|e| format!("Blob conversion failed: {e:?}"))?;
+    let blob: web_sys::Blob = blob_js.dyn_into().map_err(|e| format!("{e:?}"))?;
+    let obj_url =
+        web_sys::Url::create_object_url_with_blob(&blob).map_err(|e| format!("{e:?}"))?;
+
+    if let Some(doc) = win.document() {
+        if let Ok(el) = doc.create_element("a") {
+            if let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>() {
+                anchor.set_href(&obj_url);
+                anchor.set_download(&resolved_name);
+                if let Some(body_el) = doc.body() {
+                    let _ = body_el.append_child(&anchor);
+                    anchor.click();
+                    let _ = body_el.remove_child(&anchor);
+                } else {
+                    anchor.click();
+                }
+            }
+        }
+    }
+    let _ = web_sys::Url::revoke_object_url(&obj_url);
+    Ok(resolved_name)
+}
+
+pub async fn api_post_form_data<T: DeserializeOwned>(
+    path: &str,
+    form_data: &web_sys::FormData,
+) -> Result<T, String> {
+    let win = web_sys::window().ok_or_else(|| "Missing browser window".to_string())?;
+    let rel_path = path.strip_prefix("/api").unwrap_or(path);
+    let url = format!("{API_BASE}{rel_path}");
+
+    for attempt in 0..2 {
+        let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
+        if let Some(tok) = read_storage(TOKEN_STORAGE_KEY) {
+            headers
+                .set("Authorization", &format!("Bearer {tok}"))
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        let init = RequestInit::new();
+        init.set_method("POST");
+        init.set_credentials(RequestCredentials::Include);
+        init.set_headers(&headers);
+        init.set_body(form_data.as_ref());
+
+        let req =
+            WebRequest::new_with_str_and_init(&url, &init).map_err(|e| format!("{e:?}"))?;
+        let resp_js = JsFuture::from(win.fetch_with_request(&req))
+            .await
+            .map_err(|e| format!("Upload failed: {e:?}"))?;
+        let resp: WebResponse = resp_js.dyn_into().map_err(|e| format!("{e:?}"))?;
+        let status = resp.status();
+        if status == 401 && attempt == 0 && try_refresh_session().await {
+            continue;
+        }
+        let text_js = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let text = text_js.as_string().unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(extract_error_message(&text, status));
+        }
+        return serde_json::from_str::<T>(&text).map_err(|e| format!("JSON parse error: {e}"));
+    }
+    Err("Unauthorized".to_string())
+}
+
 pub fn copy_text_to_clipboard(text: &str) {
     if let Some(win) = web_sys::window() {
         let clipboard = win.navigator().clipboard();

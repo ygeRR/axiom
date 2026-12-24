@@ -1496,6 +1496,63 @@ pub struct UpdateLocalDraftResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportBackupRequest {
+    #[serde(default = "default_true")]
+    pub include_attachments: bool,
+    #[serde(default)]
+    pub encrypt_with_passphrase: bool,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+}
+
+impl Default for ExportBackupRequest {
+    fn default() -> Self {
+        Self {
+            include_attachments: true,
+            encrypt_with_passphrase: false,
+            passphrase: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupStatsDto {
+    #[serde(default)]
+    pub emails: usize,
+    #[serde(default)]
+    pub projects: usize,
+    #[serde(default)]
+    pub attachments: usize,
+    #[serde(default)]
+    pub storage_blobs: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupManifestDto {
+    pub format_version: u32,
+    pub app_version: String,
+    pub schema_version: i64,
+    pub created_at: String,
+    pub encrypted_master_key: bool,
+    pub includes_attachments: bool,
+    #[serde(default)]
+    pub stats: BackupStatsDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBackupResponseDto {
+    pub staged: bool,
+    pub restart_initiated: bool,
+    pub backup_created_at: String,
+    pub stats: BackupStatsDto,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ComposeQueuedResponse {
     pub id: String,
     pub pending_id: String,

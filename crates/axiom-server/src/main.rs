@@ -10,6 +10,7 @@ use axiom_shared::app_version_tag;
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -68,12 +69,46 @@ fn resolve_portable_dir(configured: &Path) -> PathBuf {
     configured.to_path_buf()
 }
 
+fn respawn_self_if_requested(restart_requested: &AtomicBool) {
+    if !restart_requested.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        tracing::error!("Self-restart requested after backup import, but current_exe() failed");
+        return;
+    };
+    let forwarded_args: Vec<std::ffi::OsString> = std::env::args_os()
+        .skip(1)
+        .filter(|a| a != "--open")
+        .collect();
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&forwarded_args).env("AXIOM_RESTARTING", "1");
+    match cmd.spawn() {
+        Ok(child) => {
+            tracing::info!(
+                pid = child.id(),
+                exe = %exe.display(),
+                "Spawned replacement Axiom process to apply imported backup"
+            );
+        }
+        Err(err) => {
+            tracing::error!(%err, exe = %exe.display(), "Failed spawning replacement Axiom process");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     #[cfg(not(windows))]
     #[allow(deprecated)]
     {
         let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
+    let is_restarting = std::env::var("AXIOM_RESTARTING").ok().as_deref() == Some("1");
+    if is_restarting {
+        // Give the exiting parent process time to release Windows file handles and TCP port
+        tokio::time::sleep(Duration::from_millis(450)).await;
     }
 
     let attached_cli = attach_parent_console_if_cli_invoked();
@@ -99,6 +134,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     if let Some(new_pw) = args.reset_admin_password.as_deref() {
+        let _ = axiom_server::services::backup::apply_pending_restore_if_present(&data_dir);
         if new_pw.len() < 8 {
             anyhow::bail!("--reset-admin-password must be at least 8 characters");
         }
@@ -174,6 +210,8 @@ async fn main() -> anyhow::Result<()> {
     let ai_queue_for_shutdown = state.ai_queue.clone();
     let owa_for_exit = state.owa_sessions.clone();
     let owa_for_post_serve = state.owa_sessions.clone();
+    let restart_for_exit = state.restart_requested.clone();
+    let restart_for_post_serve = state.restart_requested.clone();
 
     let drain_guard = CancellationToken::new();
     let drain_listener = drain_guard.clone();
@@ -188,23 +226,44 @@ async fn main() -> anyhow::Result<()> {
                 Ok(())
             })
             .await;
+        respawn_self_if_requested(&restart_for_exit);
         std::process::exit(0);
     });
 
     let app = build_app_router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(err) => {
-            tracing::error!(%addr, %err, "Failed to bind HTTP listener");
-            if cfg!(windows) && !attached_cli && !args.no_tray {
-                show_startup_error_dialog(&format!(
-                    "Axiom could not bind to {addr}:\n\n{err}\n\nAnother Axiom instance may already be running on port {}.\nLog file: {}",
-                    args.port,
-                    log_sink.log_path().display()
-                ));
+    let listener = {
+        let max_attempts = if is_restarting { 12 } else { 1 };
+        let mut bound = None;
+        let mut last_err = None;
+        for attempt in 0..max_attempts {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => {
+                    bound = Some(l);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
             }
-            return Err(err.into());
+        }
+        match bound {
+            Some(l) => l,
+            None => {
+                let err = last_err.expect("bind attempted at least once");
+                tracing::error!(%addr, %err, "Failed to bind HTTP listener");
+                if cfg!(windows) && !attached_cli && !args.no_tray {
+                    show_startup_error_dialog(&format!(
+                        "Axiom could not bind to {addr}:\n\n{err}\n\nAnother Axiom instance may already be running on port {}.\nLog file: {}",
+                        args.port,
+                        log_sink.log_path().display()
+                    ));
+                }
+                return Err(err.into());
+            }
         }
     };
     tracing::info!(
@@ -252,6 +311,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .await;
     tracing::info!("Axiom server shut down cleanly with SQLite WAL checkpoint");
+    respawn_self_if_requested(&restart_for_post_serve);
 
     Ok(())
 }

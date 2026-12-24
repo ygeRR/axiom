@@ -4,6 +4,7 @@ pub mod ai_queue;
 pub mod attachments;
 pub mod audit;
 pub mod auth;
+pub mod backup;
 pub mod channels;
 pub mod chat;
 pub mod compose;
@@ -70,6 +71,7 @@ pub fn build_app_router(state: AppState) -> Router {
         .route("/version", get(version_handler))
         .route("/system/shutdown", post(shutdown_handler))
         .nest("/auth", auth::router())
+        .nest("/backup", backup::router())
         .nest("/users", users::router())
         .nest("/settings", settings::router())
         .nest("/audit", audit::router())
