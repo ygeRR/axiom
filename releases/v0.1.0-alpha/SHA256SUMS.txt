@@ -1,0 +1,6 @@
+fa8dd52730c2e70a6b12182fb1c09e20ffc5d755903b6ad4e56f9b3dc22e92dd  axiom-v0.1.0-alpha-windows-x86_64.zip
+46c10a8b834f8d7bdb70db9c6b2878929f87eb9dce2f76aab9c4419e00861ae2  axiom-v0.1.0-alpha-linux-x86_64.tar.gz
+7307724d03b8d510489f084886ddc8e899c6e07b0bb11734383e7fee75b57b6a  axiom-v0.1.0-alpha-windows-x86_64.exe
+0eebde61794a29db6d35372bee0ed28ed7bbb03aa14983846e933da9f402a073  axiom-v0.1.0-alpha-linux-x86_64
+c378d7e1d5b5cc262feb01d692616814d6cef3896ff8aabaf617e9c2e7216d55  axiom-v0.1.0-alpha-source.zip
+4d36efdc7ac160f88a5a09cc7ab260b46736c56882ead71ce37a3d18c9cee953  axiom-v0.1.0-alpha-source.tar.gz

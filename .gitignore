@@ -10,7 +10,10 @@ target/
 data/
 .tessdata/
 browser-profiles/
-releases/
+releases/**/axiom-v0.1 (1).0-alpha-linux-x86_64/
+!releases/*/*.tar.gz
+!releases/*/*.zip
+!releases/*/*.exe
 .env
 .env.*
 .master.key
