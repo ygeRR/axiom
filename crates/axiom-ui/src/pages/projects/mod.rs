@@ -3,7 +3,7 @@ pub mod review;
 pub mod skills;
 
 use crate::api::{api_download_blob, api_get, api_post_json, api_put_json, format_tr_datetime};
-use crate::context::{use_auth, use_ws};
+use crate::context::{read_ui_pref, use_auth, use_ws, write_ui_pref};
 use crate::i18n::{use_i18n, I18nContext};
 use crate::icons::{Icon, IconKind};
 use axiom_shared::projects::{
@@ -19,7 +19,14 @@ use leptos_router::components::A;
 use leptos_router::hooks::{use_navigate, use_params_map, use_query_map};
 use review::ReviewQueuePanel;
 use serde_json::{json, Value};
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
+
+const PROJECTS_SPLIT_WIDTH_KEY: &str = "axiom_projects_split_width";
+const PROJECTS_ACTIVE_TAB_KEY: &str = "axiom_projects_active_tab";
+const PROJECTS_DISCOVER_DAYS_KEY: &str = "axiom_projects_discover_days";
+const DEFAULT_PROJECTS_LEFT_WIDTH: f64 = 320.0;
 
 pub(crate) const PROJECT_COLOR_PRESETS: &[&str] = &[
     "#6366f1", "#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#ec4899", "#8b5cf6", "#14b8a6",
@@ -404,12 +411,33 @@ pub fn ProjectsPage() -> impl IntoView {
     let query_map = use_query_map();
     let navigate = use_navigate();
 
-    let active_tab = RwSignal::new(ProjectsTab::Active);
+    let initial_tab = match read_ui_pref(PROJECTS_ACTIVE_TAB_KEY).as_deref() {
+        Some("review") => ProjectsTab::Review,
+        Some("archived") => ProjectsTab::Archived,
+        _ => ProjectsTab::Active,
+    };
+    let initial_discover_days = match read_ui_pref(PROJECTS_DISCOVER_DAYS_KEY).as_deref() {
+        Some("30") => Some(30u32),
+        Some("90") => Some(90u32),
+        Some("all") => None,
+        _ => Some(60u32),
+    };
+    let saved_left_w = read_ui_pref(PROJECTS_SPLIT_WIDTH_KEY)
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|w| w.clamp(220.0, 640.0))
+        .unwrap_or(DEFAULT_PROJECTS_LEFT_WIDTH);
+
+    let active_tab = RwSignal::new(initial_tab);
     let projects = RwSignal::new(Vec::<ProjectSummaryDto>::new());
     let review_queue = RwSignal::new(ProjectReviewQueueDto::default());
     let selected_project_id = RwSignal::new(Option::<String>::None);
     let loading = RwSignal::new(true);
     let search_q = RwSignal::new(String::new());
+
+    let left_pane_width = RwSignal::new(saved_left_w);
+    let dragging_split = RwSignal::new(false);
+    let drag_start_x = RwSignal::new(0.0_f64);
+    let drag_start_w = RwSignal::new(saved_left_w);
 
     let auto_learn_enabled = RwSignal::new(false);
     let auto_learn_loaded = RwSignal::new(false);
@@ -417,7 +445,61 @@ pub fn ProjectsPage() -> impl IntoView {
 
     let discovery_status = RwSignal::new(DiscoveryStatusDto::default());
     let discover_modal_open = RwSignal::new(false);
-    let discover_days = RwSignal::new(Some(60u32));
+    let discover_days = RwSignal::new(initial_discover_days);
+
+    // Persist Projects tab and discovery window preferences across sessions
+    Effect::new(move |_| {
+        write_ui_pref(
+            PROJECTS_ACTIVE_TAB_KEY,
+            match active_tab.get() {
+                ProjectsTab::Active => "active",
+                ProjectsTab::Review => "review",
+                ProjectsTab::Archived => "archived",
+            },
+        );
+    });
+    Effect::new(move |_| {
+        let val = match discover_days.get() {
+            Some(d) => d.to_string(),
+            None => "all".to_string(),
+        };
+        write_ui_pref(PROJECTS_DISCOVER_DAYS_KEY, &val);
+    });
+
+    // Resizable left project pane drag handler
+    Effect::new(move |_| {
+        if !dragging_split.get() {
+            return;
+        }
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let move_cb =
+            Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |ev: web_sys::MouseEvent| {
+                let delta = ev.client_x() as f64 - drag_start_x.get_untracked();
+                let win_w = web_sys::window()
+                    .and_then(|w| w.inner_width().ok())
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1400.0);
+                let max_w = (win_w * 0.55).clamp(320.0, 640.0);
+                let next_w = (drag_start_w.get_untracked() + delta).clamp(220.0, max_w);
+                left_pane_width.set(next_w);
+                write_ui_pref(PROJECTS_SPLIT_WIDTH_KEY, &format!("{next_w:.0}"));
+            });
+        let up_cb = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |_| {
+            dragging_split.set(false);
+        });
+        let _ = win.add_event_listener_with_callback("mousemove", move_cb.as_ref().unchecked_ref());
+        let _ = win.add_event_listener_with_callback("mouseup", up_cb.as_ref().unchecked_ref());
+        let move_fn = move_cb.into_js_value();
+        let up_fn = up_cb.into_js_value();
+        on_cleanup(move || {
+            if let Some(w) = web_sys::window() {
+                let _ = w.remove_event_listener_with_callback("mousemove", move_fn.unchecked_ref());
+                let _ = w.remove_event_listener_with_callback("mouseup", up_fn.unchecked_ref());
+            }
+        });
+    });
     let discover_include_skipped = RwSignal::new(false);
     let discovery_preview = RwSignal::new(Option::<DiscoveryPreviewDto>::None);
     let preview_loading = RwSignal::new(false);
@@ -786,7 +868,6 @@ pub fn ProjectsPage() -> impl IntoView {
             <div class="flex items-start justify-between flex-wrap gap-3">
                 <div class="flex-col gap-1">
                     <div class="flex items-center gap-2 flex-wrap">
-                        <Icon kind=IconKind::Folder size=22 style="color: var(--accent-primary);" />
                         <h1 class="m-0">{tr!(i18n, "projects.title")}</h1>
                     </div>
                     <p class="text-xs text-secondary m-0">{tr!(i18n, "projects.subtitle")}</p>
@@ -1028,11 +1109,17 @@ pub fn ProjectsPage() -> impl IntoView {
                 ProjectsTab::Active | ProjectsTab::Archived => {
                     let is_archived_tab = active_tab.get() == ProjectsTab::Archived;
                     view! {
-                        <div style="display: flex; flex-wrap: wrap; gap: 1rem; align-items: flex-start;">
-                            // Left Split-Pane: Project List
+                        <div
+                            class="projects-split"
+                            style=move || if dragging_split.get() { "user-select: none; cursor: col-resize;" } else { "" }
+                        >
+                            // Left Sticky Resizable Split-Pane: Project List
                             <div
-                                class="glass-panel p-4 flex-col gap-3"
-                                style="width: 320px; max-width: 100%; flex: 0 1 320px;"
+                                class="glass-panel p-4 flex-col gap-3 projects-left-pane"
+                                style=move || {
+                                    let w = left_pane_width.get();
+                                    format!("width: {w:.0}px; flex: 0 0 {w:.0}px;")
+                                }
                             >
                                 <div class="input-with-icon">
                                     <Icon kind=IconKind::Search size=14 />
@@ -1090,7 +1177,7 @@ pub fn ProjectsPage() -> impl IntoView {
 
                                     let cur_id = selected_project_id.get();
                                     view! {
-                                        <div class="flex-col gap-2" style="max-height: 70vh; overflow-y: auto;">
+                                        <div class="flex-col gap-2 projects-left-scroll">
                                             {visible.into_iter().map(|proj| {
                                                 let pid = proj.id.clone();
                                                 let is_sel = cur_id.as_deref() == Some(proj.id.as_str());
@@ -1154,8 +1241,31 @@ pub fn ProjectsPage() -> impl IntoView {
                                 }}
                             </div>
 
+                            // Draggable Resize Handle
+                            <div
+                                class=move || if dragging_split.get() {
+                                    "projects-resize-divider dragging"
+                                } else {
+                                    "projects-resize-divider"
+                                }
+                                title=move || i18n.t("projects.resizePaneHint")
+                                on:mousedown=move |ev: web_sys::MouseEvent| {
+                                    ev.prevent_default();
+                                    drag_start_x.set(ev.client_x() as f64);
+                                    drag_start_w.set(left_pane_width.get_untracked());
+                                    dragging_split.set(true);
+                                }
+                                on:dblclick=move |_| {
+                                    left_pane_width.set(DEFAULT_PROJECTS_LEFT_WIDTH);
+                                    write_ui_pref(
+                                        PROJECTS_SPLIT_WIDTH_KEY,
+                                        &format!("{DEFAULT_PROJECTS_LEFT_WIDTH:.0}"),
+                                    );
+                                }
+                            />
+
                             // Right Split-Pane: Project Detail
-                            <div style="flex: 1; min-width: min(100%, 360px);">
+                            <div class="projects-right-pane">
                                 <ProjectDetailPanel
                                     project_id=selected_project_id
                                     all_projects=projects

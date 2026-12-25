@@ -20,6 +20,18 @@ use web_sys::{CloseEvent, MessageEvent, WebSocket};
 
 pub const THEME_STORAGE_KEY: &str = "axiom_theme";
 
+pub fn read_ui_pref(key: &str) -> Option<String> {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|ls| ls.get_item(key).ok().flatten())
+}
+
+pub fn write_ui_pref(key: &str, value: &str) {
+    if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = ls.set_item(key, value);
+    }
+}
+
 fn normalize_theme(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     if lower == "solarized" {

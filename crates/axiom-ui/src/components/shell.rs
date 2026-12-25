@@ -1,5 +1,5 @@
 use crate::api::{api_get, api_post_empty, api_post_json};
-use crate::context::{use_auth, use_preferences, use_ws};
+use crate::context::{read_ui_pref, use_auth, use_preferences, use_ws, write_ui_pref};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use axiom_shared::projects::ProjectReviewQueueDto;
@@ -249,7 +249,13 @@ pub fn Sidebar(
     let ws = use_ws();
     let location = use_location();
 
-    let collapsed = RwSignal::new(false);
+    let collapsed = RwSignal::new(read_ui_pref("axiom_sidebar_collapsed").as_deref() == Some("true"));
+    Effect::new(move |_| {
+        write_ui_pref(
+            "axiom_sidebar_collapsed",
+            if collapsed.get() { "true" } else { "false" },
+        );
+    });
     let mobile_open = RwSignal::new(false);
     let queue_summary = RwSignal::new((0usize, 0usize));
     let project_review_count = RwSignal::new(0i64);

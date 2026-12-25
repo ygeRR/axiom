@@ -2,7 +2,7 @@ use crate::api::{api_get, api_patch_json, api_post_empty, api_post_json, format_
 use crate::components::compose_drawer::ComposeDrawer;
 use crate::components::email_viewer::{ComposeLaunchPayload, EmailViewer};
 use crate::components::select::{CustomSelect, SelectOption};
-use crate::context::{use_auth, use_preferences, use_ws};
+use crate::context::{read_ui_pref, use_auth, use_preferences, use_ws, write_ui_pref};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use axiom_shared::{
@@ -22,6 +22,11 @@ use wasm_bindgen_futures::spawn_local;
 
 const SPLIT_WIDTH_STORAGE_KEY: &str = "axiom_inbox_split_width";
 const PAGE_LIMIT_STORAGE_KEY: &str = "axiom_inbox_page_limit";
+const VIEW_MODE_STORAGE_KEY: &str = "axiom_inbox_view_mode";
+const LIST_MODE_STORAGE_KEY: &str = "axiom_inbox_list_mode";
+const ACTIVE_TAB_STORAGE_KEY: &str = "axiom_inbox_active_tab";
+const SORT_MODE_STORAGE_KEY: &str = "axiom_inbox_sort_mode";
+const FILTER_ACCOUNT_STORAGE_KEY: &str = "axiom_inbox_filter_account";
 const DEFAULT_PAGE_LIMIT: usize = 25;
 const PAGE_LIMIT_OPTIONS: &[usize] = &[25, 50, 100, 200];
 
@@ -68,9 +73,30 @@ pub fn InboxPage() -> impl IntoView {
     let prefs = use_preferences();
     let ws = use_ws();
 
-    let view_mode = RwSignal::new(ViewMode::Split);
-    let list_mode = RwSignal::new(ListMode::Threaded);
-    let active_tab = RwSignal::new(InboxTab::Priority);
+    let initial_view_mode = match read_ui_pref(VIEW_MODE_STORAGE_KEY).as_deref() {
+        Some("page") => ViewMode::Page,
+        _ => ViewMode::Split,
+    };
+    let initial_list_mode = match read_ui_pref(LIST_MODE_STORAGE_KEY).as_deref() {
+        Some("flat") => ListMode::Flat,
+        _ => ListMode::Threaded,
+    };
+    let initial_tab = match read_ui_pref(ACTIVE_TAB_STORAGE_KEY).as_deref() {
+        Some("unread") => InboxTab::Unread,
+        Some("all") => InboxTab::All,
+        Some("sent") => InboxTab::Sent,
+        Some("drafts") => InboxTab::Drafts,
+        _ => InboxTab::Priority,
+    };
+    let initial_sort = match read_ui_pref(SORT_MODE_STORAGE_KEY).as_deref() {
+        Some(s @ ("newest" | "oldest" | "smart" | "unread")) => s.to_string(),
+        _ => "newest".to_string(),
+    };
+    let initial_filter_account = read_ui_pref(FILTER_ACCOUNT_STORAGE_KEY).unwrap_or_default();
+
+    let view_mode = RwSignal::new(initial_view_mode);
+    let list_mode = RwSignal::new(initial_list_mode);
+    let active_tab = RwSignal::new(initial_tab);
     let view_menu_open = RwSignal::new(false);
     let muted_bundle_open = RwSignal::new(false);
 
@@ -80,16 +106,14 @@ pub fn InboxPage() -> impl IntoView {
     let total_items = RwSignal::new(0i64);
     let oldest_email_at = RwSignal::new(Option::<String>::None);
     let current_page = RwSignal::new(0usize);
-    let saved_page_limit = web_sys::window()
-        .and_then(|w| w.local_storage().ok().flatten())
-        .and_then(|ls| ls.get_item(PAGE_LIMIT_STORAGE_KEY).ok().flatten())
+    let saved_page_limit = read_ui_pref(PAGE_LIMIT_STORAGE_KEY)
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| PAGE_LIMIT_OPTIONS.contains(n))
         .unwrap_or(DEFAULT_PAGE_LIMIT);
     let page_limit = RwSignal::new(saved_page_limit);
 
-    let filter_account = RwSignal::new(String::new());
-    let sort_mode = RwSignal::new("newest".to_string());
+    let filter_account = RwSignal::new(initial_filter_account);
+    let sort_mode = RwSignal::new(initial_sort);
     let search_input = RwSignal::new(String::new());
     let search_applied = RwSignal::new(String::new());
     let search_debounce_seq = RwSignal::new(0u64);
@@ -130,10 +154,52 @@ pub fn InboxPage() -> impl IntoView {
         });
     };
 
+    // Persist Inbox view, grouping, tab, sort, and account preferences across sessions
+    Effect::new(move |_| {
+        write_ui_pref(
+            VIEW_MODE_STORAGE_KEY,
+            match view_mode.get() {
+                ViewMode::Split => "split",
+                ViewMode::Page => "page",
+            },
+        );
+    });
+    Effect::new(move |_| {
+        write_ui_pref(
+            LIST_MODE_STORAGE_KEY,
+            match list_mode.get() {
+                ListMode::Threaded => "threaded",
+                ListMode::Flat => "flat",
+            },
+        );
+    });
+    Effect::new(move |_| {
+        write_ui_pref(
+            ACTIVE_TAB_STORAGE_KEY,
+            match active_tab.get() {
+                InboxTab::Priority => "priority",
+                InboxTab::Unread => "unread",
+                InboxTab::All => "all",
+                InboxTab::Sent => "sent",
+                InboxTab::Drafts => "drafts",
+            },
+        );
+    });
+    Effect::new(move |_| {
+        write_ui_pref(SORT_MODE_STORAGE_KEY, &sort_mode.get());
+    });
+    Effect::new(move |_| {
+        write_ui_pref(FILTER_ACCOUNT_STORAGE_KEY, &filter_account.get());
+    });
+
     Effect::new(move |_| {
         spawn_local(async move {
             if let Ok(accts) = api_get::<Vec<EmailAccountDto>>("/accounts").await {
                 if accounts.try_get_untracked().is_some() {
+                    let saved_aid = filter_account.get_untracked();
+                    if !saved_aid.is_empty() && !accts.iter().any(|a| a.id == saved_aid) {
+                        filter_account.set(String::new());
+                    }
                     accounts.set(accts);
                 }
             }

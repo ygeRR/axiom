@@ -674,7 +674,7 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                             })}
                                             <button
                                                 type="button"
-                                                class="btn btn-ghost text-xs"
+                                                class="btn btn-secondary text-xs"
                                                 on:click=move |_| open_edit_form(acct_edit.clone())
                                             >
                                                 <Icon kind=IconKind::Edit size=13 />

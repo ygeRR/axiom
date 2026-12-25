@@ -1030,7 +1030,7 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                         <>
                                                             <button
                                                                 type="button"
-                                                                class="btn btn-ghost text-xs"
+                                                                class="btn btn-secondary text-xs"
                                                                 on:click=move |_| open_edit_modal.run(p_edit_c.clone())
                                                             >
                                                                 <Icon kind=IconKind::Edit size=12 />

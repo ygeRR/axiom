@@ -2,7 +2,7 @@ use crate::api::{api_delete, api_get, api_post_json, api_put_json, format_tr_dat
 use crate::components::compose_drawer::ComposeDrawer;
 use crate::components::email_viewer::{ComposeLaunchPayload, EmailViewer};
 use crate::components::select::{CustomSelect, SelectOption};
-use crate::context::use_auth;
+use crate::context::{read_ui_pref, use_auth, write_ui_pref};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use crate::pages::projects::skills::{
@@ -57,7 +57,24 @@ pub fn ProjectDetailPanel(
     let loading = RwSignal::new(false);
     let local_error = RwSignal::new(Option::<String>::None);
     let busy = RwSignal::new(false);
-    let sub_tab = RwSignal::new(DetailSubTab::WorkstreamsMail);
+    let initial_sub_tab = match read_ui_pref("axiom_projects_detail_subtab").as_deref() {
+        Some("stakeholders") => DetailSubTab::Stakeholders,
+        Some("skills") => DetailSubTab::Skills,
+        Some("memory") => DetailSubTab::MemoryRules,
+        _ => DetailSubTab::WorkstreamsMail,
+    };
+    let sub_tab = RwSignal::new(initial_sub_tab);
+    Effect::new(move |_| {
+        write_ui_pref(
+            "axiom_projects_detail_subtab",
+            match sub_tab.get() {
+                DetailSubTab::WorkstreamsMail => "workstreams",
+                DetailSubTab::Stakeholders => "stakeholders",
+                DetailSubTab::Skills => "skills",
+                DetailSubTab::MemoryRules => "memory",
+            },
+        );
+    });
 
     // Expandable tree & email preview state
     let expanded_subtasks = RwSignal::new(HashSet::<String>::new());

@@ -3089,3 +3089,219 @@ h3 { font-size: 1.1rem; line-height: 1.45rem; }
   opacity: 0.55;
   cursor: not-allowed;
 }
+
+/* ── Projects Sticky & Resizable Split-Pane ── */
+.projects-split {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+  min-width: 0;
+}
+
+.projects-left-pane {
+  position: sticky;
+  top: 0;
+  align-self: flex-start;
+  max-height: calc(100vh - 6.5rem);
+  min-width: 220px;
+  max-width: 640px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.projects-left-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.projects-resize-divider {
+  width: 10px;
+  flex: 0 0 10px;
+  align-self: stretch;
+  min-height: 220px;
+  cursor: col-resize;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+
+.projects-resize-divider::before {
+  content: "";
+  width: 3px;
+  height: 100%;
+  border-radius: var(--radius-full);
+  background: transparent;
+  transition: background var(--transition-fast);
+}
+
+.projects-resize-divider:hover::before,
+.projects-resize-divider.dragging::before {
+  background: var(--accent-primary);
+}
+
+.projects-right-pane {
+  flex: 1;
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .projects-split {
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .projects-left-pane {
+    position: static;
+    width: 100% !important;
+    flex: 1 1 auto !important;
+    max-width: 100%;
+    max-height: 45vh;
+  }
+
+  .projects-resize-divider {
+    display: none;
+  }
+
+  .projects-right-pane {
+    width: 100%;
+  }
+}
+
+/* ── My Day Inline Date/Time & Interactive Calendar Popover ── */
+.myday-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.myday-title-sep {
+  color: var(--text-muted);
+  opacity: 0.55;
+  font-weight: 400;
+  font-size: 1.15rem;
+  user-select: none;
+}
+
+.myday-calendar-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.myday-date-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: transparent;
+  border: none;
+  padding: 0.15rem 0.25rem;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.95rem;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  transition: color var(--transition-fast);
+}
+
+.myday-date-trigger:hover,
+.myday-date-trigger.open {
+  color: var(--accent-primary);
+}
+
+.myday-calendar-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9985;
+  background: transparent;
+}
+
+.myday-calendar-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  width: 286px;
+  max-width: calc(100vw - 2rem);
+  padding: 0.75rem;
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-lg);
+  z-index: 9990;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  animation: fadeIn 120ms ease-out;
+}
+
+.myday-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 3px;
+}
+
+.myday-cal-wd {
+  text-align: center;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 0.2rem 0;
+}
+
+.myday-cal-empty {
+  height: 32px;
+}
+
+.myday-cal-day {
+  position: relative;
+  height: 32px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.myday-cal-day:hover {
+  background: var(--bg-glass-hover);
+  border-color: var(--border-color);
+}
+
+.myday-cal-day.today {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+  font-weight: 700;
+}
+
+.myday-cal-day.selected {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.myday-cal-dot {
+  position: absolute;
+  bottom: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent-primary);
+}
+
+.myday-cal-day.selected .myday-cal-dot {
+  background: #ffffff;
+}

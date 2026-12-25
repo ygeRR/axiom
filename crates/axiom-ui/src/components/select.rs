@@ -79,7 +79,11 @@ pub fn CustomSelect(
                 .and_then(|v| v.as_f64())
                 .unwrap_or(800.0);
 
-            let min_w = rect.width().max(185.0);
+            let min_w = if inline_auto {
+                rect.width().max(116.0)
+            } else {
+                rect.width().max(185.0)
+            };
             let space_below = vh - rect.bottom();
             let space_above = rect.top();
             let open_upward = space_below < 250.0 && space_above > space_below;
@@ -87,11 +91,11 @@ pub fn CustomSelect(
             let v_pos = if open_upward {
                 let avail = (space_above - 20.0).clamp(140.0, 310.0);
                 scroll_max_h.set((avail - 48.0).max(100.0));
-                format!("bottom: {:.1}px;", (vh - rect.top() + 6.0).max(8.0))
+                format!("top: auto; bottom: {:.1}px;", (vh - rect.top() + 6.0).max(8.0))
             } else {
                 let avail = (space_below - 20.0).clamp(140.0, 310.0);
                 scroll_max_h.set((avail - 48.0).max(100.0));
-                format!("top: {:.1}px;", rect.bottom() + 6.0)
+                format!("top: {:.1}px; bottom: auto;", rect.bottom() + 6.0)
             };
 
             let h_pos = if align_right || (rect.left() + min_w > vw - 12.0) {

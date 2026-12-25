@@ -4,7 +4,7 @@ use crate::api::{
 use crate::components::compose_drawer::ComposeDrawer;
 use crate::components::email_viewer::{ComposeLaunchPayload, EmailViewer};
 use crate::components::select::{CustomSelect, SelectOption};
-use crate::context::{use_auth, use_preferences, use_ws};
+use crate::context::{read_ui_pref, use_auth, use_preferences, use_ws, write_ui_pref};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use crate::pages::actions::ActionsPage;
@@ -16,6 +16,8 @@ use axiom_shared::{
     DailyPlanDto, EmailDetailDto, GenerateDailyPlanRequest, MarkReadRequest, MarkReadResponse,
     MyDayResponseDto, Priority, RequeueResponseDto, SyncAccountResponse, UpdateActionRequest,
 };
+use chrono::{Datelike, NaiveDate, Utc};
+use gloo_timers::future::TimeoutFuture;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos_router::components::A;
@@ -23,7 +25,75 @@ use leptos_router::hooks::use_query_map;
 use serde_json::json;
 use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use wasm_bindgen_futures::spawn_local;
+
+const MYDAY_ACTIVE_VIEW_KEY: &str = "axiom_myday_active_view";
+const MYDAY_WAITING_OPEN_KEY: &str = "axiom_myday_waiting_open";
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(next_y, next_m, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(30)
+}
+
+fn month_label(month: u32, is_tr: bool) -> &'static str {
+    if is_tr {
+        match month {
+            1 => "Ocak",
+            2 => "Şubat",
+            3 => "Mart",
+            4 => "Nisan",
+            5 => "Mayıs",
+            6 => "Haziran",
+            7 => "Temmuz",
+            8 => "Ağustos",
+            9 => "Eylül",
+            10 => "Ekim",
+            11 => "Kasım",
+            _ => "Aralık",
+        }
+    } else {
+        match month {
+            1 => "January",
+            2 => "February",
+            3 => "March",
+            4 => "April",
+            5 => "May",
+            6 => "June",
+            7 => "July",
+            8 => "August",
+            9 => "September",
+            10 => "October",
+            11 => "November",
+            _ => "December",
+        }
+    }
+}
+
+fn weekday_headers(is_tr: bool) -> [&'static str; 7] {
+    if is_tr {
+        ["Pt", "Sa", "Ça", "Pe", "Cu", "Ct", "Pz"]
+    } else {
+        ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+    }
+}
+
+fn extract_ymd_prefix(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.len() >= 10 && t.as_bytes().get(4) == Some(&b'-') && t.as_bytes().get(7) == Some(&b'-') {
+        Some(t[..10].to_string())
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MyDayView {
@@ -47,12 +117,88 @@ pub fn DashboardPage() -> impl IntoView {
     let i18n = use_i18n();
     let query_map = use_query_map();
 
-    let active_view = RwSignal::new(MyDayView::Agenda);
-    let waiting_open = RwSignal::new(false);
+    let initial_view = match read_ui_pref(MYDAY_ACTIVE_VIEW_KEY).as_deref() {
+        Some("tasks") => MyDayView::AllTasks,
+        _ => MyDayView::Agenda,
+    };
+    let initial_waiting_open = read_ui_pref(MYDAY_WAITING_OPEN_KEY).as_deref() == Some("true");
+
+    let active_view = RwSignal::new(initial_view);
+    let waiting_open = RwSignal::new(initial_waiting_open);
     let opening_reply_id = RwSignal::new(Option::<String>::None);
     let toggling_group = RwSignal::new(false);
     let expanded_project_groups = RwSignal::new(HashSet::<String>::new());
     let completing_group_key = RwSignal::new(Option::<String>::None);
+
+    // Live clock + interactive calendar popover state
+    let init_local_date = Utc::now().with_timezone(&prefs.local_offset()).date_naive();
+    let clock_tick = RwSignal::new(0u64);
+    let calendar_open = RwSignal::new(false);
+    let cal_year = RwSignal::new(init_local_date.year());
+    let cal_month = RwSignal::new(init_local_date.month());
+    let cal_selected_ymd = RwSignal::new(init_local_date.format("%Y-%m-%d").to_string());
+
+    // Persist My Day view and collapsible preferences across sessions
+    Effect::new(move |_| {
+        write_ui_pref(
+            MYDAY_ACTIVE_VIEW_KEY,
+            match active_view.get() {
+                MyDayView::Agenda => "agenda",
+                MyDayView::AllTasks => "tasks",
+            },
+        );
+    });
+    Effect::new(move |_| {
+        write_ui_pref(
+            MYDAY_WAITING_OPEN_KEY,
+            if waiting_open.get() { "true" } else { "false" },
+        );
+    });
+
+    // Keep My Day header clock current (ticks every 15s while mounted)
+    let clock_alive = Arc::new(AtomicBool::new(true));
+    {
+        let alive_drop = clock_alive.clone();
+        on_cleanup(move || {
+            alive_drop.store(false, Ordering::SeqCst);
+        });
+        let alive_loop = clock_alive.clone();
+        spawn_local(async move {
+            loop {
+                TimeoutFuture::new(15_000).await;
+                if !alive_loop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if clock_tick.try_get_untracked().is_some() {
+                    clock_tick.update(|v| *v = v.wrapping_add(1));
+                } else {
+                    break;
+                }
+            }
+        });
+    }
+
+    let live_datetime_label = move || {
+        let _tick = clock_tick.get();
+        let mins = prefs.timezone_offset_minutes.get().clamp(-720, 840);
+        let off = chrono::FixedOffset::east_opt(mins * 60)
+            .unwrap_or_else(|| chrono::FixedOffset::east_opt(3 * 3600).unwrap());
+        Utc::now()
+            .with_timezone(&off)
+            .format("%d-%m-%y %H:%M")
+            .to_string()
+    };
+
+    let today_ymd_reactive = move || {
+        let _tick = clock_tick.get();
+        let mins = prefs.timezone_offset_minutes.get().clamp(-720, 840);
+        let off = chrono::FixedOffset::east_opt(mins * 60)
+            .unwrap_or_else(|| chrono::FixedOffset::east_opt(3 * 3600).unwrap());
+        Utc::now()
+            .with_timezone(&off)
+            .format("%Y-%m-%d")
+            .to_string()
+    };
 
     let data = RwSignal::new(Option::<MyDayResponseDto>::None);
     let loading = RwSignal::new(true);
@@ -785,17 +931,274 @@ pub fn DashboardPage() -> impl IntoView {
 
     view! {
         <div class="animate-fade-in flex-col gap-4" style="width: 100%; padding-bottom: 2rem;">
-            // Top Header + Pill Switch (Today's Agenda | All Tasks & Follow-Ups) + Action Toolbar
-            <div class="flex items-start justify-between flex-wrap gap-3">
-                <div class="flex-col gap-2">
-                    <div class="flex items-center gap-2 flex-wrap">
-                        <h1 class="m-0">{tr!(i18n, "myDay.title")}</h1>
-                        {move || {
-                            data.get().map(|d| view! {
-                                <span class="badge badge-muted font-mono">{d.local_date}</span>
-                            })
-                        }}
+            // Top Title Row (My Day | DD-MM-YY HH:MM with clickable calendar) + Toolbar Row
+            <div class="flex-col gap-2">
+                <div class="myday-title-row">
+                    <h1 class="m-0">{tr!(i18n, "myDay.title")}</h1>
+                    <span class="myday-title-sep" aria-hidden="true">{"|"}</span>
+                    <div
+                        class="myday-calendar-anchor"
+                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                            if ev.key() == "Escape" && calendar_open.get_untracked() {
+                                ev.stop_propagation();
+                                calendar_open.set(false);
+                            }
+                        }
+                    >
+                        <button
+                            type="button"
+                            class=move || if calendar_open.get() { "myday-date-trigger open" } else { "myday-date-trigger" }
+                            title=move || i18n.t("myDay.openCalendarHint")
+                            aria-expanded=move || if calendar_open.get() { "true" } else { "false" }
+                            on:click=move |_| {
+                                let opening = !calendar_open.get_untracked();
+                                if opening {
+                                    let now_d = Utc::now()
+                                        .with_timezone(&prefs.local_offset())
+                                        .date_naive();
+                                    cal_year.set(now_d.year());
+                                    cal_month.set(now_d.month());
+                                    cal_selected_ymd.set(now_d.format("%Y-%m-%d").to_string());
+                                }
+                                calendar_open.set(opening);
+                            }
+                        >
+                            <span class="font-mono">{live_datetime_label}</span>
+                            <Icon kind=IconKind::Calendar size=14 style="opacity: 0.72;" />
+                        </button>
+
+                        <Show when=move || calendar_open.get()>
+                            <div
+                                class="myday-calendar-backdrop"
+                                on:click=move |_| calendar_open.set(false)
+                            />
+                            <div
+                                class="myday-calendar-popover"
+                                role="dialog"
+                                on:click=move |ev| ev.stop_propagation()
+                            >
+                                <div class="flex items-center justify-between gap-2 pb-2" style="border-bottom: 1px solid var(--border-light);">
+                                    <button
+                                        type="button"
+                                        class="btn btn-ghost btn-xs"
+                                        title=move || i18n.t("myDay.calendarPrevMonth")
+                                        on:click=move |_| {
+                                            let (y, m) = (cal_year.get_untracked(), cal_month.get_untracked());
+                                            if m == 1 {
+                                                cal_year.set(y - 1);
+                                                cal_month.set(12);
+                                            } else {
+                                                cal_month.set(m - 1);
+                                            }
+                                        }
+                                    >
+                                        <Icon kind=IconKind::ChevronLeft size=14 />
+                                    </button>
+                                    <div class="flex items-center gap-2">
+                                        <span class="text-sm font-semibold">
+                                            {move || {
+                                                let is_tr = i18n.lang.get() == "tr";
+                                                format!("{} {}", month_label(cal_month.get(), is_tr), cal_year.get())
+                                            }}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            class="btn btn-secondary btn-xs rounded-full"
+                                            on:click=move |_| {
+                                                let now_d = Utc::now()
+                                                    .with_timezone(&prefs.local_offset())
+                                                    .date_naive();
+                                                cal_year.set(now_d.year());
+                                                cal_month.set(now_d.month());
+                                                cal_selected_ymd.set(now_d.format("%Y-%m-%d").to_string());
+                                            }
+                                        >
+                                            {tr!(i18n, "myDay.calendarToday")}
+                                        </button>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="btn btn-ghost btn-xs"
+                                        title=move || i18n.t("myDay.calendarNextMonth")
+                                        on:click=move |_| {
+                                            let (y, m) = (cal_year.get_untracked(), cal_month.get_untracked());
+                                            if m == 12 {
+                                                cal_year.set(y + 1);
+                                                cal_month.set(1);
+                                            } else {
+                                                cal_month.set(m + 1);
+                                            }
+                                        }
+                                    >
+                                        <Icon kind=IconKind::ChevronRight size=14 />
+                                    </button>
+                                </div>
+
+                                <div class="myday-cal-grid myday-cal-weekdays">
+                                    {move || {
+                                        let is_tr = i18n.lang.get() == "tr";
+                                        weekday_headers(is_tr)
+                                            .into_iter()
+                                            .map(|wd| view! { <span class="myday-cal-wd">{wd}</span> })
+                                            .collect_view()
+                                    }}
+                                </div>
+
+                                <div class="myday-cal-grid">
+                                    {move || {
+                                        let y = cal_year.get();
+                                        let m = cal_month.get();
+                                        let today_s = today_ymd_reactive();
+                                        let sel_s = cal_selected_ymd.get();
+
+                                        // Collect dates that have tasks or meetings
+                                        let mut busy_dates = HashSet::<String>::new();
+                                        if let Some(d) = data.get() {
+                                            for ev in &d.today_meetings {
+                                                if let Some(ymd) = extract_ymd_prefix(&ev.start_at) {
+                                                    busy_dates.insert(ymd);
+                                                }
+                                            }
+                                            for a in d
+                                                .overdue_actions
+                                                .iter()
+                                                .chain(d.focus_today_actions.iter())
+                                                .chain(d.waiting_follow_ups.iter())
+                                            {
+                                                if let Some(dl) = a.deadline_at.as_deref().and_then(extract_ymd_prefix) {
+                                                    busy_dates.insert(dl);
+                                                }
+                                            }
+                                        }
+
+                                        let first_day = NaiveDate::from_ymd_opt(y, m, 1)
+                                            .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+                                        let lead_blanks = first_day.weekday().num_days_from_monday() as usize;
+                                        let total_days = days_in_month(y, m);
+
+                                        let mut cells = Vec::with_capacity(lead_blanks + total_days as usize);
+                                        for _ in 0..lead_blanks {
+                                            cells.push(view! { <span class="myday-cal-empty" /> }.into_any());
+                                        }
+                                        for day in 1..=total_days {
+                                            let ymd = format!("{y:04}-{m:02}-{day:02}");
+                                            let is_today = ymd == today_s;
+                                            let is_sel = ymd == sel_s;
+                                            let has_dot = busy_dates.contains(&ymd);
+                                            let ymd_click = ymd.clone();
+                                            let mut cls = "myday-cal-day".to_string();
+                                            if is_today {
+                                                cls.push_str(" today");
+                                            }
+                                            if is_sel {
+                                                cls.push_str(" selected");
+                                            }
+                                            cells.push(
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=cls
+                                                        on:click=move |_| cal_selected_ymd.set(ymd_click.clone())
+                                                    >
+                                                        <span>{day}</span>
+                                                        {has_dot.then(|| view! { <span class="myday-cal-dot" /> })}
+                                                    </button>
+                                                }
+                                                .into_any(),
+                                            );
+                                        }
+                                        cells.collect_view()
+                                    }}
+                                </div>
+
+                                // Selected Date Summary & Quick Deadline Action
+                                <div class="flex-col gap-2 pt-2" style="border-top: 1px solid var(--border-light);">
+                                    {move || {
+                                        let sel = cal_selected_ymd.get();
+                                        let mut items = Vec::<(bool, String)>::new();
+                                        if let Some(d) = data.get() {
+                                            for ev in &d.today_meetings {
+                                                if extract_ymd_prefix(&ev.start_at).as_deref() == Some(sel.as_str()) {
+                                                    let hm = if ev.all_day {
+                                                        i18n.t("myDay.allDay")
+                                                    } else {
+                                                        prefs.format_local_hm(&ev.start_at)
+                                                    };
+                                                    items.push((true, format!("{hm} · {}", ev.title)));
+                                                }
+                                            }
+                                            for a in d
+                                                .overdue_actions
+                                                .iter()
+                                                .chain(d.focus_today_actions.iter())
+                                                .chain(d.waiting_follow_ups.iter())
+                                            {
+                                                if a.deadline_at.as_deref().and_then(extract_ymd_prefix).as_deref()
+                                                    == Some(sel.as_str())
+                                                {
+                                                    items.push((false, a.title.clone()));
+                                                }
+                                            }
+                                        }
+                                        let sel_for_btn = sel.clone();
+                                        let sel_display = NaiveDate::parse_from_str(&sel, "%Y-%m-%d")
+                                            .map(|d| d.format("%d-%m-%y").to_string())
+                                            .unwrap_or_else(|_| sel.clone());
+                                        view! {
+                                            <>
+                                                <div class="flex items-center justify-between gap-2">
+                                                    <span class="text-xs font-mono text-muted">{sel_display}</span>
+                                                    <Show when=move || auth.can_write()>
+                                                        {
+                                                            let s_dl = sel_for_btn.clone();
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="btn btn-secondary btn-xs rounded-full"
+                                                                    on:click=move |_| {
+                                                                        new_task_deadline.set(s_dl.clone());
+                                                                        active_view.set(MyDayView::Agenda);
+                                                                        calendar_open.set(false);
+                                                                    }
+                                                                >
+                                                                    <Icon kind=IconKind::Plus size=11 />
+                                                                    {tr!(i18n, "myDay.calendarSetDeadline")}
+                                                                </button>
+                                                            }
+                                                        }
+                                                    </Show>
+                                                </div>
+                                                {if items.is_empty() {
+                                                    view! {
+                                                        <span class="text-xs text-muted">{tr!(i18n, "myDay.calendarNoItems")}</span>
+                                                    }.into_any()
+                                                } else {
+                                                    view! {
+                                                        <div class="flex-col gap-1" style="max-height: 110px; overflow-y: auto;">
+                                                            {items.into_iter().take(5).map(|(is_mtg, label)| view! {
+                                                                <div class="text-xs truncate flex items-center gap-1" style="color: var(--text-primary);">
+                                                                    <Icon
+                                                                        kind=if is_mtg { IconKind::Calendar } else { IconKind::CheckSquare }
+                                                                        size=11
+                                                                        style="color: var(--accent-primary); flex-shrink: 0;"
+                                                                    />
+                                                                    <span class="truncate">{label}</span>
+                                                                </div>
+                                                            }).collect_view()}
+                                                        </div>
+                                                    }.into_any()
+                                                }}
+                                            </>
+                                        }
+                                    }}
+                                </div>
+                            </div>
+                        </Show>
                     </div>
+                </div>
+
+                // Slider + Action Buttons side by side on the same row
+                <div class="flex items-center gap-3 flex-wrap">
                     <div class="pill-group" style="width: fit-content;">
                         <button
                             type="button"
@@ -814,88 +1217,88 @@ pub fn DashboardPage() -> impl IntoView {
                             {tr!(i18n, "myDay.tabAllTasks")}
                         </button>
                     </div>
+
+                    <Show when=move || { active_view.get() == MyDayView::Agenda }>
+                        <div class="flex items-center gap-2 flex-wrap">
+                            <Show when=move || {
+                                data.get()
+                                    .map(|d| d.pending_analysis_count > 0 || d.failed_analysis_count > 0)
+                                    .unwrap_or(false)
+                            }>
+                                <button
+                                    type="button"
+                                    class="btn btn-secondary btn-sm rounded-full"
+                                    disabled=move || requeue_busy.get()
+                                    on:click=run_requeue
+                                >
+                                    <Icon kind=IconKind::Zap size=14 style="color: var(--warning);" />
+                                    {move || {
+                                        let (p, f) = data
+                                            .get()
+                                            .map(|d| (d.pending_analysis_count, d.failed_analysis_count))
+                                            .unwrap_or((0, 0));
+                                        i18n.tf(
+                                            "myDay.pendingAiJobs",
+                                            &[("count", &(p + f).to_string())],
+                                        )
+                                    }}
+                                </button>
+                            </Show>
+
+                            <Show when=move || {
+                                data.get()
+                                    .map(|d| d.accounts.iter().any(|a| a.is_enabled))
+                                    .unwrap_or(false)
+                            }>
+                                <button
+                                    type="button"
+                                    class="btn btn-secondary btn-sm rounded-full"
+                                    disabled=move || syncing_busy.get()
+                                    on:click=sync_all_accounts
+                                >
+                                    <Icon kind=IconKind::RefreshCw size=14 />
+                                    {move || if syncing_busy.get() {
+                                        i18n.t("accounts.syncing")
+                                    } else {
+                                        i18n.t("myDay.syncMail")
+                                    }}
+                                </button>
+                            </Show>
+
+                            <Show when=move || {
+                                data.get().and_then(|d| d.daily_plan).is_some()
+                            }>
+                                <button
+                                    type="button"
+                                    class="btn btn-secondary btn-sm rounded-full"
+                                    disabled=move || planning_busy.get()
+                                    on:click=move |_| run_plan_my_day(true)
+                                >
+                                    <Icon kind=IconKind::Send size=14 />
+                                    {tr!(i18n, "myDay.sendToTelegram")}
+                                </button>
+                            </Show>
+
+                            <Show when=move || auth.can_write()>
+                                <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm rounded-full"
+                                    disabled=move || planning_busy.get()
+                                    on:click=move |_| run_plan_my_day(false)
+                                >
+                                    <Icon kind=IconKind::Sparkles size=14 />
+                                    {move || if planning_busy.get() {
+                                        i18n.t("myDay.planningBusy")
+                                    } else if data.get().and_then(|d| d.daily_plan).is_some() {
+                                        i18n.t("myDay.refreshPlan")
+                                    } else {
+                                        i18n.t("myDay.planMyDayBtn")
+                                    }}
+                                </button>
+                            </Show>
+                        </div>
+                    </Show>
                 </div>
-
-                <Show when=move || { active_view.get() == MyDayView::Agenda }>
-                    <div class="flex items-center gap-2 flex-wrap">
-                        <Show when=move || {
-                            data.get()
-                                .map(|d| d.pending_analysis_count > 0 || d.failed_analysis_count > 0)
-                                .unwrap_or(false)
-                        }>
-                            <button
-                                type="button"
-                                class="btn btn-secondary btn-sm rounded-full"
-                                disabled=move || requeue_busy.get()
-                                on:click=run_requeue
-                            >
-                                <Icon kind=IconKind::Zap size=14 style="color: var(--warning);" />
-                                {move || {
-                                    let (p, f) = data
-                                        .get()
-                                        .map(|d| (d.pending_analysis_count, d.failed_analysis_count))
-                                        .unwrap_or((0, 0));
-                                    i18n.tf(
-                                        "myDay.pendingAiJobs",
-                                        &[("count", &(p + f).to_string())],
-                                    )
-                                }}
-                            </button>
-                        </Show>
-
-                        <Show when=move || {
-                            data.get()
-                                .map(|d| d.accounts.iter().any(|a| a.is_enabled))
-                                .unwrap_or(false)
-                        }>
-                            <button
-                                type="button"
-                                class="btn btn-secondary btn-sm rounded-full"
-                                disabled=move || syncing_busy.get()
-                                on:click=sync_all_accounts
-                            >
-                                <Icon kind=IconKind::RefreshCw size=14 />
-                                {move || if syncing_busy.get() {
-                                    i18n.t("accounts.syncing")
-                                } else {
-                                    i18n.t("myDay.syncMail")
-                                }}
-                            </button>
-                        </Show>
-
-                        <Show when=move || {
-                            data.get().and_then(|d| d.daily_plan).is_some()
-                        }>
-                            <button
-                                type="button"
-                                class="btn btn-secondary btn-sm rounded-full"
-                                disabled=move || planning_busy.get()
-                                on:click=move |_| run_plan_my_day(true)
-                            >
-                                <Icon kind=IconKind::Send size=14 />
-                                {tr!(i18n, "myDay.sendToTelegram")}
-                            </button>
-                        </Show>
-
-                        <Show when=move || auth.can_write()>
-                            <button
-                                type="button"
-                                class="btn btn-primary btn-sm rounded-full"
-                                disabled=move || planning_busy.get()
-                                on:click=move |_| run_plan_my_day(false)
-                            >
-                                <Icon kind=IconKind::Sparkles size=14 />
-                                {move || if planning_busy.get() {
-                                    i18n.t("myDay.planningBusy")
-                                } else if data.get().and_then(|d| d.daily_plan).is_some() {
-                                    i18n.t("myDay.refreshPlan")
-                                } else {
-                                    i18n.t("myDay.planMyDayBtn")
-                                }}
-                            </button>
-                        </Show>
-                    </div>
-                </Show>
             </div>
 
             <Show when=move || banner_msg.get().is_some()>

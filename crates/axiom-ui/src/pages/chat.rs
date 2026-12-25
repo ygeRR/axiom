@@ -7,7 +7,7 @@ use crate::components::chat_markdown::{
 use crate::components::compose_drawer::ComposeDrawer;
 use crate::components::email_viewer::{ComposeLaunchPayload, EmailViewer};
 use crate::components::select::{CustomSelect, SelectOption};
-use crate::context::{use_auth, use_chat};
+use crate::context::{read_ui_pref, use_auth, use_chat, write_ui_pref};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use axiom_shared::projects::{ProjectStatus, ProjectSummaryDto};
@@ -66,7 +66,15 @@ pub fn ChatPage() -> impl IntoView {
     let handled_project_query = RwSignal::new(Option::<String>::None);
     let search_query = RwSignal::new(String::new());
     let server_search_results = RwSignal::new(Vec::<ChatSearchResultDto>::new());
-    let sidebar_open = RwSignal::new(true);
+    let sidebar_open = RwSignal::new(
+        read_ui_pref("axiom_chat_sidebar_open").as_deref() != Some("false"),
+    );
+    Effect::new(move |_| {
+        write_ui_pref(
+            "axiom_chat_sidebar_open",
+            if sidebar_open.get() { "true" } else { "false" },
+        );
+    });
     let editing_session_id = RwSignal::new(Option::<String>::None);
     let editing_session_title = RwSignal::new(String::new());
     let confirm_delete_sid = RwSignal::new(Option::<String>::None);

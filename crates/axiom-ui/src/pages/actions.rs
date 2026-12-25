@@ -4,7 +4,7 @@ use crate::api::{
 use crate::components::compose_drawer::ComposeDrawer;
 use crate::components::email_viewer::{ComposeLaunchPayload, EmailViewer};
 use crate::components::select::{CustomSelect, SelectOption};
-use crate::context::{use_auth, use_ws};
+use crate::context::{read_ui_pref, use_auth, use_ws, write_ui_pref};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use axiom_shared::{
@@ -116,9 +116,30 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
     let loading = RwSignal::new(true);
     let error_msg = RwSignal::new(Option::<String>::None);
 
-    let active_kind = RwSignal::new(ActionKind::Inbound);
-    let status_filter = RwSignal::new("todo".to_string());
-    let account_filter = RwSignal::new(String::new());
+    let initial_kind = match read_ui_pref("axiom_actions_kind").as_deref() {
+        Some("commitment") => ActionKind::Commitment,
+        Some("follow_up") => ActionKind::FollowUp,
+        _ => ActionKind::Inbound,
+    };
+    let initial_status = match read_ui_pref("axiom_actions_status").as_deref() {
+        Some(s @ ("todo" | "done" | "snoozed" | "all")) => s.to_string(),
+        _ => "todo".to_string(),
+    };
+    let initial_account = read_ui_pref("axiom_actions_account").unwrap_or_default();
+
+    let active_kind = RwSignal::new(initial_kind);
+    let status_filter = RwSignal::new(initial_status);
+    let account_filter = RwSignal::new(initial_account);
+
+    Effect::new(move |_| {
+        write_ui_pref("axiom_actions_kind", active_kind.get().as_str());
+    });
+    Effect::new(move |_| {
+        write_ui_pref("axiom_actions_status", &status_filter.get());
+    });
+    Effect::new(move |_| {
+        write_ui_pref("axiom_actions_account", &account_filter.get());
+    });
     let search_input = RwSignal::new(String::new());
 
     let selected_ids = RwSignal::new(HashSet::<String>::new());
@@ -196,6 +217,10 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
         spawn_local(async move {
             if let Ok(list) = api_get::<Vec<EmailAccountDto>>("/accounts").await {
                 if accounts.try_get_untracked().is_some() {
+                    let saved = account_filter.get_untracked();
+                    if !saved.is_empty() && !list.iter().any(|a| a.id == saved) {
+                        account_filter.set(String::new());
+                    }
                     accounts.set(list);
                 }
             }

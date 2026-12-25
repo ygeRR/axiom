@@ -3,7 +3,7 @@ use crate::api::{
     api_put_json, clear_tokens, format_tr_datetime,
 };
 use crate::components::select::{CustomSelect, SelectOption};
-use crate::context::{use_auth, use_preferences};
+use crate::context::{read_ui_pref, use_auth, use_preferences, write_ui_pref};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use crate::pages::accounts::AccountsPage;
@@ -57,7 +57,31 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
     let i18n = use_i18n();
     let query_map = use_query_map();
 
-    let active_tab = RwSignal::new(SettingsTab::Appearance);
+    let initial_settings_tab = match read_ui_pref("axiom_settings_active_tab").as_deref() {
+        Some("mailboxes") => SettingsTab::Mailboxes,
+        Some("ai") => SettingsTab::AiModels,
+        Some("notifications") => SettingsTab::Notifications,
+        Some("maintenance") => SettingsTab::Maintenance,
+        Some("logs") => SettingsTab::SystemLogs,
+        Some("about") => SettingsTab::About,
+        _ => SettingsTab::Appearance,
+    };
+    let active_tab = RwSignal::new(initial_settings_tab);
+
+    Effect::new(move |_| {
+        write_ui_pref(
+            "axiom_settings_active_tab",
+            match active_tab.get() {
+                SettingsTab::Appearance => "appearance",
+                SettingsTab::Mailboxes => "mailboxes",
+                SettingsTab::AiModels => "ai",
+                SettingsTab::Notifications => "notifications",
+                SettingsTab::Maintenance => "maintenance",
+                SettingsTab::SystemLogs => "logs",
+                SettingsTab::About => "about",
+            },
+        );
+    });
 
     // General Settings State
     let settings = RwSignal::new(UserSettingsDto::default());
@@ -164,6 +188,8 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                 "about" | "info" => active_tab.set(SettingsTab::About),
                 _ => {}
             }
+        } else if active_tab.get_untracked() == SettingsTab::SystemLogs {
+            load_logs();
         }
         load_settings();
         load_channels();
@@ -1224,7 +1250,7 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                                     </button>
                                                     <button
                                                         type="button"
-                                                        class="btn btn-ghost btn-sm text-xs"
+                                                        class="btn btn-secondary btn-sm text-xs"
                                                         on:click=move |_| {
                                                             let ids_csv = ch_edit
                                                                 .config_summary
@@ -1850,12 +1876,6 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                         <div class="text-xs text-muted mb-1">{tr!(i18n, "settings.runtimeStack")}</div>
                                         <div class="font-semibold text-sm">{"100% Pure Rust + WASM"}</div>
                                         <div class="text-xs text-muted mt-1 font-mono">{"Axum + Leptos CSR + SQLite WAL"}</div>
-                                    </div>
-
-                                    <div class="p-4" style="border-radius: var(--radius-md); background: var(--bg-glass-hover); border: 1px solid var(--border-color);">
-                                        <div class="text-xs text-muted mb-1">{tr!(i18n, "settings.aiEngines")}</div>
-                                        <div class="font-semibold text-sm">{"Ollama · LM Studio · Antigravity CLI"}</div>
-                                        <div class="text-xs text-muted mt-1 font-mono">{"OpenAI-compatible + agy CLI"}</div>
                                     </div>
                                 </div>
                             </div>

@@ -2,7 +2,7 @@ use crate::api::{
     api_delete, api_download_blob, api_get, api_patch_json, api_post_json, format_tr_datetime,
 };
 use crate::components::ai_draft_bar::{AiDraftBar, DraftBarAction};
-use crate::context::{use_auth, use_preferences};
+use crate::context::{read_ui_pref, use_auth, use_preferences, write_ui_pref};
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use axiom_shared::{
@@ -69,17 +69,40 @@ pub fn EmailViewer(
     let auth = use_auth();
     let prefs = use_preferences();
 
+    let initial_view_mode = match read_ui_pref("axiom_email_html_view_mode").as_deref() {
+        Some("original_light") => HtmlViewMode::OriginalLight,
+        Some("clean_text") => HtmlViewMode::CleanText,
+        _ => HtmlViewMode::Adapted,
+    };
+    let initial_draft_tone = read_ui_pref("axiom_email_draft_tone")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "professional".to_string());
+
     let detail = RwSignal::new(Option::<EmailDetailDto>::None);
     let loading = RwSignal::new(false);
     let error_msg = RwSignal::new(Option::<String>::None);
-    let view_mode = RwSignal::new(HtmlViewMode::Adapted);
+    let view_mode = RwSignal::new(initial_view_mode);
     let session_load_remote = RwSignal::new(false);
     let action_busy = RwSignal::new(false);
     let generating_draft = RwSignal::new(false);
     let saving_draft = RwSignal::new(false);
     let draft_panel_open = RwSignal::new(false);
     let draft_preview_mode = RwSignal::new(false);
-    let draft_tone = RwSignal::new("professional".to_string());
+    let draft_tone = RwSignal::new(initial_draft_tone);
+
+    Effect::new(move |_| {
+        write_ui_pref(
+            "axiom_email_html_view_mode",
+            match view_mode.get() {
+                HtmlViewMode::Adapted => "adapted",
+                HtmlViewMode::OriginalLight => "original_light",
+                HtmlViewMode::CleanText => "clean_text",
+            },
+        );
+    });
+    Effect::new(move |_| {
+        write_ui_pref("axiom_email_draft_tone", &draft_tone.get());
+    });
     let draft_status = RwSignal::new(Option::<(bool, String)>::None);
     let draft_text = RwSignal::new(String::new());
     let undo_stack = RwSignal::new(Vec::<String>::new());
