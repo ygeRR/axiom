@@ -471,6 +471,18 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
         });
     };
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || form_open.get() || ms_modal_open.get() || gmail_modal_open.get()),
+        Callback::new(move |_| {
+            if ms_modal_open.get_untracked() {
+                ms_cancel.get_value().store(true, Ordering::SeqCst);
+                ms_modal_open.set(false);
+            }
+            form_open.set(false);
+            gmail_modal_open.set(false);
+        }),
+    );
+
     view! {
         <div class="animate-fade-in flex-col gap-4" style="width: 100%;">
             <div class="flex items-start justify-between gap-3 flex-wrap">
@@ -485,15 +497,12 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                 <Show when=move || auth.can_write()>
                     <div class="flex items-center gap-2 flex-wrap">
                         <button type="button" class="btn btn-secondary btn-sm rounded-full" on:click=start_ms_device_flow>
-                            <Icon kind=IconKind::Key size=14 />
                             {tr!(i18n, "accounts.loginMs")}
                         </button>
                         <button type="button" class="btn btn-secondary btn-sm rounded-full" on:click=start_gmail_flow>
-                            <Icon kind=IconKind::Globe size=14 />
                             {tr!(i18n, "accounts.loginGmail")}
                         </button>
                         <button type="button" class="btn btn-primary btn-sm rounded-full" on:click=open_new_form>
-                            <Icon kind=IconKind::Plus size=15 />
                             {tr!(i18n, "accounts.addAccount")}
                         </button>
                     </div>
@@ -638,7 +647,6 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                     });
                                                 }
                                             >
-                                                <Icon kind=IconKind::RefreshCw size=13 />
                                                 {tr!(i18n, "accounts.syncNow")}
                                             </button>
                                             <button
@@ -646,7 +654,6 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                 class="btn btn-secondary text-xs"
                                                 on:click=move |_| folder_modal_account.set(Some(acct_folders.clone()))
                                             >
-                                                <Icon kind=IconKind::Folder size=13 />
                                                 {tr!(i18n, "accounts.foldersBtn")}
                                             </button>
                                             {(is_owa).then(|| view! {
@@ -668,7 +675,6 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                         });
                                                     }
                                                 >
-                                                    <Icon kind=IconKind::ExternalLink size=13 />
                                                     {move || if owa_logging_in_id.get().as_deref() == Some(&aid_owa_lbl) { i18n.t("accounts.owaLoginWaiting") } else { i18n.t("accounts.owaLoginBtn") }}
                                                 </button>
                                             })}
@@ -677,7 +683,6 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                 class="btn btn-secondary text-xs"
                                                 on:click=move |_| open_edit_form(acct_edit.clone())
                                             >
-                                                <Icon kind=IconKind::Edit size=13 />
                                                 {tr!(i18n, "common.edit")}
                                             </button>
                                         </div>
@@ -693,13 +698,13 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
 
             // Add / Edit Account Modal
             <Show when=move || form_open.get()>
-                <div class="modal-backdrop-resp">
-                    <div class="modal-panel-resp glass-panel" style="max-width: 680px; width: 96vw;">
+                <div class="modal-backdrop-resp" on:click=move |_| form_open.set(false)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="max-width: 680px; width: 96vw;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">
                                 {move || if edit_id.get().is_some() { i18n.t("common.edit") } else { i18n.t("accounts.addAccount") }}
                             </h3>
-                            <button type="button" class="btn btn-ghost" on:click=move |_| form_open.set(false)>
+                            <button type="button" class="btn btn-ghost" aria-label=move || i18n.t("common.close") on:click=move |_| form_open.set(false)>
                                 <Icon kind=IconKind::X size=18 />
                             </button>
                         </div>
@@ -840,7 +845,6 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                     class="btn btn-ghost btn-sm text-xs"
                                     on:click=move |_| show_advanced.update(|v| *v = !*v)
                                 >
-                                    <Icon kind=if show_advanced.get() { IconKind::ChevronUp } else { IconKind::ChevronDown } size=14 />
                                     {tr!(i18n, "accounts.advancedOptions")}
                                 </button>
                                 <Show when=move || show_advanced.get()>
@@ -888,7 +892,6 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                 disabled=move || testing_creds.get()
                                 on:click=run_test_creds
                             >
-                                <Icon kind=IconKind::ExternalLink size=14 />
                                 {move || {
                                     let is_owa_form = form_type.get() == AccountType::OwaCdp;
                                     if testing_creds.get() {
@@ -919,13 +922,20 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
 
             // Microsoft Device Code Modal
             <Show when=move || ms_modal_open.get()>
-                <div class="modal-backdrop-resp">
-                    <div class="modal-panel-resp glass-panel" style="max-width: 480px; width: 94vw;">
+                <div
+                    class="modal-backdrop-resp"
+                    on:click=move |_| {
+                        ms_cancel.get_value().store(true, Ordering::SeqCst);
+                        ms_modal_open.set(false);
+                    }
+                >
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="max-width: 480px; width: 94vw;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">{tr!(i18n, "accounts.msGraphAuth")}</h3>
                             <button
                                 type="button"
                                 class="btn btn-ghost"
+                                aria-label=move || i18n.t("common.close")
                                 on:click=move |_| {
                                     ms_cancel.get_value().store(true, Ordering::SeqCst);
                                     ms_modal_open.set(false);
@@ -961,11 +971,11 @@ pub fn AccountsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
 
             // Gmail OAuth2 Modal
             <Show when=move || gmail_modal_open.get()>
-                <div class="modal-backdrop-resp">
-                    <div class="modal-panel-resp glass-panel" style="max-width: 520px; width: 94vw;">
+                <div class="modal-backdrop-resp" on:click=move |_| gmail_modal_open.set(false)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="max-width: 520px; width: 94vw;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">{tr!(i18n, "accounts.gmailAuthTitle")}</h3>
-                            <button type="button" class="btn btn-ghost" on:click=move |_| gmail_modal_open.set(false)>
+                            <button type="button" class="btn btn-ghost" aria-label=move || i18n.t("common.close") on:click=move |_| gmail_modal_open.set(false)>
                                 <Icon kind=IconKind::X size=18 />
                             </button>
                         </div>

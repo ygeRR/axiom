@@ -3,8 +3,9 @@ use crate::error::AppError;
 use crate::services::ai::AiService;
 use anyhow::bail;
 use axiom_shared::{fold_for_search, RagSearchHit, TaskPriority};
-use rusqlite::{params, types::Value as SqlValue, TransactionBehavior};
-use std::collections::{HashMap, HashSet};
+use rusqlite::{params, types::Value as SqlValue, OptionalExtension, TransactionBehavior};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
 pub const DEFAULT_MAX_CHUNK_CHARS: usize = 2000;
@@ -405,7 +406,10 @@ impl EmbeddingService {
                 let mut email_sql = String::from(
                     "SELECT id, account_id, subject, from_address, received_at, body_plain
                      FROM emails
-                     WHERE user_id = ?1 AND is_trashed = 0 AND analysis_status = 'completed'
+                     WHERE user_id = ?1
+                       AND is_trashed = 0
+                       AND analysis_status = 'completed'
+                       AND lower(trim(COALESCE(folder_name, ''))) NOT IN ('drafts', 'taslaklar', '[gmail]/drafts', 'inbox.drafts', 'draft')
                        AND length(trim(body_plain)) > 0",
                 );
                 let mut e_bind: Vec<SqlValue> = vec![SqlValue::Text(uid.clone())];
@@ -549,6 +553,12 @@ impl EmbeddingService {
             return Ok((0, 0, 0));
         }
 
+        // Resolve account-pinned LLM provider (if any) so single-account reindexing uses
+        // the same embedding model as incremental ingestion (SYN-026).
+        let account_provider_id = self
+            .resolve_account_provider_id(user_id, account_id)
+            .await;
+
         // Pre-flight: compute & validate ALL embeddings before opening any write transaction
         let mut all_vectors: Vec<Vec<f32>> = Vec::with_capacity(staged_meta.len());
         let mut model_name = String::new();
@@ -557,7 +567,12 @@ impl EmbeddingService {
             let texts: Vec<String> = batch.iter().map(|m| m.content_nfc.clone()).collect();
             match self
                 .ai
-                .generate_embeddings_raw(user_id, None, &texts, TaskPriority::Normal)
+                .generate_embeddings_raw(
+                    user_id,
+                    account_provider_id.as_deref(),
+                    &texts,
+                    TaskPriority::Normal,
+                )
                 .await
             {
                 Ok((used_model, vecs)) => {
@@ -741,11 +756,14 @@ impl EmbeddingService {
         // 2. Dense vector leg (gracefully optional if no embedding provider is available)
         let mut dense_hits: Vec<(RagSearchHit, f32)> = Vec::new();
         if self.ai.has_configured_provider(&req.user_id).await {
+            let account_provider_id = self
+                .resolve_account_provider_id(&req.user_id, req.account_id.as_deref())
+                .await;
             if let Ok((emb_model, vecs)) = self
                 .ai
                 .generate_embeddings_raw(
                     &req.user_id,
-                    None,
+                    account_provider_id.as_deref(),
                     std::slice::from_ref(&query_nfc),
                     TaskPriority::High,
                 )
@@ -815,6 +833,36 @@ impl EmbeddingService {
         Ok(merge_rrf_hits(fts_hits, dense_hits, limit))
     }
 
+    async fn resolve_account_provider_id(
+        &self,
+        user_id: &str,
+        account_id: Option<&str>,
+    ) -> Option<String> {
+        let aid = account_id?.trim();
+        if aid.is_empty() {
+            return None;
+        }
+        let uid = user_id.to_string();
+        let aid_s = aid.to_string();
+        self.db
+            .call(move |conn| {
+                let prov: Option<String> = conn
+                    .query_row(
+                        "SELECT llm_provider_id FROM email_accounts WHERE id = ?1 AND user_id = ?2",
+                        params![aid_s, uid],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                Ok(prov)
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+
     async fn fts_search(
         &self,
         user_id: &str,
@@ -839,6 +887,9 @@ impl EmbeddingService {
 
         self.db
             .call(move |conn| {
+                // Scope shared attachment chunks via `email_attachments` joined with non-trashed
+                // `emails` so identical files attached in multiple accounts/projects remain
+                // visible and cite the scoped email (SYN-005).
                 let mut sql = String::from(
                     "SELECT c.id, c.email_id, c.account_id, c.source_type, c.source_id,
                             c.chunk_index, c.title, c.sender, c.received_at, c.content_text,
@@ -851,29 +902,15 @@ impl EmbeddingService {
                     SqlValue::Text(fts_query),
                     SqlValue::Text(uid.clone()),
                 ];
-                if let Some(ref a) = acct {
-                    sql.push_str(&format!(" AND c.account_id = ?{}", bind_params.len() + 1));
-                    bind_params.push(SqlValue::Text(a.clone()));
-                }
-                if let Some(ref e) = eid {
-                    sql.push_str(&format!(" AND c.email_id = ?{}", bind_params.len() + 1));
-                    bind_params.push(SqlValue::Text(e.clone()));
-                }
-                if let Some(ref p) = pid {
-                    let u_idx = bind_params.len() + 1;
-                    let p_idx = bind_params.len() + 2;
-                    sql.push_str(&format!(
-                        " AND c.email_id IN (
-                              SELECT pel.email_id
-                              FROM project_email_links pel
-                              JOIN projects pr ON pr.id = pel.project_id AND pr.user_id = pel.user_id
-                              WHERE pel.user_id = ?{u_idx} AND pel.project_id = ?{p_idx}
-                                AND pel.review_status != 'rejected' AND pr.status != 'archived'
-                          )"
-                    ));
-                    bind_params.push(SqlValue::Text(uid.clone()));
-                    bind_params.push(SqlValue::Text(p.clone()));
-                }
+                append_rag_scope_predicates(
+                    &mut sql,
+                    &mut bind_params,
+                    "c",
+                    &uid,
+                    acct.as_deref(),
+                    eid.as_deref(),
+                    pid.as_deref(),
+                );
                 sql.push_str(&format!(
                     " ORDER BY rank_score ASC LIMIT ?{}",
                     bind_params.len() + 1
@@ -919,36 +956,22 @@ impl EmbeddingService {
                         .collect();
                     if !tokens.is_empty() {
                         let mut fb_sql = String::from(
-                            "SELECT id, email_id, account_id, source_type, source_id,
-                                    chunk_index, title, sender, received_at, content_text
-                             FROM rag_chunks
-                             WHERE user_id = ?1",
+                            "SELECT c.id, c.email_id, c.account_id, c.source_type, c.source_id,
+                                    c.chunk_index, c.title, c.sender, c.received_at, c.content_text
+                             FROM rag_chunks c
+                             WHERE c.user_id = ?1",
                         );
                         let mut fb_params: Vec<SqlValue> = vec![SqlValue::Text(uid.clone())];
-                        if let Some(ref a) = acct {
-                            fb_sql.push_str(&format!(" AND account_id = ?{}", fb_params.len() + 1));
-                            fb_params.push(SqlValue::Text(a.clone()));
-                        }
-                        if let Some(ref e) = eid {
-                            fb_sql.push_str(&format!(" AND email_id = ?{}", fb_params.len() + 1));
-                            fb_params.push(SqlValue::Text(e.clone()));
-                        }
-                        if let Some(ref p) = pid {
-                            let u_idx = fb_params.len() + 1;
-                            let p_idx = fb_params.len() + 2;
-                            fb_sql.push_str(&format!(
-                                " AND email_id IN (
-                                      SELECT pel.email_id
-                                      FROM project_email_links pel
-                                      JOIN projects pr ON pr.id = pel.project_id AND pr.user_id = pel.user_id
-                                      WHERE pel.user_id = ?{u_idx} AND pel.project_id = ?{p_idx}
-                                        AND pel.review_status != 'rejected' AND pr.status != 'archived'
-                                  )"
-                            ));
-                            fb_params.push(SqlValue::Text(uid));
-                            fb_params.push(SqlValue::Text(p.clone()));
-                        }
-                        fb_sql.push_str(" ORDER BY created_at DESC LIMIT 400");
+                        append_rag_scope_predicates(
+                            &mut fb_sql,
+                            &mut fb_params,
+                            "c",
+                            &uid,
+                            acct.as_deref(),
+                            eid.as_deref(),
+                            pid.as_deref(),
+                        );
+                        fb_sql.push_str(" ORDER BY c.created_at DESC LIMIT 400");
 
                         let mut fb_stmt = conn.prepare(&fb_sql)?;
                         let fb_rows =
@@ -1024,75 +1047,143 @@ impl EmbeddingService {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
         self.db
             .call(move |conn| {
+                // Phase 1 (SYN-010): zero-copy scan of `(rowid, vector_f32_le, norm)` only,
+                // keeping at most `limit` top-scoring rowids in a bounded min-heap so we never
+                // allocate `Vec<u8>` or `String` metadata/content for non-winning rows.
+                #[derive(Clone, Copy)]
+                struct ScoredRowId {
+                    score: f32,
+                    rowid: i64,
+                }
+                impl PartialEq for ScoredRowId {
+                    fn eq(&self, other: &Self) -> bool {
+                        self.score.to_bits() == other.score.to_bits() && self.rowid == other.rowid
+                    }
+                }
+                impl Eq for ScoredRowId {}
+                impl PartialOrd for ScoredRowId {
+                    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                        Some(self.cmp(other))
+                    }
+                }
+                impl Ord for ScoredRowId {
+                    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                        self.score
+                            .total_cmp(&other.score)
+                            .then_with(|| self.rowid.cmp(&other.rowid))
+                    }
+                }
+
                 let mut sql = String::from(
-                    "SELECT id, email_id, account_id, source_type, source_id, chunk_index,
-                            title, sender, received_at, content_text, vector_f32_le, norm
-                     FROM rag_chunks
-                     WHERE user_id = ?1 AND embedding_model = ?2 AND vector_dim = ?3",
+                    "SELECT c.rowid, c.vector_f32_le, c.norm
+                     FROM rag_chunks c
+                     WHERE c.user_id = ?1 AND c.embedding_model = ?2 AND c.vector_dim = ?3",
                 );
                 let mut bind_params: Vec<SqlValue> = vec![
                     SqlValue::Text(uid.clone()),
                     SqlValue::Text(model),
                     SqlValue::Integer(dim),
                 ];
-                if let Some(ref a) = acct {
-                    sql.push_str(&format!(" AND account_id = ?{}", bind_params.len() + 1));
-                    bind_params.push(SqlValue::Text(a.clone()));
-                }
-                if let Some(ref e) = eid {
-                    sql.push_str(&format!(" AND email_id = ?{}", bind_params.len() + 1));
-                    bind_params.push(SqlValue::Text(e.clone()));
-                }
-                if let Some(ref p) = pid {
-                    let u_idx = bind_params.len() + 1;
-                    let p_idx = bind_params.len() + 2;
-                    sql.push_str(&format!(
-                        " AND email_id IN (
-                              SELECT pel.email_id
-                              FROM project_email_links pel
-                              JOIN projects pr ON pr.id = pel.project_id AND pr.user_id = pel.user_id
-                              WHERE pel.user_id = ?{u_idx} AND pel.project_id = ?{p_idx}
-                                AND pel.review_status != 'rejected' AND pr.status != 'archived'
-                          )"
-                    ));
-                    bind_params.push(SqlValue::Text(uid));
-                    bind_params.push(SqlValue::Text(p.clone()));
+                append_rag_scope_predicates(
+                    &mut sql,
+                    &mut bind_params,
+                    "c",
+                    &uid,
+                    acct.as_deref(),
+                    eid.as_deref(),
+                    pid.as_deref(),
+                );
+
+                let mut heap: BinaryHeap<Reverse<ScoredRowId>> =
+                    BinaryHeap::with_capacity(limit.saturating_add(1));
+
+                {
+                    let mut stmt = conn.prepare(&sql)?;
+                    let mut rows = stmt.query(rusqlite::params_from_iter(bind_params.iter()))?;
+                    while let Some(row) = rows.next()? {
+                        let rowid: i64 = row.get(0)?;
+                        let Ok(blob) = row.get_ref(1)?.as_blob() else {
+                            continue;
+                        };
+                        let stored_norm: f64 = row.get(2)?;
+                        if let Some(sim) = decode_f32_le_and_cosine(
+                            blob,
+                            stored_norm as f32,
+                            &q_vec,
+                            query_norm,
+                        ) {
+                            if sim.is_finite() && sim > 0.0 {
+                                let candidate = ScoredRowId { score: sim, rowid };
+                                if heap.len() < limit {
+                                    heap.push(Reverse(candidate));
+                                } else if let Some(min_top) = heap.peek() {
+                                    if candidate > min_top.0 {
+                                        heap.pop();
+                                        heap.push(Reverse(candidate));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(rusqlite::params_from_iter(bind_params.iter()), |r| {
-                    let blob: Vec<u8> = r.get(10)?;
-                    let stored_norm: f64 = r.get(11)?;
-                    Ok((
-                        RagSearchHit {
-                            chunk_id: r.get(0)?,
-                            email_id: r.get(1)?,
-                            account_id: r.get(2)?,
-                            source_type: r.get(3)?,
-                            source_id: r.get(4)?,
-                            chunk_index: r.get(5)?,
-                            title: r.get(6)?,
-                            sender: r.get(7)?,
-                            received_at: r.get(8)?,
-                            content_text: r.get(9)?,
-                            rrf_score: 0.0,
-                            vector_score: None,
-                            fts_rank: None,
-                        },
-                        blob,
-                        stored_norm as f32,
-                    ))
-                })?;
+                if heap.is_empty() {
+                    return Ok(Vec::new());
+                }
 
-                let mut scored = Vec::new();
-                for row in rows {
-                    let (mut hit, blob, stored_norm) = row?;
-                    if let Some(sim) =
-                        decode_f32_le_and_cosine(&blob, stored_norm, &q_vec, query_norm)
-                    {
-                        if sim.is_finite() && sim > 0.0 {
+                // Phase 2: hydrate full RagSearchHit columns strictly for the <= limit winners.
+                let mut score_by_rowid: HashMap<i64, f32> = HashMap::with_capacity(heap.len());
+                let mut winning_rowids: Vec<i64> = Vec::with_capacity(heap.len());
+                for Reverse(item) in heap.into_iter() {
+                    score_by_rowid.insert(item.rowid, item.score);
+                    winning_rowids.push(item.rowid);
+                }
+
+                let mut scored: Vec<(RagSearchHit, f32)> = Vec::with_capacity(winning_rowids.len());
+                for chunk in winning_rowids.chunks(400) {
+                    let placeholders: Vec<String> =
+                        (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+                    let hydrate_sql = format!(
+                        "SELECT rowid, id, email_id, account_id, source_type, source_id,
+                                chunk_index, title, sender, received_at, content_text
+                         FROM rag_chunks
+                         WHERE rowid IN ({})",
+                        placeholders.join(", ")
+                    );
+                    let id_params: Vec<SqlValue> =
+                        chunk.iter().map(|&id| SqlValue::Integer(id)).collect();
+                    let mut hstmt = conn.prepare(&hydrate_sql)?;
+                    let hrows =
+                        hstmt.query_map(rusqlite::params_from_iter(id_params.iter()), |r| {
+                            let rowid: i64 = r.get(0)?;
+                            Ok((
+                                rowid,
+                                RagSearchHit {
+                                    chunk_id: r.get(1)?,
+                                    email_id: r.get(2)?,
+                                    account_id: r.get(3)?,
+                                    source_type: r.get(4)?,
+                                    source_id: r.get(5)?,
+                                    chunk_index: r.get(6)?,
+                                    title: r.get(7)?,
+                                    sender: r.get(8)?,
+                                    received_at: r.get(9)?,
+                                    content_text: r.get(10)?,
+                                    rrf_score: 0.0,
+                                    vector_score: None,
+                                    fts_rank: None,
+                                },
+                            ))
+                        })?;
+                    for hrow in hrows {
+                        let (rowid, mut hit) = hrow?;
+                        if let Some(&sim) = score_by_rowid.get(&rowid) {
                             hit.vector_score = Some(sim);
                             scored.push((hit, sim));
                         }
@@ -1100,14 +1191,91 @@ impl EmbeddingService {
                 }
 
                 scored.sort_by(|a, b| {
-                    b.1.partial_cmp(&a.1)
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    b.1.total_cmp(&a.1)
+                        .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
                 });
-                scored.truncate(limit);
                 Ok(scored)
             })
             .await
             .map_err(AppError::from)
+    }
+}
+
+/// Appends account, email, and project scope SQL predicates to `rag_chunks` queries.
+/// For deduplicated `source_type = 'attachment'` chunks (`source_id = sha256`), scope is
+/// evaluated through `email_attachments` joined with non-trashed `emails` so an attachment
+/// shared across multiple accounts or projects remains searchable in every linked scope (SYN-005).
+fn append_rag_scope_predicates(
+    sql: &mut String,
+    bind_params: &mut Vec<SqlValue>,
+    alias: &str,
+    user_id: &str,
+    account_id: Option<&str>,
+    email_id: Option<&str>,
+    project_id: Option<&str>,
+) {
+    if let Some(a) = account_id {
+        let a_idx = bind_params.len() + 1;
+        let u_idx = bind_params.len() + 2;
+        sql.push_str(&format!(
+            " AND (({alias}.source_type != 'attachment' AND {alias}.account_id = ?{a_idx})
+                   OR ({alias}.source_type = 'attachment' AND EXISTS (
+                       SELECT 1
+                       FROM email_attachments ea
+                       JOIN emails e ON e.id = ea.email_id
+                       WHERE ea.user_id = ?{u_idx} AND e.user_id = ?{u_idx}
+                         AND ea.superseded_by_id IS NULL
+                         AND e.is_trashed = 0 AND e.account_id = ?{a_idx}
+                         AND ea.sha256 = {alias}.source_id
+                   )))"
+        ));
+        bind_params.push(SqlValue::Text(a.to_string()));
+        bind_params.push(SqlValue::Text(user_id.to_string()));
+    }
+    if let Some(e) = email_id {
+        let e_idx = bind_params.len() + 1;
+        let u_idx = bind_params.len() + 2;
+        sql.push_str(&format!(
+            " AND (({alias}.source_type != 'attachment' AND {alias}.email_id = ?{e_idx})
+                   OR ({alias}.source_type = 'attachment' AND EXISTS (
+                       SELECT 1
+                       FROM email_attachments ea
+                       JOIN emails em ON em.id = ea.email_id
+                       WHERE ea.user_id = ?{u_idx} AND em.user_id = ?{u_idx}
+                         AND ea.superseded_by_id IS NULL
+                         AND em.is_trashed = 0 AND ea.email_id = ?{e_idx}
+                         AND ea.sha256 = {alias}.source_id
+                   )))"
+        ));
+        bind_params.push(SqlValue::Text(e.to_string()));
+        bind_params.push(SqlValue::Text(user_id.to_string()));
+    }
+    if let Some(p) = project_id {
+        let u_idx = bind_params.len() + 1;
+        let p_idx = bind_params.len() + 2;
+        sql.push_str(&format!(
+            " AND (({alias}.source_type != 'attachment' AND {alias}.email_id IN (
+                       SELECT pel.email_id
+                       FROM project_email_links pel
+                       JOIN projects pr ON pr.id = pel.project_id AND pr.user_id = pel.user_id
+                       WHERE pel.user_id = ?{u_idx} AND pel.project_id = ?{p_idx}
+                         AND pel.review_status != 'rejected' AND pr.status != 'archived'
+                   ))
+                   OR ({alias}.source_type = 'attachment' AND EXISTS (
+                       SELECT 1
+                       FROM email_attachments ea
+                       JOIN emails em ON em.id = ea.email_id
+                       JOIN project_email_links pel ON pel.email_id = em.id AND pel.user_id = em.user_id
+                       JOIN projects pr ON pr.id = pel.project_id AND pr.user_id = pel.user_id
+                       WHERE ea.user_id = ?{u_idx} AND em.user_id = ?{u_idx}
+                         AND ea.superseded_by_id IS NULL
+                         AND em.is_trashed = 0 AND pel.project_id = ?{p_idx}
+                         AND pel.review_status != 'rejected' AND pr.status != 'archived'
+                         AND ea.sha256 = {alias}.source_id
+                   )))"
+        ));
+        bind_params.push(SqlValue::Text(user_id.to_string()));
+        bind_params.push(SqlValue::Text(p.to_string()));
     }
 }
 
@@ -1593,5 +1761,75 @@ mod tests {
                 c.text
             );
         }
+    }
+
+    #[tokio::test]
+    async fn two_phase_vector_search_returns_exact_top_k_descending() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = DbPool::new(tmp.path().join("vec_test.db")).expect("db");
+        let ai_queue = crate::services::ai_queue::AiQueueService::new(None);
+        let crypto = crate::services::crypto::CryptoService::from_raw_key_bytes([7u8; 32]);
+        let ssrf = crate::services::ssrf::SsrfGuard::default();
+        let settings = crate::services::settings::SettingsService::new(db.clone());
+        let ai = AiService::new(db.clone(), crypto, ssrf, ai_queue, settings);
+        let rag = EmbeddingService::new(db.clone(), ai);
+
+        // Seed user + account + email + 6 chunks with known cosine similarities against [1.0, 0.0]
+        let vectors: Vec<(&str, [f32; 2])> = vec![
+            ("c_low", [0.1, 0.99]),
+            ("c_best", [1.0, 0.0]),
+            ("c_neg", [-0.8, 0.6]),
+            ("c_third", [0.7, 0.71]),
+            ("c_second", [0.95, 0.31]),
+            ("c_fourth", [0.4, 0.91]),
+        ];
+
+        db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO users (id, username, display_name, role, password_hash, created_at, updated_at)
+                 VALUES ('u1', 'tester', 'Tester', 'admin', 'hash', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO email_accounts (id, user_id, provider_type, email_address, display_name, credentials_enc, created_at, updated_at)
+                 VALUES ('a1', 'u1', 'imap', 't@example.com', 'Tester', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO email_threads (id, user_id, account_id, subject, latest_received_at, updated_at)
+                 VALUES ('t1', 'u1', 'a1', 'Subj', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO emails (id, user_id, account_id, thread_id, provider_message_id, subject, from_address, received_at, created_at)
+                 VALUES ('e1', 'u1', 'a1', 't1', 'pm1', 'Subj', 'a@b.com', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            for (idx, (cid, vec)) in vectors.iter().enumerate() {
+                let (blob, norm) = validate_and_encode_vector(vec)?;
+                conn.execute(
+                    "INSERT INTO rag_chunks (
+                        id, user_id, account_id, email_id, source_type, source_id, chunk_index,
+                        title, sender, received_at, content_text, embedding_model, vector_dim,
+                        vector_f32_le, norm, created_at
+                     ) VALUES (?1, 'u1', 'a1', 'e1', 'email', 'e1', ?2, ?3, 'a@b.com', '2026-01-01T00:00:00Z',
+                               ?4, 'test-emb', 2, ?5, ?6, '2026-01-01T00:00:00Z')",
+                    params![cid, idx as i32, cid, format!("body-{cid}"), blob, norm as f64],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed chunks");
+
+        let hits = rag
+            .vector_search_with_query("u1", "test-emb", &[1.0, 0.0], 1.0, None, None, None, 3)
+            .await
+            .expect("vector_search_with_query");
+
+        let ids: Vec<&str> = hits.iter().map(|(h, _)| h.chunk_id.as_str()).collect();
+        assert_eq!(ids, vec!["c_best", "c_second", "c_third"]);
+        assert!(hits[0].1 > hits[1].1 && hits[1].1 > hits[2].1);
+        assert_eq!(hits[0].0.content_text, "body-c_best");
     }
 }

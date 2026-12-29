@@ -75,6 +75,7 @@ impl AgyCliService {
         if trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case("agy")
             || trimmed.eq_ignore_ascii_case("agy.exe")
+            || trimmed.eq_ignore_ascii_case("agy.cmd")
         {
             if let Some(found) = find_agy_in_environment() {
                 return Ok(found);
@@ -267,9 +268,9 @@ impl AgyCliService {
             }
         }
 
-        let workdir = ensure_isolated_empty_dir()?;
+        let workdir = create_isolated_empty_dir()?;
         let mut cmd = new_headless_command(bin);
-        cmd.current_dir(&workdir)
+        cmd.current_dir(workdir.path())
             .arg("-p")
             .arg("/effort")
             .arg("--model")
@@ -401,9 +402,9 @@ impl AgyCliService {
         bin: &Path,
         timeout: Duration,
     ) -> Result<Vec<(String, String)>, String> {
-        let workdir = ensure_isolated_empty_dir()?;
+        let workdir = create_isolated_empty_dir()?;
         let mut cmd = new_headless_command(bin);
-        cmd.current_dir(&workdir)
+        cmd.current_dir(workdir.path())
             .arg("models")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -614,13 +615,13 @@ impl AgyCliService {
 
         let bin = Self::resolve_agy_binary(raw_executable)
             .map_err(|e| AgyRunError::Execution(e.to_string()))?;
-        let default_workdir;
+        let _owned_workdir;
         let workdir = match custom_workdir {
             Some(d) => d,
             None => {
-                default_workdir =
-                    ensure_isolated_empty_dir().map_err(AgyRunError::Execution)?;
-                &default_workdir
+                _owned_workdir =
+                    create_isolated_empty_dir().map_err(AgyRunError::Execution)?;
+                _owned_workdir.path()
             }
         };
 
@@ -669,7 +670,7 @@ impl AgyCliService {
             .take()
             .ok_or_else(|| AgyRunError::Execution("Failed opening agy stderr pipe".to_string()))?;
 
-        let stderr_handle = tokio::spawn(async move {
+        let mut stderr_handle = tokio::spawn(async move {
             let mut buf = Vec::new();
             let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut buf).await;
             String::from_utf8_lossy(&buf).trim().to_string()
@@ -805,11 +806,25 @@ impl AgyCliService {
             }
         }
 
-        let exit_status = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-        if exit_status.is_err() {
-            let _ = child.kill().await;
-        }
-        let stderr_text = stderr_handle.await.unwrap_or_default();
+        let (exit_ok, exit_desc) =
+            match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                Ok(Ok(status)) => (status.success(), status.to_string()),
+                Ok(Err(e)) => (false, format!("wait error: {e}")),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+                    (false, "process did not exit after stdout EOF".to_string())
+                }
+            };
+        let stderr_text =
+            match tokio::time::timeout(Duration::from_secs(2), &mut stderr_handle).await {
+                Ok(Ok(txt)) => txt,
+                Ok(Err(_)) => String::new(),
+                Err(_) => {
+                    stderr_handle.abort();
+                    String::new()
+                }
+            };
 
         if let Some(err) = stream_err {
             return Err(AgyRunError::Execution(format_cli_failure(
@@ -826,16 +841,21 @@ impl AgyCliService {
             return Ok(resp.trim().to_string());
         }
 
-        if !accumulated.trim().is_empty() {
+        if exit_ok && !accumulated.trim().is_empty() {
             if let Some(ref tx) = delta_tx {
                 let _ = tx.send(AiStreamDelta::Done).await;
             }
             return Ok(accumulated.trim().to_string());
         }
 
+        let detail = if !exit_ok {
+            format!("Antigravity CLI exited abnormally ({exit_desc}) without a terminal result")
+        } else {
+            String::new()
+        };
         Err(AgyRunError::Execution(format_cli_failure(
             "running inference",
-            "",
+            &detail,
             &stderr_text,
         )))
     }
@@ -852,21 +872,49 @@ fn new_headless_command(bin: &Path) -> Command {
     cmd
 }
 
-fn ensure_isolated_empty_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("axiom-agy-isolated-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)
+fn create_isolated_empty_dir() -> Result<tempfile::TempDir, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("axiom-agy-isolated-")
+        .tempdir()
         .map_err(|e| format!("Failed creating isolated agy working directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
+    }
     Ok(dir)
 }
 
 fn normalize_permission_path(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw_os = path.to_string_lossy();
+    // Strip Windows extended-length verbatim UNC prefixes (`\\?\` / `\\?\UNC\`)
+    let stripped = raw_os
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| raw_os.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| raw_os.into_owned());
+    let normalized = stripped.replace('\\', "/");
     // Strip Windows drive prefix (e.g. C:/...) per Antigravity permission path matching rules
-    if raw.len() >= 3 && raw.as_bytes()[1] == b':' && raw.as_bytes()[2] == b'/' {
-        raw[2..].to_string()
+    let without_drive = if normalized.len() >= 3
+        && normalized.as_bytes()[1] == b':'
+        && normalized.as_bytes()[2] == b'/'
+    {
+        normalized[2..].to_string()
     } else {
-        raw
+        normalized
+    };
+    // Permission rules use `read_file(<pattern>)`, so literal parentheses in `%TEMP%`
+    // (e.g. `Users/Jane (Corp)/...`) would prematurely close the rule syntax. Scope strictly
+    // to our unique random temp parent dir + filename instead.
+    if without_drive.contains('(') || without_drive.contains(')') {
+        if let (Some(parent), Some(file)) = (
+            path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+            path.file_name().and_then(|s| s.to_str()),
+        ) {
+            return format!("**/{parent}/{file}");
+        }
     }
+    without_drive
 }
 
 fn find_agy_in_environment() -> Option<PathBuf> {
@@ -936,8 +984,23 @@ fn validate_agy_file_path(path: &Path) -> Result<PathBuf, AppError> {
         .unwrap_or(false);
     if !stem_ok {
         return Err(AppError::BadRequest(
-            "Antigravity CLI executable file name must be 'agy' (or 'agy.exe')".to_string(),
+            "Antigravity CLI executable file name must be 'agy', 'agy.exe', or 'agy.cmd'"
+                .to_string(),
         ));
+    }
+
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower_ext = ext.to_ascii_lowercase();
+        let allowed_ext = if cfg!(windows) {
+            matches!(lower_ext.as_str(), "exe" | "cmd" | "bat")
+        } else {
+            false
+        };
+        if !allowed_ext {
+            return Err(AppError::BadRequest(format!(
+                "Unsupported Antigravity CLI script/extension '.{ext}' (use 'agy', 'agy.exe', or 'agy.cmd')"
+            )));
+        }
     }
 
     let meta = std::fs::metadata(path).map_err(|_| {

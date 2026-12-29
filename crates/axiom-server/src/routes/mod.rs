@@ -108,9 +108,13 @@ async fn health_handler(State(state): State<AppState>) -> Response {
         .db
         .call(|conn| {
             let one: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
-            let migrations: i64 = conn
-                .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
-                .unwrap_or(0);
+            let rag_ready: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
             let providers: i64 = conn
                 .query_row("SELECT COUNT(*) FROM llm_providers", [], |r| r.get(0))
                 .unwrap_or(0);
@@ -122,7 +126,7 @@ async fn health_handler(State(state): State<AppState>) -> Response {
                     r.get(0)
                 })
                 .unwrap_or(0);
-            Ok((one == 1, migrations >= 8, providers > 0, accounts > 0, channels > 0))
+            Ok((one == 1, rag_ready, providers > 0, accounts > 0, channels > 0))
         })
         .await;
 

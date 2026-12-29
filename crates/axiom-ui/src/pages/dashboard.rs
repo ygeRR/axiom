@@ -641,7 +641,6 @@ pub fn DashboardPage() -> impl IntoView {
                         class="btn btn-secondary btn-sm rounded-full text-xs"
                         on:click=move |_| preview_email_id.set(Some(eid.clone()))
                     >
-                        <Icon kind=IconKind::Mail size=13 />
                         {tr!(i18n, "myDay.viewInvite")}
                     </button>
                 </div>
@@ -740,7 +739,6 @@ pub fn DashboardPage() -> impl IntoView {
                             class="btn btn-primary btn-sm rounded-full"
                             on:click=move |_| complete_action(aid_done.get_value())
                         >
-                            <Icon kind=IconKind::Check size=13 />
                             {tr!(i18n, "actions.done")}
                         </button>
                     </Show>
@@ -910,7 +908,6 @@ pub fn DashboardPage() -> impl IntoView {
                                 );
                             }
                         >
-                            <Icon kind=IconKind::Check size=13 />
                             {tr!(i18n, "actions.markDone")}
                         </button>
                     </Show>
@@ -964,7 +961,6 @@ pub fn DashboardPage() -> impl IntoView {
                             }
                         >
                             <span class="font-mono">{live_datetime_label}</span>
-                            <Icon kind=IconKind::Calendar size=14 style="opacity: 0.72;" />
                         </button>
 
                         <Show when=move || calendar_open.get()>
@@ -1161,7 +1157,6 @@ pub fn DashboardPage() -> impl IntoView {
                                                                         calendar_open.set(false);
                                                                     }
                                                                 >
-                                                                    <Icon kind=IconKind::Plus size=11 />
                                                                     {tr!(i18n, "myDay.calendarSetDeadline")}
                                                                 </button>
                                                             }
@@ -1205,7 +1200,6 @@ pub fn DashboardPage() -> impl IntoView {
                             class=move || if active_view.get() == MyDayView::Agenda { "pill-btn active" } else { "pill-btn" }
                             on:click=move |_| active_view.set(MyDayView::Agenda)
                         >
-                            <Icon kind=IconKind::Calendar size=13 />
                             {tr!(i18n, "myDay.tabAgenda")}
                         </button>
                         <button
@@ -1213,7 +1207,6 @@ pub fn DashboardPage() -> impl IntoView {
                             class=move || if active_view.get() == MyDayView::AllTasks { "pill-btn active" } else { "pill-btn" }
                             on:click=move |_| active_view.set(MyDayView::AllTasks)
                         >
-                            <Icon kind=IconKind::CheckSquare size=13 />
                             {tr!(i18n, "myDay.tabAllTasks")}
                         </button>
                     </div>
@@ -1231,7 +1224,6 @@ pub fn DashboardPage() -> impl IntoView {
                                     disabled=move || requeue_busy.get()
                                     on:click=run_requeue
                                 >
-                                    <Icon kind=IconKind::Zap size=14 style="color: var(--warning);" />
                                     {move || {
                                         let (p, f) = data
                                             .get()
@@ -1256,7 +1248,6 @@ pub fn DashboardPage() -> impl IntoView {
                                     disabled=move || syncing_busy.get()
                                     on:click=sync_all_accounts
                                 >
-                                    <Icon kind=IconKind::RefreshCw size=14 />
                                     {move || if syncing_busy.get() {
                                         i18n.t("accounts.syncing")
                                     } else {
@@ -1274,7 +1265,6 @@ pub fn DashboardPage() -> impl IntoView {
                                     disabled=move || planning_busy.get()
                                     on:click=move |_| run_plan_my_day(true)
                                 >
-                                    <Icon kind=IconKind::Send size=14 />
                                     {tr!(i18n, "myDay.sendToTelegram")}
                                 </button>
                             </Show>
@@ -1286,7 +1276,6 @@ pub fn DashboardPage() -> impl IntoView {
                                     disabled=move || planning_busy.get()
                                     on:click=move |_| run_plan_my_day(false)
                                 >
-                                    <Icon kind=IconKind::Sparkles size=14 />
                                     {move || if planning_busy.get() {
                                         i18n.t("myDay.planningBusy")
                                     } else if data.get().and_then(|d| d.daily_plan).is_some() {
@@ -1406,7 +1395,6 @@ pub fn DashboardPage() -> impl IntoView {
                                                     disabled=move || toggling_group.get()
                                                     on:click=move |_| set_group_by_project(true)
                                                 >
-                                                    <Icon kind=IconKind::Folder size=12 />
                                                     {tr!(i18n, "myDay.groupByProjectGrouped")}
                                                 </button>
                                             </div>
@@ -1448,7 +1436,6 @@ pub fn DashboardPage() -> impl IntoView {
                                                     disabled=move || planning_busy.get()
                                                     on:click=move |_| run_plan_my_day(false)
                                                 >
-                                                    <Icon kind=IconKind::Sparkles size=13 />
                                                     {tr!(i18n, "myDay.planMyDayBtn")}
                                                 </button>
                                             </Show>
@@ -1575,7 +1562,6 @@ pub fn DashboardPage() -> impl IntoView {
                                                                                 class="btn btn-primary btn-sm rounded-full text-xs"
                                                                                 on:click=move |_| complete_action(aid.clone())
                                                                             >
-                                                                                <Icon kind=IconKind::Check size=12 />
                                                                                 {tr!(i18n, "actions.done")}
                                                                             </button>
                                                                         }.into_any()
@@ -1643,7 +1629,6 @@ pub fn DashboardPage() -> impl IntoView {
                                             class="btn btn-primary btn-sm rounded-full"
                                             disabled=move || { adding_task.get() || new_task_title.get().trim().is_empty() }
                                         >
-                                            <Icon kind=IconKind::Plus size=14 />
                                             {tr!(i18n, "myDay.addTaskBtn")}
                                         </button>
                                     </form>
@@ -1667,7 +1652,6 @@ pub fn DashboardPage() -> impl IntoView {
                                                 size=15
                                                 style="color: var(--text-muted);"
                                             />
-                                            <Icon kind=IconKind::Clock size=15 style="color: var(--warning);" />
                                             {tr!(i18n, "myDay.followUpsTitle")}
                                         </span>
                                         <span class="badge badge-muted">
@@ -1781,7 +1765,6 @@ pub fn DashboardPage() -> impl IntoView {
                                                                                     move |_| preview_email_id.set(Some(eid_c.clone()))
                                                                                 }
                                                                             >
-                                                                                <Icon kind=IconKind::Eye size=12 />
                                                                                 {tr!(i18n, "actions.viewEmail")}
                                                                             </button>
                                                                         }
@@ -1799,7 +1782,6 @@ pub fn DashboardPage() -> impl IntoView {
                                                                                     disabled=move || { opening_reply_id.get().as_deref() == Some(eid_rc.as_str()) }
                                                                                     on:click=move |_| open_quick_reply_compose(eid_r.clone())
                                                                                 >
-                                                                                    <Icon kind=IconKind::Reply size=12 />
                                                                                     {move || if has_draft {
                                                                                         i18n.t("myDay.openDraftBtn")
                                                                                     } else {
@@ -1811,7 +1793,6 @@ pub fn DashboardPage() -> impl IntoView {
                                                                                     class="btn btn-ghost btn-sm rounded-full text-xs"
                                                                                     on:click=move |_| preview_email_id.set(Some(eid_v.clone()))
                                                                                 >
-                                                                                    <Icon kind=IconKind::Eye size=12 />
                                                                                     {tr!(i18n, "common.view")}
                                                                                 </button>
                                                                                 <button
@@ -1819,7 +1800,6 @@ pub fn DashboardPage() -> impl IntoView {
                                                                                     class="btn btn-secondary btn-sm rounded-full text-xs"
                                                                                     on:click=move |_| mark_email_read(eid_read.get_value())
                                                                                 >
-                                                                                    <Icon kind=IconKind::Check size=12 />
                                                                                     {tr!(i18n, "inbox.markRead")}
                                                                                 </button>
                                                                             </>

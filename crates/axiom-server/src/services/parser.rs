@@ -20,6 +20,10 @@ pub const MAX_CONTAINER_ZIP_ENTRIES: usize = 512;
 pub const MAX_ZIP_ENTRY_BYTES: usize = 35 * 1024 * 1024;
 pub const MAX_ZIP_TOTAL_BYTES: usize = 100 * 1024 * 1024;
 pub const MAX_NESTED_MSG_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
+pub const MAX_OLE2_STREAM_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_MAPI_PROP_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_NESTED_ATTACHMENTS: usize = 32;
+pub const MAX_NESTED_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct ParsedDocument {
@@ -238,20 +242,50 @@ impl ParserService {
             .to_lowercase();
 
         let text = match ext.as_str() {
-            "xlsx" | "xlsm" | "xls" | "xlsb" => parse_excel_bytes(bytes),
-            "ods" => parse_ods_bytes(bytes),
+            "xlsx" | "xlsm" | "xls" | "xlsb" => {
+                let buf = bytes.to_vec();
+                tokio::task::spawn_blocking(move || parse_excel_bytes(&buf))
+                    .await
+                    .unwrap_or_default()
+            }
+            "ods" => {
+                let buf = bytes.to_vec();
+                tokio::task::spawn_blocking(move || parse_ods_bytes(&buf))
+                    .await
+                    .unwrap_or_default()
+            }
             "docx" => {
                 self.parse_docx_with_ocr_fallback(bytes, vision, user_id, priority)
                     .await
             }
-            "doc" => parse_legacy_doc_ole2(bytes),
+            "doc" => {
+                let buf = bytes.to_vec();
+                tokio::task::spawn_blocking(move || parse_legacy_doc_ole2(&buf))
+                    .await
+                    .unwrap_or_default()
+            }
             "pptx" => {
                 self.parse_pptx_with_ocr_fallback(bytes, vision, user_id, priority)
                     .await
             }
-            "ppt" => parse_legacy_ppt_ole2(bytes),
-            "odt" => parse_odf_xml_text(bytes, false),
-            "odp" => parse_odf_xml_text(bytes, true),
+            "ppt" => {
+                let buf = bytes.to_vec();
+                tokio::task::spawn_blocking(move || parse_legacy_ppt_ole2(&buf))
+                    .await
+                    .unwrap_or_default()
+            }
+            "odt" => {
+                let buf = bytes.to_vec();
+                tokio::task::spawn_blocking(move || parse_odf_xml_text(&buf, false))
+                    .await
+                    .unwrap_or_default()
+            }
+            "odp" => {
+                let buf = bytes.to_vec();
+                tokio::task::spawn_blocking(move || parse_odf_xml_text(&buf, true))
+                    .await
+                    .unwrap_or_default()
+            }
             "msg" => {
                 self.parse_msg_with_attachments(bytes, depth, vision, user_id, priority)
                     .await
@@ -260,7 +294,12 @@ impl ParserService {
                 self.parse_eml_with_attachments(bytes, depth, vision, user_id, priority)
                     .await
             }
-            "rtf" => parse_rtf_bytes(bytes),
+            "rtf" => {
+                let buf = bytes.to_vec();
+                tokio::task::spawn_blocking(move || parse_rtf_bytes(&buf))
+                    .await
+                    .unwrap_or_default()
+            }
             "zip" => {
                 if depth < MAX_ARCHIVE_DEPTH {
                     self.parse_zip_archive_depth(bytes, depth, vision, user_id, priority)
@@ -269,9 +308,17 @@ impl ParserService {
                     String::new()
                 }
             }
-            "html" | "htm" => decode_and_strip_html(bytes),
+            "html" | "htm" => {
+                let buf = bytes.to_vec();
+                tokio::task::spawn_blocking(move || decode_and_strip_html(&buf))
+                    .await
+                    .unwrap_or_default()
+            }
             "txt" | "csv" | "tsv" | "md" | "json" | "xml" | "yaml" | "yml" | "log" => {
-                decode_text_utf8_or_cp1254(bytes)
+                let buf = bytes.to_vec();
+                tokio::task::spawn_blocking(move || decode_text_utf8_or_cp1254(&buf))
+                    .await
+                    .unwrap_or_default()
             }
             _ => String::new(),
         };
@@ -303,10 +350,18 @@ impl ParserService {
         user_id: Option<&str>,
         priority: TaskPriority,
     ) -> String {
-        if !validate_zip_container_bounds(bytes) {
+        let buf = bytes.to_vec();
+        let Some(mut xml_txt) = tokio::task::spawn_blocking(move || {
+            if !validate_zip_container_bounds(&buf) {
+                return None;
+            }
+            Some(parse_docx_xml_text_inner(&buf))
+        })
+        .await
+        .ok()
+        .flatten() else {
             return String::new();
-        }
-        let mut xml_txt = parse_docx_xml_text_inner(bytes);
+        };
         if xml_txt.chars().count() < 50 {
             let media_ocr = self
                 .extract_zip_media_images_ocr(bytes, "word/media/", vision, user_id, priority)
@@ -329,12 +384,23 @@ impl ParserService {
         priority: TaskPriority,
     ) -> String {
         if !bytes.starts_with(b"PK") {
-            return parse_legacy_ppt_ole2_inner(bytes);
+            let buf = bytes.to_vec();
+            return tokio::task::spawn_blocking(move || parse_legacy_ppt_ole2_inner(&buf))
+                .await
+                .unwrap_or_default();
         }
-        if !validate_zip_container_bounds(bytes) {
+        let buf = bytes.to_vec();
+        let Some(mut xml_txt) = tokio::task::spawn_blocking(move || {
+            if !validate_zip_container_bounds(&buf) {
+                return None;
+            }
+            Some(parse_pptx_xml_text_inner(&buf))
+        })
+        .await
+        .ok()
+        .flatten() else {
             return String::new();
-        }
-        let mut xml_txt = parse_pptx_xml_text_inner(bytes);
+        };
         if xml_txt.chars().count() < 50 {
             let media_ocr = self
                 .extract_zip_media_images_ocr(bytes, "ppt/media/", vision, user_id, priority)
@@ -573,66 +639,86 @@ impl ParserService {
         user_id: Option<&str>,
         priority: TaskPriority,
     ) -> String {
-        let Some(msg) = MessageParser::new().parse(bytes) else {
+        let raw_buf = bytes.to_vec();
+        let collect_nested = depth < MAX_ARCHIVE_DEPTH;
+        let parsed = tokio::task::spawn_blocking(move || {
+            let msg = MessageParser::new().parse(&raw_buf)?;
+            let mut parts = Vec::new();
+            if let Some(subj) = msg.subject() {
+                if !subj.trim().is_empty() {
+                    parts.push(format!("Subject: {}", subj.trim()));
+                }
+            }
+            if let Some(from) = msg.from() {
+                let formatted = format_address_list(from);
+                if !formatted.is_empty() {
+                    parts.push(format!("From: {formatted}"));
+                }
+            }
+            if let Some(to) = msg.to() {
+                let formatted = format_address_list(to);
+                if !formatted.is_empty() {
+                    parts.push(format!("To: {formatted}"));
+                }
+            }
+            if let Some(cc) = msg.cc() {
+                let formatted = format_address_list(cc);
+                if !formatted.is_empty() {
+                    parts.push(format!("Cc: {formatted}"));
+                }
+            }
+            if let Some(dt) = msg.date() {
+                parts.push(format!("Date: {}", dt.to_rfc3339()));
+            }
+
+            let body_text = msg
+                .body_text(0)
+                .map(|c| c.into_owned())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    msg.body_html(0)
+                        .map(|h| mail_parser::html_to_text(h.as_ref()))
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_default();
+
+            if !body_text.trim().is_empty() {
+                parts.push(String::new());
+                parts.push(body_text.trim().to_string());
+            }
+
+            let mut nested_attachments: Vec<(String, Vec<u8>)> = Vec::new();
+            if collect_nested {
+                let mut total_nested_bytes: usize = 0;
+                for att in msg.attachments() {
+                    if nested_attachments.len() >= MAX_NESTED_ATTACHMENTS {
+                        break;
+                    }
+                    let raw_name = att.attachment_name().unwrap_or("attachment.bin");
+                    let safe_name = sanitize_zip_entry_name(raw_name);
+                    let data = att.decoded();
+                    if data.is_empty() || data.len() > MAX_NESTED_MSG_ATTACHMENT_BYTES {
+                        continue;
+                    }
+                    if total_nested_bytes.saturating_add(data.len()) > MAX_NESTED_TOTAL_BYTES {
+                        break;
+                    }
+                    total_nested_bytes = total_nested_bytes.saturating_add(data.len());
+                    nested_attachments.push((safe_name, data.into_owned()));
+                }
+            }
+
+            Some((parts, nested_attachments))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some((mut parts, nested_attachments)) = parsed else {
             return String::new();
         };
 
-        let mut parts = Vec::new();
-        if let Some(subj) = msg.subject() {
-            if !subj.trim().is_empty() {
-                parts.push(format!("Subject: {}", subj.trim()));
-            }
-        }
-        if let Some(from) = msg.from() {
-            let formatted = format_address_list(from);
-            if !formatted.is_empty() {
-                parts.push(format!("From: {formatted}"));
-            }
-        }
-        if let Some(to) = msg.to() {
-            let formatted = format_address_list(to);
-            if !formatted.is_empty() {
-                parts.push(format!("To: {formatted}"));
-            }
-        }
-        if let Some(cc) = msg.cc() {
-            let formatted = format_address_list(cc);
-            if !formatted.is_empty() {
-                parts.push(format!("Cc: {formatted}"));
-            }
-        }
-        if let Some(dt) = msg.date() {
-            parts.push(format!("Date: {}", dt.to_rfc3339()));
-        }
-
-        let body_text = msg
-            .body_text(0)
-            .map(|c| c.into_owned())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                msg.body_html(0)
-                    .map(|h| mail_parser::html_to_text(h.as_ref()))
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_default();
-
-        if !body_text.trim().is_empty() {
-            parts.push(String::new());
-            parts.push(body_text.trim().to_string());
-        }
-
-        if depth < MAX_ARCHIVE_DEPTH {
-            let mut nested_attachments: Vec<(String, Vec<u8>)> = Vec::new();
-            for att in msg.attachments() {
-                let raw_name = att.attachment_name().unwrap_or("attachment.bin");
-                let safe_name = sanitize_zip_entry_name(raw_name);
-                let data = att.decoded();
-                if data.is_empty() || data.len() > MAX_NESTED_MSG_ATTACHMENT_BYTES {
-                    continue;
-                }
-                nested_attachments.push((safe_name, data.into_owned()));
-            }
-
+        if collect_nested {
             for (att_name, att_bytes) in nested_attachments {
                 let ext = Path::new(&att_name)
                     .extension()
@@ -695,7 +781,11 @@ impl ParserService {
         user_id: Option<&str>,
         priority: TaskPriority,
     ) -> String {
-        let (mut text, attachments) = parse_msg_ole2_with_attachments(bytes);
+        let raw_buf = bytes.to_vec();
+        let (mut text, attachments) =
+            tokio::task::spawn_blocking(move || parse_msg_ole2_with_attachments(&raw_buf))
+                .await
+                .unwrap_or_default();
         if depth < MAX_ARCHIVE_DEPTH && !attachments.is_empty() {
             let mut att_names = Vec::new();
             for (name, _) in &attachments {
@@ -1247,11 +1337,11 @@ fn parse_msg_ole2_with_attachments(bytes: &[u8]) -> (String, Vec<(String, Vec<u8
     let cc_str = read_mapi_string(&mut comp, "", "0E03");
 
     let body = read_mapi_string(&mut comp, "", "1000").or_else(|| {
-        let html_raw = read_mapi_bytes(&mut comp, "", "1013001F")
+        let html_raw = read_mapi_bytes(&mut comp, "", "1013001F", MAX_MAPI_PROP_BYTES)
             .map(|b| decode_utf16le_trim(&b))
             .or_else(|| {
-                read_mapi_bytes(&mut comp, "", "1013001E")
-                    .or_else(|| read_mapi_bytes(&mut comp, "", "10130102"))
+                read_mapi_bytes(&mut comp, "", "1013001E", MAX_MAPI_PROP_BYTES)
+                    .or_else(|| read_mapi_bytes(&mut comp, "", "10130102", MAX_MAPI_PROP_BYTES))
                     .map(|b| decode_text_utf8_or_cp1254(&b))
             });
         html_raw
@@ -1300,13 +1390,23 @@ fn parse_msg_ole2_with_attachments(bytes: &[u8]) -> (String, Vec<(String, Vec<u8
     attach_dirs.sort();
 
     let mut attachments = Vec::new();
+    let mut total_att_bytes: usize = 0;
     for dir in attach_dirs {
+        if attachments.len() >= MAX_NESTED_ATTACHMENTS {
+            break;
+        }
         let fname = read_mapi_string(&mut comp, &dir, "3707")
             .or_else(|| read_mapi_string(&mut comp, &dir, "3704"))
             .unwrap_or_else(|| "attachment.bin".to_string());
         let safe_name = sanitize_zip_entry_name(&fname);
-        if let Some(data) = read_mapi_bytes(&mut comp, &dir, "37010102") {
+        if let Some(data) =
+            read_mapi_bytes(&mut comp, &dir, "37010102", MAX_NESTED_MSG_ATTACHMENT_BYTES)
+        {
             if !data.is_empty() {
+                if total_att_bytes.saturating_add(data.len()) > MAX_NESTED_TOTAL_BYTES {
+                    break;
+                }
+                total_att_bytes = total_att_bytes.saturating_add(data.len());
                 attachments.push((safe_name, data));
             }
         }
@@ -1315,20 +1415,31 @@ fn parse_msg_ole2_with_attachments(bytes: &[u8]) -> (String, Vec<(String, Vec<u8
     (out.join("\n").trim().to_string(), attachments)
 }
 
+fn read_stream_bounded<R: Read>(stream: R, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    stream
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
 fn read_mapi_bytes<R: Read + std::io::Seek>(
     comp: &mut cfb::CompoundFile<R>,
     prefix: &str,
     suffix: &str,
+    max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let path = if prefix.is_empty() {
         format!("/__substg1.0_{suffix}")
     } else {
         format!("{prefix}/__substg1.0_{suffix}")
     };
-    let mut stream = comp.open_stream(&path).ok()?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    let stream = comp.open_stream(&path).ok()?;
+    read_stream_bounded(stream, max_bytes)
 }
 
 fn read_mapi_string<R: Read + std::io::Seek>(
@@ -1336,13 +1447,13 @@ fn read_mapi_string<R: Read + std::io::Seek>(
     prefix: &str,
     tag_hex: &str,
 ) -> Option<String> {
-    if let Some(b) = read_mapi_bytes(comp, prefix, &format!("{tag_hex}001F")) {
+    if let Some(b) = read_mapi_bytes(comp, prefix, &format!("{tag_hex}001F"), MAX_MAPI_PROP_BYTES) {
         let s = decode_utf16le_trim(&b);
         if !s.is_empty() {
             return Some(s);
         }
     }
-    if let Some(b) = read_mapi_bytes(comp, prefix, &format!("{tag_hex}001E")) {
+    if let Some(b) = read_mapi_bytes(comp, prefix, &format!("{tag_hex}001E"), MAX_MAPI_PROP_BYTES) {
         let (cow, _, _) = WINDOWS_1254.decode(&b);
         let s = cow.trim_end_matches('\0').trim().to_string();
         if !s.is_empty() {
@@ -2084,10 +2195,13 @@ pub fn parse_legacy_doc_ole2(bytes: &[u8]) -> String {
         return String::new();
     };
 
-    let mut word_doc = Vec::new();
-    if let Ok(mut stream) = comp.open_stream("/WordDocument") {
-        let _ = stream.read_to_end(&mut word_doc);
-    }
+    let Some(word_doc) = comp
+        .open_stream("/WordDocument")
+        .ok()
+        .and_then(|s| read_stream_bounded(s, MAX_OLE2_STREAM_BYTES))
+    else {
+        return String::new();
+    };
     if word_doc.len() < 0x200 {
         return String::new();
     }
@@ -2114,16 +2228,19 @@ pub fn parse_legacy_doc_ole2(bytes: &[u8]) -> String {
         ]) as usize;
 
         if lcb_clx > 0 {
-            let mut table_buf = Vec::new();
-            if let Ok(mut tstream) = comp.open_stream(table_name) {
-                if tstream.read_to_end(&mut table_buf).is_ok()
-                    && fc_clx + lcb_clx <= table_buf.len()
-                {
-                    if let Some(extracted) =
-                        decode_msdoc_clx(&word_doc, &table_buf[fc_clx..fc_clx + lcb_clx])
-                    {
-                        if extracted.trim().chars().count() >= 10 {
-                            return extracted;
+            if let Some(table_buf) = comp
+                .open_stream(table_name)
+                .ok()
+                .and_then(|s| read_stream_bounded(s, MAX_OLE2_STREAM_BYTES))
+            {
+                if let Some(clx_end) = fc_clx.checked_add(lcb_clx) {
+                    if clx_end <= table_buf.len() {
+                        if let Some(extracted) =
+                            decode_msdoc_clx(&word_doc, &table_buf[fc_clx..clx_end])
+                        {
+                            if extracted.trim().chars().count() >= 10 {
+                                return extracted;
+                            }
                         }
                     }
                 }
@@ -2140,30 +2257,37 @@ fn decode_msdoc_clx(word_doc: &[u8], mut clx: &[u8]) -> Option<String> {
             return None;
         }
         let cb = u16::from_le_bytes([clx[1], clx[2]]) as usize;
-        if clx.len() < 3 + cb {
+        let skip = 3usize.checked_add(cb)?;
+        if clx.len() < skip {
             return None;
         }
-        clx = &clx[3 + cb..];
+        clx = &clx[skip..];
     }
     if clx.len() < 5 || clx[0] != 0x02 {
         return None;
     }
     let lcb = u32::from_le_bytes([clx[1], clx[2], clx[3], clx[4]]) as usize;
-    let plc_pcd = clx.get(5..5 + lcb)?;
+    let plc_end = 5usize.checked_add(lcb)?;
+    let plc_pcd = clx.get(5..plc_end)?;
     if plc_pcd.len() < 16 || (plc_pcd.len() - 4) % 12 != 0 {
         return None;
     }
     let n = (plc_pcd.len() - 4) / 12;
     let mut out = String::new();
+    let mut total_chars: usize = 0;
 
     for i in 0..n {
+        if total_chars >= MAX_EXTRACTED_CHARS {
+            break;
+        }
         let cp_start = u32::from_le_bytes(plc_pcd[i * 4..i * 4 + 4].try_into().ok()?) as usize;
         let cp_end =
             u32::from_le_bytes(plc_pcd[(i + 1) * 4..(i + 1) * 4 + 4].try_into().ok()?) as usize;
         if cp_end <= cp_start {
             continue;
         }
-        let char_count = cp_end - cp_start;
+        let remaining = MAX_EXTRACTED_CHARS.saturating_sub(total_chars);
+        let char_count = (cp_end - cp_start).min(remaining);
         let pcd_offset = (n + 1) * 4 + i * 8;
         let fc_raw = u32::from_le_bytes(plc_pcd[pcd_offset + 2..pcd_offset + 6].try_into().ok()?);
         let is_compressed = (fc_raw & 0x4000_0000) != 0;
@@ -2171,20 +2295,26 @@ fn decode_msdoc_clx(word_doc: &[u8], mut clx: &[u8]) -> Option<String> {
 
         if is_compressed {
             let byte_offset = fc_cleared / 2;
-            if let Some(slice) = word_doc.get(byte_offset..byte_offset + char_count) {
-                let (cow, _, _) = WINDOWS_1254.decode(slice);
-                out.push_str(&cow);
+            if let Some(end) = byte_offset.checked_add(char_count) {
+                if let Some(slice) = word_doc.get(byte_offset..end) {
+                    let (cow, _, _) = WINDOWS_1254.decode(slice);
+                    total_chars = total_chars.saturating_add(cow.chars().count());
+                    out.push_str(&cow);
+                }
             }
-        } else {
-            let byte_len = char_count * 2;
-            if let Some(slice) = word_doc.get(fc_cleared..fc_cleared + byte_len) {
-                let u16s: Vec<u16> = slice
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
-                out.push_str(&String::from_utf16_lossy(&u16s));
+        } else if let Some(byte_len) = char_count.checked_mul(2) {
+            if let Some(end) = fc_cleared.checked_add(byte_len) {
+                if let Some(slice) = word_doc.get(fc_cleared..end) {
+                    let u16s: Vec<u16> = slice
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect();
+                    let decoded = String::from_utf16_lossy(&u16s);
+                    total_chars = total_chars.saturating_add(decoded.chars().count());
+                    out.push_str(&decoded);
+                }
             }
         }
     }
@@ -2250,19 +2380,22 @@ fn parse_legacy_ppt_ole2_inner(bytes: &[u8]) -> String {
         return String::new();
     };
 
-    let mut ppt_doc = Vec::new();
     let opened = comp
         .open_stream("/PowerPoint Document")
         .or_else(|_| comp.open_stream("PowerPoint Document"));
-    if let Ok(mut stream) = opened {
-        let _ = stream.read_to_end(&mut ppt_doc);
-    }
+    let Some(ppt_doc) = opened
+        .ok()
+        .and_then(|s| read_stream_bounded(s, MAX_OLE2_STREAM_BYTES))
+    else {
+        return String::new();
+    };
     if ppt_doc.is_empty() {
         return String::new();
     }
 
     let mut record_blocks = Vec::new();
-    extract_ppt_records_text(&ppt_doc, &mut record_blocks, 0);
+    let mut total_chars = 0usize;
+    extract_ppt_records_text(&ppt_doc, &mut record_blocks, &mut total_chars, 0);
     // Preserve order while deduping consecutive identical blocks
     let mut seen = HashSet::new();
     record_blocks.retain(|b| seen.insert(b.clone()));
@@ -2274,12 +2407,17 @@ fn parse_legacy_ppt_ole2_inner(bytes: &[u8]) -> String {
     carve_ppt_stream_text(&ppt_doc)
 }
 
-fn extract_ppt_records_text(buf: &[u8], out: &mut Vec<String>, depth: usize) {
-    if depth > 20 {
+fn extract_ppt_records_text(
+    buf: &[u8],
+    out: &mut Vec<String>,
+    total_chars: &mut usize,
+    depth: usize,
+) {
+    if depth > 20 || *total_chars >= MAX_EXTRACTED_CHARS {
         return;
     }
     let mut pos = 0usize;
-    while pos + 8 <= buf.len() {
+    while pos + 8 <= buf.len() && *total_chars < MAX_EXTRACTED_CHARS {
         let ver_inst = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
         let rec_ver = ver_inst & 0x000F;
         let rec_type = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]);
@@ -2304,6 +2442,7 @@ fn extract_ppt_records_text(buf: &[u8], out: &mut Vec<String>, depth: usize) {
                     .collect();
                 let s = normalize_msdoc_control_chars(&String::from_utf16_lossy(&u16s));
                 if !s.is_empty() {
+                    *total_chars = total_chars.saturating_add(s.chars().count());
                     out.push(s);
                 }
             }
@@ -2311,6 +2450,7 @@ fn extract_ppt_records_text(buf: &[u8], out: &mut Vec<String>, depth: usize) {
                 let (cow, _, _) = WINDOWS_1254.decode(payload);
                 let s = normalize_msdoc_control_chars(&cow);
                 if !s.is_empty() {
+                    *total_chars = total_chars.saturating_add(s.chars().count());
                     out.push(s);
                 }
             }
@@ -2323,12 +2463,13 @@ fn extract_ppt_records_text(buf: &[u8], out: &mut Vec<String>, depth: usize) {
                     .collect();
                 let s = normalize_msdoc_control_chars(&String::from_utf16_lossy(&u16s));
                 if !s.is_empty() && !s.starts_with("___PPT") {
+                    *total_chars = total_chars.saturating_add(s.chars().count());
                     out.push(s);
                 }
             }
             0x07D5 | 0x1388 | 0x138A => {}
             _ if rec_ver == 0x000F || rec_type == 0xF00D => {
-                extract_ppt_records_text(payload, out, depth + 1);
+                extract_ppt_records_text(payload, out, total_chars, depth + 1);
             }
             _ => {}
         }
@@ -2410,4 +2551,44 @@ fn carve_ppt_stream_text(data: &[u8]) -> String {
 
     runs.dedup();
     runs.join("\n").trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_stream_bounded_rejects_oversized_ole2_streams() {
+        let exact = vec![b'a'; 16];
+        assert_eq!(
+            read_stream_bounded(Cursor::new(&exact), 16).map(|v| v.len()),
+            Some(16)
+        );
+        let oversized = vec![b'a'; 17];
+        assert!(read_stream_bounded(Cursor::new(&oversized), 16).is_none());
+    }
+
+    #[test]
+    fn decode_msdoc_clx_caps_amplification_and_guards_overflow() {
+        // Craft a 1024-byte WordDocument buffer and a CLX piece table that repeats the same
+        // 1000-char compressed slice 500 times (500,000 chars > MAX_EXTRACTED_CHARS).
+        let word_doc = vec![b'A'; 1024];
+        let pieces: usize = 500;
+        let mut plc_pcd = Vec::new();
+        for i in 0..=pieces {
+            plc_pcd.extend_from_slice(&((i * 1000) as u32).to_le_bytes());
+        }
+        for _ in 0..pieces {
+            // 8-byte PCD: 2 bytes flags, 4 bytes fc (compressed bit 0x4000_0000, offset 0), 2 bytes prm
+            plc_pcd.extend_from_slice(&0u16.to_le_bytes());
+            plc_pcd.extend_from_slice(&0x4000_0000u32.to_le_bytes());
+            plc_pcd.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let mut clx = vec![0x02];
+        clx.extend_from_slice(&(plc_pcd.len() as u32).to_le_bytes());
+        clx.extend_from_slice(&plc_pcd);
+
+        let extracted = decode_msdoc_clx(&word_doc, &clx).expect("clx decode");
+        assert_eq!(extracted.chars().count(), MAX_EXTRACTED_CHARS);
+    }
 }

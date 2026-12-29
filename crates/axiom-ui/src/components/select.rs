@@ -1,6 +1,9 @@
+use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
+use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectOption {
@@ -44,28 +47,45 @@ pub fn CustomSelect(
     #[prop(optional)] inline_auto: bool,
     #[prop(optional)] align_right: bool,
     #[prop(optional, into)] disabled: Signal<bool>,
+    #[prop(optional, into)] id: Option<String>,
+    #[prop(optional, into)] aria_label: Option<String>,
     #[prop(optional, into)] style: String,
     #[prop(optional, into)] class: String,
 ) -> impl IntoView {
+    let i18n = use_i18n();
     let is_open = RwSignal::new(false);
     let search_q = RwSignal::new(String::new());
+    let focused_idx = RwSignal::new(0usize);
     let popover_style = RwSignal::new(String::new());
     let scroll_max_h = RwSignal::new(250.0_f64);
+    let trigger_ref = NodeRef::<leptos::html::Button>::new();
+    let search_ref = NodeRef::<leptos::html::Input>::new();
+    let popover_ref = NodeRef::<leptos::html::Div>::new();
 
-    let toggle_open = move |ev: web_sys::MouseEvent| {
+    let filtered_options = move || -> Vec<SelectOption> {
+        let q = search_q.get_untracked().trim().to_ascii_lowercase();
+        options
+            .get_untracked()
+            .into_iter()
+            .filter(|o| {
+                q.is_empty()
+                    || o.label.to_ascii_lowercase().contains(&q)
+                    || o.value.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    };
+
+    let open_popover_from_el = move |el_opt: Option<web_sys::Element>| {
         if disabled.get_untracked() {
             return;
         }
-        if is_open.get_untracked() {
-            is_open.set(false);
-            return;
-        }
         search_q.set(String::new());
+        let cur = value.get_untracked();
+        let opts = options.get_untracked();
+        let init_idx = opts.iter().position(|o| o.value == cur).unwrap_or(0);
+        focused_idx.set(init_idx);
 
-        if let Some(el) = ev
-            .current_target()
-            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-        {
+        if let Some(el) = el_opt {
             let rect = el.get_bounding_client_rect();
             let win = web_sys::window();
             let vw = win
@@ -91,7 +111,10 @@ pub fn CustomSelect(
             let v_pos = if open_upward {
                 let avail = (space_above - 20.0).clamp(140.0, 310.0);
                 scroll_max_h.set((avail - 48.0).max(100.0));
-                format!("top: auto; bottom: {:.1}px;", (vh - rect.top() + 6.0).max(8.0))
+                format!(
+                    "top: auto; bottom: {:.1}px;",
+                    (vh - rect.top() + 6.0).max(8.0)
+                )
             } else {
                 let avail = (space_below - 20.0).clamp(140.0, 310.0);
                 scroll_max_h.set((avail - 48.0).max(100.0));
@@ -99,7 +122,10 @@ pub fn CustomSelect(
             };
 
             let h_pos = if align_right || (rect.left() + min_w > vw - 12.0) {
-                format!("right: {:.1}px; left: auto;", (vw - rect.right()).max(8.0))
+                format!(
+                    "right: {:.1}px; left: auto;",
+                    (vw - rect.right()).max(8.0)
+                )
             } else {
                 format!("left: {:.1}px; right: auto;", rect.left().max(8.0))
             };
@@ -112,12 +138,111 @@ pub fn CustomSelect(
         }
 
         is_open.set(true);
+
+        if opts.len() > 7 {
+            spawn_local(async move {
+                TimeoutFuture::new(15).await;
+                if let Some(inp) = search_ref.get_untracked() {
+                    let _ = inp.focus();
+                }
+            });
+        }
+    };
+
+    let close_and_refocus_trigger = move || {
+        is_open.set(false);
+        if let Some(btn) = trigger_ref.get_untracked() {
+            let _ = btn.focus();
+        }
+    };
+
+    let scroll_focused_into_view = move || {
+        spawn_local(async move {
+            TimeoutFuture::new(0).await;
+            if let Some(pop) = popover_ref.get_untracked() {
+                if let Ok(Some(el)) = pop.query_selector(".custom-select-option.focused") {
+                    el.scroll_into_view_with_bool(false);
+                }
+            }
+        });
+    };
+
+    let toggle_open = move |ev: web_sys::MouseEvent| {
+        if disabled.get_untracked() {
+            return;
+        }
+        if is_open.get_untracked() {
+            is_open.set(false);
+            return;
+        }
+        let el_opt = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+        open_popover_from_el(el_opt);
     };
 
     let on_key_down = move |ev: web_sys::KeyboardEvent| {
-        if ev.key() == "Escape" && is_open.get_untracked() {
-            ev.stop_propagation();
-            is_open.set(false);
+        if disabled.get_untracked() {
+            return;
+        }
+        let key = ev.key();
+        if !is_open.get_untracked() {
+            if matches!(key.as_str(), "ArrowDown" | "ArrowUp") {
+                ev.prevent_default();
+                ev.stop_propagation();
+                let el_opt = trigger_ref
+                    .get_untracked()
+                    .and_then(|b| b.dyn_into::<web_sys::Element>().ok());
+                open_popover_from_el(el_opt);
+            }
+            return;
+        }
+
+        let items = filtered_options();
+        match key.as_str() {
+            "Escape" => {
+                ev.prevent_default();
+                ev.stop_propagation();
+                close_and_refocus_trigger();
+            }
+            "ArrowDown" => {
+                ev.prevent_default();
+                ev.stop_propagation();
+                if !items.is_empty() {
+                    let next = (focused_idx.get_untracked() + 1) % items.len();
+                    focused_idx.set(next);
+                    scroll_focused_into_view();
+                }
+            }
+            "ArrowUp" => {
+                ev.prevent_default();
+                ev.stop_propagation();
+                if !items.is_empty() {
+                    let cur = focused_idx.get_untracked();
+                    let prev = if cur == 0 { items.len() - 1 } else { cur - 1 };
+                    focused_idx.set(prev);
+                    scroll_focused_into_view();
+                }
+            }
+            "Home" if !items.is_empty() => {
+                ev.prevent_default();
+                focused_idx.set(0);
+                scroll_focused_into_view();
+            }
+            "End" if !items.is_empty() => {
+                ev.prevent_default();
+                focused_idx.set(items.len() - 1);
+                scroll_focused_into_view();
+            }
+            "Enter" if !items.is_empty() => {
+                ev.prevent_default();
+                ev.stop_propagation();
+                let idx = focused_idx.get_untracked().min(items.len() - 1);
+                let chosen = items[idx].value.clone();
+                close_and_refocus_trigger();
+                on_change.run(chosen);
+            }
+            _ => {}
         }
     };
 
@@ -136,7 +261,10 @@ pub fn CustomSelect(
     view! {
         <div class=root_cls style=style on:keydown=on_key_down>
             <button
+                node_ref=trigger_ref
+                id=id
                 type="button"
+                aria-label=aria_label
                 class=move || {
                     let mut c = String::from("custom-select-trigger");
                     if compact {
@@ -203,6 +331,7 @@ pub fn CustomSelect(
                     }
                 />
                 <div
+                    node_ref=popover_ref
                     class="custom-select-popover"
                     role="listbox"
                     style=move || popover_style.get()
@@ -212,11 +341,15 @@ pub fn CustomSelect(
                         <div class="custom-select-search-wrap">
                             <Icon kind=IconKind::Search size=13 style="color: var(--text-muted); flex-shrink: 0;" />
                             <input
+                                node_ref=search_ref
                                 type="text"
                                 class="custom-select-search-input"
-                                placeholder="Filter..."
+                                placeholder=move || i18n.t("select.filterPlaceholder")
                                 prop:value=move || search_q.get()
-                                on:input=move |ev| search_q.set(event_target_value(&ev))
+                                on:input=move |ev| {
+                                    search_q.set(event_target_value(&ev));
+                                    focused_idx.set(0);
+                                }
                             />
                         </div>
                     </Show>
@@ -240,27 +373,34 @@ pub fn CustomSelect(
 
                             if filtered.is_empty() {
                                 view! {
-                                    <div class="custom-select-empty">{"No matches"}</div>
+                                    <div class="custom-select-empty">{tr!(i18n, "select.noMatches")}</div>
                                 }
                                 .into_any()
                             } else {
+                                let cur_focus = focused_idx.get().min(filtered.len().saturating_sub(1));
                                 filtered
                                     .into_iter()
-                                    .map(|opt| {
+                                    .enumerate()
+                                    .map(|(idx, opt)| {
                                         let is_sel = opt.value == cur;
+                                        let is_foc = idx == cur_focus;
                                         let val_to_emit = opt.value.clone();
+                                        let mut cls = String::from("custom-select-option");
+                                        if is_sel {
+                                            cls.push_str(" selected");
+                                        }
+                                        if is_foc {
+                                            cls.push_str(" focused");
+                                        }
                                         view! {
                                             <button
                                                 type="button"
                                                 role="option"
                                                 aria-selected=if is_sel { "true" } else { "false" }
-                                                class=if is_sel {
-                                                    "custom-select-option selected"
-                                                } else {
-                                                    "custom-select-option"
-                                                }
+                                                class=cls
+                                                on:mouseenter=move |_| focused_idx.set(idx)
                                                 on:click=move |_| {
-                                                    is_open.set(false);
+                                                    close_and_refocus_trigger();
                                                     on_change.run(val_to_emit.clone());
                                                 }
                                             >

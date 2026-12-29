@@ -549,6 +549,19 @@ pub fn ReviewQueuePanel(
         });
     };
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || {
+            renaming_proj.get().is_some()
+                || renaming_sub.get().is_some()
+                || editing_sh_id.get().is_some()
+        }),
+        Callback::new(move |_| {
+            renaming_proj.set(None);
+            renaming_sub.set(None);
+            editing_sh_id.set(None);
+        }),
+    );
+
     view! {
         <div class="flex-col gap-4">
             // Top Summary & Bulk Approve High-Confidence Bar
@@ -570,7 +583,6 @@ pub fn ReviewQueuePanel(
                         disabled=move || busy.get()
                         on:click=bulk_approve_high_conf
                     >
-                        <Icon kind=IconKind::CheckCircle size=14 />
                         {tr!(i18n, "projects.approveHighConfBtn")}
                     </button>
                 </Show>
@@ -708,7 +720,6 @@ pub fn ReviewQueuePanel(
                                                             disabled=move || busy.get()
                                                             on:click=move |_| review_skill(sid_app.get_value(), ReviewSkillAction::Activate)
                                                         >
-                                                            <Icon kind=IconKind::Check size=11 />
                                                             {tr!(i18n, "projects.skillApproveActivateBtn")}
                                                         </button>
                                                         <button
@@ -759,8 +770,6 @@ pub fn ReviewQueuePanel(
                                     let pid_app = StoredValue::new(proj.id.clone());
                                     let pid_rej = StoredValue::new(proj.id.clone());
                                     let pid_ren_open = StoredValue::new(proj.id.clone());
-                                    let pid_ren_chk = proj.id.clone();
-                                    let pid_ren_sub = StoredValue::new(proj.id.clone());
                                     let pid_mrg_open = StoredValue::new(proj.id.clone());
                                     let pid_mrg_chk = proj.id.clone();
                                     let pid_mrg_sub = StoredValue::new(proj.id.clone());
@@ -804,7 +813,6 @@ pub fn ReviewQueuePanel(
                                                             disabled=move || busy.get()
                                                             on:click=move |_| review_project(pid_app.get_value(), ReviewDecisionAction::Approve)
                                                         >
-                                                            <Icon kind=IconKind::Check size=11 />
                                                             {tr!(i18n, "projects.acceptBtn")}
                                                         </button>
                                                         <button
@@ -812,7 +820,6 @@ pub fn ReviewQueuePanel(
                                                             class="btn btn-secondary btn-xs rounded-full"
                                                             on:click=move |_| renaming_proj.set(Some((pid_ren_open.get_value(), orig_name.get_value())))
                                                         >
-                                                            <Icon kind=IconKind::Edit size=11 />
                                                             {tr!(i18n, "projects.renameBtn")}
                                                         </button>
                                                         <button
@@ -823,7 +830,6 @@ pub fn ReviewQueuePanel(
                                                                 merging_proj.set(Some(pid_mrg_open.get_value()));
                                                             }
                                                         >
-                                                            <Icon kind=IconKind::GitBranch size=11 />
                                                             {tr!(i18n, "projects.mergeBtn")}
                                                         </button>
                                                         <button
@@ -837,44 +843,6 @@ pub fn ReviewQueuePanel(
                                                     </div>
                                                 </Show>
                                             </div>
-
-                                            // Inline Rename
-                                            <Show when=move || renaming_proj.get().as_ref().map(|(id, _)| id.as_str()) == Some(pid_ren_chk.as_str())>
-                                                <div class="flex items-center gap-2 flex-wrap pt-1">
-                                                    <input
-                                                        type="text"
-                                                        class="form-input"
-                                                        style="flex: 1; min-width: 200px;"
-                                                        prop:value=move || renaming_proj.get().map(|(_, n)| n).unwrap_or_default()
-                                                        on:input=move |ev| {
-                                                            let v = event_target_value(&ev);
-                                                            renaming_proj.update(|cur| {
-                                                                if let Some((_, ref mut n)) = cur {
-                                                                    *n = v;
-                                                                }
-                                                            });
-                                                        }
-                                                    />
-                                                    <button
-                                                        type="button"
-                                                        class="btn btn-primary btn-xs rounded-full"
-                                                        disabled=move || busy.get()
-                                                        on:click=move |_| {
-                                                            let n = renaming_proj.get_untracked().map(|(_, n)| n).unwrap_or_default();
-                                                            submit_rename_project(pid_ren_sub.get_value(), n);
-                                                        }
-                                                    >
-                                                        {tr!(i18n, "projects.saveAndAcceptBtn")}
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="btn btn-ghost btn-xs rounded-full"
-                                                        on:click=move |_| renaming_proj.set(None)
-                                                    >
-                                                        {tr!(i18n, "common.cancel")}
-                                                    </button>
-                                                </div>
-                                            </Show>
 
                                             // Inline Merge
                                             <Show when=move || merging_proj.get().as_deref() == Some(pid_mrg_chk.as_str())>
@@ -925,9 +893,6 @@ pub fn ReviewQueuePanel(
                                     let sid_rej = StoredValue::new(sub.id.clone());
                                     let pid_ren = StoredValue::new(sub.project_id.clone());
                                     let sid_ren = StoredValue::new(sub.id.clone());
-                                    let sid_ren_chk = sub.id.clone();
-                                    let pid_ren_sub = StoredValue::new(sub.project_id.clone());
-                                    let sid_ren_sub = StoredValue::new(sub.id.clone());
                                     let pid_mrg = StoredValue::new(sub.project_id.clone());
                                     let sid_mrg = StoredValue::new(sub.id.clone());
                                     let sid_mrg_chk = sub.id.clone();
@@ -978,7 +943,6 @@ pub fn ReviewQueuePanel(
                                                             disabled=move || busy.get()
                                                             on:click=move |_| review_subtask(pid_app.get_value(), sid_app.get_value(), ReviewDecisionAction::Approve)
                                                         >
-                                                            <Icon kind=IconKind::Check size=11 />
                                                             {tr!(i18n, "projects.acceptBtn")}
                                                         </button>
                                                         <button
@@ -986,7 +950,6 @@ pub fn ReviewQueuePanel(
                                                             class="btn btn-secondary btn-xs rounded-full"
                                                             on:click=move |_| renaming_sub.set(Some((pid_ren.get_value(), sid_ren.get_value(), orig_title.get_value())))
                                                         >
-                                                            <Icon kind=IconKind::Edit size=11 />
                                                             {tr!(i18n, "projects.renameBtn")}
                                                         </button>
                                                         <button
@@ -994,7 +957,6 @@ pub fn ReviewQueuePanel(
                                                             class="btn btn-secondary btn-xs rounded-full"
                                                             on:click=move |_| open_merge_subtask(pid_mrg.get_value(), sid_mrg.get_value())
                                                         >
-                                                            <Icon kind=IconKind::GitBranch size=11 />
                                                             {tr!(i18n, "projects.mergeBtn")}
                                                         </button>
                                                         <button
@@ -1008,39 +970,6 @@ pub fn ReviewQueuePanel(
                                                     </div>
                                                 </Show>
                                             </div>
-
-                                            <Show when=move || renaming_sub.get().as_ref().map(|(_, s, _)| s.as_str()) == Some(sid_ren_chk.as_str())>
-                                                <div class="flex items-center gap-2 flex-wrap pt-1">
-                                                    <input
-                                                        type="text"
-                                                        class="form-input"
-                                                        style="flex: 1; min-width: 200px;"
-                                                        prop:value=move || renaming_sub.get().map(|(_, _, t)| t).unwrap_or_default()
-                                                        on:input=move |ev| {
-                                                            let v = event_target_value(&ev);
-                                                            renaming_sub.update(|cur| {
-                                                                if let Some((_, _, ref mut t)) = cur {
-                                                                    *t = v;
-                                                                }
-                                                            });
-                                                        }
-                                                    />
-                                                    <button
-                                                        type="button"
-                                                        class="btn btn-primary btn-xs rounded-full"
-                                                        disabled=move || busy.get()
-                                                        on:click=move |_| {
-                                                            let t = renaming_sub.get_untracked().map(|(_, _, t)| t).unwrap_or_default();
-                                                            submit_rename_subtask(pid_ren_sub.get_value(), sid_ren_sub.get_value(), t);
-                                                        }
-                                                    >
-                                                        {tr!(i18n, "projects.saveAndAcceptBtn")}
-                                                    </button>
-                                                    <button type="button" class="btn btn-ghost btn-xs rounded-full" on:click=move |_| renaming_sub.set(None)>
-                                                        {tr!(i18n, "common.cancel")}
-                                                    </button>
-                                                </div>
-                                            </Show>
 
                                             <Show when=move || merging_sub.get().as_ref().map(|(_, s)| s.as_str()) == Some(sid_mrg_chk.as_str())>
                                                 <div class="flex items-center gap-2 flex-wrap pt-1">
@@ -1144,7 +1073,6 @@ pub fn ReviewQueuePanel(
                                                             disabled=move || busy.get()
                                                             on:click=move |_| apply_proposal(prop_apply.get_value(), ProposalM1Action::Apply)
                                                         >
-                                                            <Icon kind=IconKind::Check size=11 />
                                                             {tr!(i18n, "projects.applyUpdateBtn")}
                                                         </button>
                                                         <button
@@ -1297,7 +1225,6 @@ pub fn ReviewQueuePanel(
                                                             disabled=move || busy.get()
                                                             on:click=move |_| review_link(lid_app.get_value(), ReviewLinkAction::Approve, None, None)
                                                         >
-                                                            <Icon kind=IconKind::Check size=11 />
                                                             {tr!(i18n, "projects.approveBtn")}
                                                         </button>
                                                         <button
@@ -1308,7 +1235,6 @@ pub fn ReviewQueuePanel(
                                                                 moving_link_id.set(Some(lid_mv_open.get_value()));
                                                             }
                                                         >
-                                                            <Icon kind=IconKind::Folder size=11 />
                                                             {tr!(i18n, "projects.moveBtn")}
                                                         </button>
                                                         <button
@@ -1391,8 +1317,6 @@ pub fn ReviewQueuePanel(
                                     let email_app = StoredValue::new(sh.email_address.clone());
                                     let sid_del = StoredValue::new(sh.id.clone());
                                     let sid_ed_open = StoredValue::new(sh.id.clone());
-                                    let sid_ed_chk = sh.id.clone();
-                                    let sid_ed_sub = StoredValue::new(sh.id.clone());
                                     let pid_open = sh.project_id.clone();
                                     let sh_for_ed = StoredValue::new(sh.clone());
                                     let title_name = if sh.display_name.trim().is_empty() {
@@ -1444,7 +1368,6 @@ pub fn ReviewQueuePanel(
                                                             disabled=move || busy.get()
                                                             on:click=move |_| approve_stakeholder(sid_app.get_value(), email_app.get_value())
                                                         >
-                                                            <Icon kind=IconKind::Check size=11 />
                                                             {tr!(i18n, "projects.approveBtn")}
                                                         </button>
                                                         <button
@@ -1460,7 +1383,6 @@ pub fn ReviewQueuePanel(
                                                                 editing_sh_id.set(Some(sid_ed_open.get_value()));
                                                             }
                                                         >
-                                                            <Icon kind=IconKind::Edit size=11 />
                                                             {tr!(i18n, "common.edit")}
                                                         </button>
                                                         <button
@@ -1474,46 +1396,6 @@ pub fn ReviewQueuePanel(
                                                     </div>
                                                 </Show>
                                             </div>
-
-                                            <Show when=move || editing_sh_id.get().as_deref() == Some(sid_ed_chk.as_str())>
-                                                <div class="flex gap-2 flex-wrap pt-1 items-center">
-                                                    <input
-                                                        type="text"
-                                                        class="form-input"
-                                                        style="flex: 1; min-width: 140px;"
-                                                        placeholder=move || i18n.t("projects.stakeholderRolePlaceholder")
-                                                        prop:value=move || sh_edit_role.get()
-                                                        on:input=move |ev| sh_edit_role.set(event_target_value(&ev))
-                                                    />
-                                                    <input
-                                                        type="text"
-                                                        class="form-input"
-                                                        style="flex: 1; min-width: 140px;"
-                                                        placeholder=move || i18n.t("projects.stakeholderNamePlaceholder")
-                                                        prop:value=move || sh_edit_name.get()
-                                                        on:input=move |ev| sh_edit_name.set(event_target_value(&ev))
-                                                    />
-                                                    <input
-                                                        type="text"
-                                                        class="form-input"
-                                                        style="flex: 1; min-width: 140px;"
-                                                        placeholder=move || i18n.t("projects.stakeholderOrgPlaceholder")
-                                                        prop:value=move || sh_edit_org.get()
-                                                        on:input=move |ev| sh_edit_org.set(event_target_value(&ev))
-                                                    />
-                                                    <button
-                                                        type="button"
-                                                        class="btn btn-primary btn-xs rounded-full"
-                                                        disabled=move || busy.get()
-                                                        on:click=move |_| save_and_approve_stakeholder(sid_ed_sub.get_value())
-                                                    >
-                                                        {tr!(i18n, "projects.saveAndAcceptBtn")}
-                                                    </button>
-                                                    <button type="button" class="btn btn-ghost btn-xs rounded-full" on:click=move |_| editing_sh_id.set(None)>
-                                                        {tr!(i18n, "common.cancel")}
-                                                    </button>
-                                                </div>
-                                            </Show>
                                         </div>
                                     }
                                 }).collect_view()}
@@ -1522,6 +1404,178 @@ pub fn ReviewQueuePanel(
                     </div>
                 }.into_any()
             }}
+
+            // Rename Suggested Project Modal
+            <Show when=move || renaming_proj.get().is_some()>
+                <div class="modal-backdrop-resp" on:click=move |_| renaming_proj.set(None)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 460px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                        <div class="modal-header-resp">
+                            <h3 class="m-0">{tr!(i18n, "projects.renameBtn")}</h3>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| renaming_proj.set(None)>
+                                <Icon kind=IconKind::X size=16 />
+                            </button>
+                        </div>
+                        <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                            <div class="flex-col gap-1">
+                                <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.fieldName")}</label>
+                                <input
+                                    type="text"
+                                    class="form-input"
+                                    prop:value=move || renaming_proj.get().map(|(_, n)| n).unwrap_or_default()
+                                    on:input=move |ev| {
+                                        let v = event_target_value(&ev);
+                                        renaming_proj.update(|cur| {
+                                            if let Some((_, ref mut n)) = cur {
+                                                *n = v;
+                                            }
+                                        });
+                                    }
+                                />
+                            </div>
+                            <div class="flex items-center justify-end gap-2 pt-2">
+                                <button type="button" class="btn btn-ghost btn-sm rounded-full" on:click=move |_| renaming_proj.set(None)>
+                                    {tr!(i18n, "common.cancel")}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm rounded-full"
+                                    disabled=move || busy.get()
+                                    on:click=move |_| {
+                                        if let Some((pid, n)) = renaming_proj.get_untracked() {
+                                            submit_rename_project(pid, n);
+                                        }
+                                    }
+                                >
+                                    {tr!(i18n, "projects.saveAndAcceptBtn")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </Show>
+
+            // Rename Suggested Subtask Modal
+            <Show when=move || renaming_sub.get().is_some()>
+                <div class="modal-backdrop-resp" on:click=move |_| renaming_sub.set(None)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 460px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                        <div class="modal-header-resp">
+                            <h3 class="m-0">{tr!(i18n, "projects.renameBtn")}</h3>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| renaming_sub.set(None)>
+                                <Icon kind=IconKind::X size=16 />
+                            </button>
+                        </div>
+                        <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                            <div class="flex-col gap-1">
+                                <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.subtaskFieldTitle")}</label>
+                                <input
+                                    type="text"
+                                    class="form-input"
+                                    prop:value=move || renaming_sub.get().map(|(_, _, t)| t).unwrap_or_default()
+                                    on:input=move |ev| {
+                                        let v = event_target_value(&ev);
+                                        renaming_sub.update(|cur| {
+                                            if let Some((_, _, ref mut t)) = cur {
+                                                *t = v;
+                                            }
+                                        });
+                                    }
+                                />
+                            </div>
+                            <div class="flex items-center justify-end gap-2 pt-2">
+                                <button type="button" class="btn btn-ghost btn-sm rounded-full" on:click=move |_| renaming_sub.set(None)>
+                                    {tr!(i18n, "common.cancel")}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm rounded-full"
+                                    disabled=move || busy.get()
+                                    on:click=move |_| {
+                                        if let Some((pid, sid, t)) = renaming_sub.get_untracked() {
+                                            submit_rename_subtask(pid, sid, t);
+                                        }
+                                    }
+                                >
+                                    {tr!(i18n, "projects.saveAndAcceptBtn")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </Show>
+
+            // Edit Discovered Stakeholder Modal
+            <Show when=move || editing_sh_id.get().is_some()>
+                <div class="modal-backdrop-resp" on:click=move |_| editing_sh_id.set(None)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 500px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                        <div class="modal-header-resp">
+                            <h3 class="m-0">{tr!(i18n, "projects.editStakeholderTitle")}</h3>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| editing_sh_id.set(None)>
+                                <Icon kind=IconKind::X size=16 />
+                            </button>
+                        </div>
+                        <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                            <div class="flex-col gap-1">
+                                <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.stakeholderEmailPlaceholder")}</label>
+                                <input
+                                    type="text"
+                                    class="form-input"
+                                    disabled=true
+                                    prop:value=move || sh_edit_email.get()
+                                />
+                            </div>
+                            <div class="flex-col gap-1">
+                                <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.stakeholderNamePlaceholder")}</label>
+                                <input
+                                    type="text"
+                                    class="form-input"
+                                    placeholder=move || i18n.t("projects.stakeholderNamePlaceholder")
+                                    prop:value=move || sh_edit_name.get()
+                                    on:input=move |ev| sh_edit_name.set(event_target_value(&ev))
+                                />
+                            </div>
+                            <div class="flex gap-2 flex-wrap">
+                                <div class="flex-col gap-1" style="flex: 1; min-width: 180px;">
+                                    <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.stakeholderRolePlaceholder")}</label>
+                                    <input
+                                        type="text"
+                                        class="form-input"
+                                        placeholder=move || i18n.t("projects.stakeholderRolePlaceholder")
+                                        prop:value=move || sh_edit_role.get()
+                                        on:input=move |ev| sh_edit_role.set(event_target_value(&ev))
+                                    />
+                                </div>
+                                <div class="flex-col gap-1" style="flex: 1; min-width: 180px;">
+                                    <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.stakeholderOrgPlaceholder")}</label>
+                                    <input
+                                        type="text"
+                                        class="form-input"
+                                        placeholder=move || i18n.t("projects.stakeholderOrgPlaceholder")
+                                        prop:value=move || sh_edit_org.get()
+                                        on:input=move |ev| sh_edit_org.set(event_target_value(&ev))
+                                    />
+                                </div>
+                            </div>
+                            <div class="flex items-center justify-end gap-2 pt-2">
+                                <button type="button" class="btn btn-ghost btn-sm rounded-full" on:click=move |_| editing_sh_id.set(None)>
+                                    {tr!(i18n, "common.cancel")}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm rounded-full"
+                                    disabled=move || busy.get()
+                                    on:click=move |_| {
+                                        if let Some(sid) = editing_sh_id.get_untracked() {
+                                            save_and_approve_stakeholder(sid);
+                                        }
+                                    }
+                                >
+                                    {tr!(i18n, "projects.saveAndAcceptBtn")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </Show>
 
             <ProposalDraftReviewModal
                 proposal=active_draft_proposal

@@ -61,6 +61,11 @@ pub fn OnboardingWizard() -> impl IntoView {
         prefs.show_onboarding_modal.set(false);
     };
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || prefs.show_onboarding_modal.get()),
+        Callback::new(move |_| prefs.show_onboarding_modal.set(false)),
+    );
+
     view! {
         <>
             <Show when=move || !prefs.disable_onboarding.get() && !prefs.show_onboarding_modal.get()>
@@ -70,14 +75,19 @@ pub fn OnboardingWizard() -> impl IntoView {
                     on:click=move |_| prefs.show_onboarding_modal.set(true)
                     style="position: fixed; bottom: 1.25rem; right: 1.25rem; z-index: 900; border-radius: var(--radius-full); padding: 0.65rem 1.1rem; box-shadow: var(--shadow-lg);"
                 >
-                    <Icon kind=IconKind::Sparkles size=16 />
                     {move || i18n.tf("onboarding.fabLabel", &[("count", &remaining_count().to_string())])}
                 </button>
             </Show>
 
             <Show when=move || prefs.show_onboarding_modal.get()>
-                <div class="modal-backdrop-resp" style="z-index: 9990;">
-                    <div class="modal-panel-resp glass-panel" style="width: 780px;">
+                <div class="modal-backdrop-resp" style="z-index: 9990;" on:click=move |_| prefs.show_onboarding_modal.set(false)>
+                    <div
+                        class="modal-panel-resp glass-panel"
+                        role="dialog"
+                        aria-modal="true"
+                        style="width: 780px;"
+                        on:click=move |ev| ev.stop_propagation()
+                    >
                         <div class="modal-header-resp">
                             <div class="flex items-center gap-2">
                                 <img
@@ -96,12 +106,12 @@ pub fn OnboardingWizard() -> impl IntoView {
                                     class="btn btn-ghost text-xs rounded-full"
                                     on:click=move |_| show_help.update(|v| *v = !*v)
                                 >
-                                    <Icon kind=IconKind::HelpCircle size=15 />
                                     {tr!(i18n, "onboarding.help")}
                                 </button>
                                 <button
                                     type="button"
                                     class="btn btn-ghost"
+                                    aria-label=move || i18n.t("common.close")
                                     on:click=close_modal
                                 >
                                     <Icon kind=IconKind::X size=18 />

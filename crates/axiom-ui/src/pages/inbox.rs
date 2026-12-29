@@ -228,6 +228,7 @@ pub fn InboxPage() -> impl IntoView {
 
     // Fetch emails or threads whenever tab/filters/page/mode/refresh_nonce change
     let list_gen = RwSignal::new(0u64);
+    let fetch_error = RwSignal::new(Option::<String>::None);
     Effect::new(move |_| {
         let _nonce = refresh_nonce.get();
         let mode = list_mode.get();
@@ -242,6 +243,7 @@ pub fn InboxPage() -> impl IntoView {
         list_gen.set(my_gen);
 
         loading.set(true);
+        fetch_error.set(None);
         spawn_local(async move {
             let mut qs = format!("limit={limit}&offset={offset}&sort={sort}");
             if !aid.is_empty() {
@@ -271,26 +273,43 @@ pub fn InboxPage() -> impl IntoView {
 
             match mode {
                 ListMode::Flat => {
-                    if let Ok(res) = api_get::<EmailListResponseDto>(&format!("/emails?{qs}")).await
-                    {
-                        if list_gen.try_get_untracked() == Some(my_gen)
-                            && emails.try_get_untracked().is_some()
-                        {
-                            total_items.set(res.total);
-                            oldest_email_at.set(res.oldest_email_at);
-                            emails.set(res.emails);
+                    match api_get::<EmailListResponseDto>(&format!("/emails?{qs}")).await {
+                        Ok(res) => {
+                            if list_gen.try_get_untracked() == Some(my_gen)
+                                && emails.try_get_untracked().is_some()
+                            {
+                                total_items.set(res.total);
+                                oldest_email_at.set(res.oldest_email_at);
+                                emails.set(res.emails);
+                                fetch_error.set(None);
+                            }
+                        }
+                        Err(e) => {
+                            if list_gen.try_get_untracked() == Some(my_gen)
+                                && fetch_error.try_get_untracked().is_some()
+                            {
+                                fetch_error.set(Some(e));
+                            }
                         }
                     }
                 }
                 ListMode::Threaded => {
-                    if let Ok(res) =
-                        api_get::<ThreadListResponseDto>(&format!("/threads?{qs}")).await
-                    {
-                        if list_gen.try_get_untracked() == Some(my_gen)
-                            && threads.try_get_untracked().is_some()
-                        {
-                            total_items.set(res.total);
-                            threads.set(res.threads);
+                    match api_get::<ThreadListResponseDto>(&format!("/threads?{qs}")).await {
+                        Ok(res) => {
+                            if list_gen.try_get_untracked() == Some(my_gen)
+                                && threads.try_get_untracked().is_some()
+                            {
+                                total_items.set(res.total);
+                                threads.set(res.threads);
+                                fetch_error.set(None);
+                            }
+                        }
+                        Err(e) => {
+                            if list_gen.try_get_untracked() == Some(my_gen)
+                                && fetch_error.try_get_untracked().is_some()
+                            {
+                                fetch_error.set(Some(e));
+                            }
                         }
                     }
                 }
@@ -378,52 +397,75 @@ pub fn InboxPage() -> impl IntoView {
         });
     };
 
-    // Row quick-action handlers
+    // Row quick-action handlers (surface errors visibly via triage_banner, SYN-017)
     let row_toggle_read = move |eid: String, currently_read: bool| {
         spawn_local(async move {
-            let _ = api_patch_json::<MarkReadResponse, _>(
+            match api_patch_json::<MarkReadResponse, _>(
                 &format!("/emails/{eid}/read"),
                 &MarkReadRequest {
                     is_read: !currently_read,
                 },
             )
-            .await;
-            refresh_nonce.update(|n| *n += 1);
+            .await
+            {
+                Ok(_) => refresh_nonce.update(|n| *n += 1),
+                Err(e) => show_triage_toast(false, e),
+            }
         });
     };
 
     let row_archive = move |eid: String, currently_archived: bool| {
         spawn_local(async move {
-            let _ = api_post_json::<ArchiveEmailResponse, _>(
+            match api_post_json::<ArchiveEmailResponse, _>(
                 &format!("/emails/{eid}/archive"),
                 &json!({ "archived": !currently_archived }),
             )
-            .await;
-            refresh_nonce.update(|n| *n += 1);
+            .await
+            {
+                Ok(_) => refresh_nonce.update(|n| *n += 1),
+                Err(e) => show_triage_toast(false, e),
+            }
         });
     };
 
     let thread_toggle_read = move |tid: String, currently_read: bool| {
         spawn_local(async move {
-            let _ = api_patch_json::<MarkReadResponse, _>(
+            match api_patch_json::<MarkReadResponse, _>(
                 &format!("/threads/{tid}/read"),
                 &MarkReadRequest {
                     is_read: !currently_read,
                 },
             )
-            .await;
-            refresh_nonce.update(|n| *n += 1);
+            .await
+            {
+                Ok(_) => refresh_nonce.update(|n| *n += 1),
+                Err(e) => show_triage_toast(false, e),
+            }
         });
     };
 
     let thread_archive = move |tid: String, currently_archived: bool| {
         spawn_local(async move {
-            let _ = api_post_json::<ArchiveEmailResponse, _>(
+            match api_post_json::<ArchiveEmailResponse, _>(
                 &format!("/threads/{tid}/archive"),
                 &json!({ "archived": !currently_archived }),
             )
-            .await;
-            refresh_nonce.update(|n| *n += 1);
+            .await
+            {
+                Ok(_) => refresh_nonce.update(|n| *n += 1),
+                Err(e) => show_triage_toast(false, e),
+            }
+        });
+    };
+
+    let scroll_active_row_into_view = move || {
+        spawn_local(async move {
+            TimeoutFuture::new(0).await;
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                if let Ok(Some(el)) = doc.query_selector(".inbox-list-scroll .email-item.active") {
+                    el.scroll_into_view_with_bool(false);
+                }
+            }
         });
     };
 
@@ -481,8 +523,12 @@ pub fn InboxPage() -> impl IntoView {
                     return;
                 }
                 if compose_launch.get_untracked().is_some() {
+                    // ComposeDrawer handles Escape itself so dirty drafts trigger confirmation.
+                    return;
+                }
+                if confirm_bulk_delete.get_untracked() {
                     if ev.key() == "Escape" {
-                        compose_launch.set(None);
+                        confirm_bulk_delete.set(false);
                     }
                     return;
                 }
@@ -589,6 +635,7 @@ pub fn InboxPage() -> impl IntoView {
                                     .map(|i| (i + 1).min(list.len() - 1))
                                     .unwrap_or(0);
                                 selected_email_id.set(Some(list[idx].id.clone()));
+                                scroll_active_row_into_view();
                             }
                         } else {
                             let raw = threads.get_untracked();
@@ -622,6 +669,7 @@ pub fn InboxPage() -> impl IntoView {
                                     list[idx].thread_id.clone(),
                                     list[idx].latest_email_id.clone(),
                                 );
+                                scroll_active_row_into_view();
                             }
                         }
                     }
@@ -658,6 +706,7 @@ pub fn InboxPage() -> impl IntoView {
                                     .map(|i| i.saturating_sub(1))
                                     .unwrap_or(0);
                                 selected_email_id.set(Some(list[idx].id.clone()));
+                                scroll_active_row_into_view();
                             }
                         } else {
                             let raw = threads.get_untracked();
@@ -691,6 +740,7 @@ pub fn InboxPage() -> impl IntoView {
                                     list[idx].thread_id.clone(),
                                     list[idx].latest_email_id.clone(),
                                 );
+                                scroll_active_row_into_view();
                             }
                         }
                     }
@@ -756,17 +806,24 @@ pub fn InboxPage() -> impl IntoView {
         syncing.set(true);
         let accts = accounts.get_untracked();
         spawn_local(async move {
+            let mut errs: Vec<String> = Vec::new();
             for a in accts {
                 if a.is_enabled {
-                    let _ = api_post_empty::<SyncAccountResponse>(&format!(
+                    if let Err(e) = api_post_empty::<SyncAccountResponse>(&format!(
                         "/accounts/{}/sync",
                         a.id
                     ))
-                    .await;
+                    .await
+                    {
+                        errs.push(format!("{}: {e}", a.display_name));
+                    }
                 }
             }
             if syncing.try_get_untracked().is_some() {
                 syncing.set(false);
+            }
+            if !errs.is_empty() {
+                show_triage_toast(false, errs.join(" · "));
             }
             refresh_nonce.update(|n| *n += 1);
         });
@@ -779,18 +836,25 @@ pub fn InboxPage() -> impl IntoView {
         }
         confirm_bulk_delete.set(false);
         spawn_local(async move {
-            let _ = api_patch_json::<BulkActionResponse, _>(
+            match api_patch_json::<BulkActionResponse, _>(
                 "/emails/bulk",
                 &BulkEmailActionRequest {
                     ids,
                     action: action.to_string(),
                 },
             )
-            .await;
-            if checked_ids.try_get_untracked().is_some() {
-                checked_ids.set(HashSet::new());
+            .await
+            {
+                Ok(_) => {
+                    if checked_ids.try_get_untracked().is_some() {
+                        checked_ids.set(HashSet::new());
+                    }
+                    refresh_nonce.update(|n| *n += 1);
+                }
+                Err(e) => {
+                    show_triage_toast(false, e);
+                }
             }
-            refresh_nonce.update(|n| *n += 1);
         });
     };
 
@@ -828,22 +892,40 @@ pub fn InboxPage() -> impl IntoView {
         let is_archived = em.is_archived;
         let is_sent = em.is_sent_by_me;
 
-        let is_sel = move || selected_email_id.get().as_deref() == Some(&eid_sel);
+        let is_sel = Signal::derive(move || selected_email_id.get().as_deref() == Some(&eid_sel));
         let is_chk = move || checked_ids.get().contains(&eid_chk);
+        let eid_key = eid.clone();
 
         view! {
             <div
+                tabindex="0"
+                role="option"
+                aria-selected=move || if is_sel.get() { "true" } else { "false" }
                 class=move || {
                     let mut cls = "email-item".to_string();
-                    if is_sel() { cls.push_str(" active"); }
+                    if is_sel.get() { cls.push_str(" active"); }
                     if !is_read { cls.push_str(" unread"); }
                     cls
                 }
                 on:click=move |_| selected_email_id.set(Some(eid.clone()))
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    if matches!(ev.key().as_str(), "Enter" | " ") {
+                        let is_child_ctrl = ev
+                            .target()
+                            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                            .map(|el| matches!(el.tag_name().to_ascii_uppercase().as_str(), "BUTTON" | "INPUT" | "A"))
+                            .unwrap_or(false);
+                        if !is_child_ctrl {
+                            ev.prevent_default();
+                            selected_email_id.set(Some(eid_key.clone()));
+                        }
+                    }
+                }
             >
                 <div class="flex items-start gap-2">
                     <input
                         type="checkbox"
+                        aria-label=move || i18n.t("inbox.selectRowLabel")
                         prop:checked=is_chk
                         on:click=move |ev| ev.stop_propagation()
                         on:change=move |_| {
@@ -875,6 +957,7 @@ pub fn InboxPage() -> impl IntoView {
                                                     type="button"
                                                     class="inbox-row-action-btn"
                                                     title=move || if is_read { i18n.t("inbox.markUnread") } else { i18n.t("inbox.markRead") }
+                                                    aria-label=move || if is_read { i18n.t("inbox.markUnread") } else { i18n.t("inbox.markRead") }
                                                     on:click=move |ev| {
                                                         ev.stop_propagation();
                                                         row_toggle_read(r_id.clone(), is_read);
@@ -886,6 +969,7 @@ pub fn InboxPage() -> impl IntoView {
                                                     type="button"
                                                     class="inbox-row-action-btn"
                                                     title=move || i18n.t("inbox.archive")
+                                                    aria-label=move || i18n.t("inbox.archive")
                                                     on:click=move |ev| {
                                                         ev.stop_propagation();
                                                         row_archive(a_id.clone(), is_archived);
@@ -897,6 +981,7 @@ pub fn InboxPage() -> impl IntoView {
                                                     type="button"
                                                     class="inbox-row-action-btn"
                                                     title=move || i18n.t("inbox.addToAgenda")
+                                                    aria-label=move || i18n.t("inbox.addToAgenda")
                                                     on:click=move |ev| {
                                                         ev.stop_propagation();
                                                         row_add_to_agenda(ag_eid.clone(), ag_aid.clone(), ag_subj.clone(), prio_agenda);
@@ -909,6 +994,7 @@ pub fn InboxPage() -> impl IntoView {
                                                         type="button"
                                                         class="inbox-row-action-btn"
                                                         title=move || i18n.t("inbox.vipPill")
+                                                        aria-label=move || i18n.t("inbox.vipPill")
                                                         on:click=move |ev| {
                                                             ev.stop_propagation();
                                                             row_mark_vip(v_addr.clone(), v_name.clone());
@@ -960,17 +1046,35 @@ pub fn InboxPage() -> impl IntoView {
         let has_unread = th.has_unread;
         let is_archived = th.is_archived;
 
-        let is_sel = move || selected_thread_id.get().as_deref() == Some(&tid_sel);
+        let is_sel = Signal::derive(move || selected_thread_id.get().as_deref() == Some(&tid_sel));
+        let tid_key = tid.clone();
+        let latest_eid_key = latest_eid_open.clone();
 
         view! {
             <div
+                tabindex="0"
+                role="option"
+                aria-selected=move || if is_sel.get() { "true" } else { "false" }
                 class=move || {
                     let mut cls = "email-item".to_string();
-                    if is_sel() { cls.push_str(" active"); }
+                    if is_sel.get() { cls.push_str(" active"); }
                     if has_unread { cls.push_str(" unread"); }
                     cls
                 }
                 on:click=move |_| open_thread(tid.clone(), latest_eid_open.clone())
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    if matches!(ev.key().as_str(), "Enter" | " ") {
+                        let is_child_ctrl = ev
+                            .target()
+                            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                            .map(|el| matches!(el.tag_name().to_ascii_uppercase().as_str(), "BUTTON" | "INPUT" | "A"))
+                            .unwrap_or(false);
+                        if !is_child_ctrl {
+                            ev.prevent_default();
+                            open_thread(tid_key.clone(), latest_eid_key.clone());
+                        }
+                    }
+                }
             >
                 <div class="flex items-center justify-between gap-2">
                     <span class="text-sm font-semibold truncate">
@@ -992,6 +1096,7 @@ pub fn InboxPage() -> impl IntoView {
                                             type="button"
                                             class="inbox-row-action-btn"
                                             title=move || if has_unread { i18n.t("inbox.markRead") } else { i18n.t("inbox.markUnread") }
+                                            aria-label=move || if has_unread { i18n.t("inbox.markRead") } else { i18n.t("inbox.markUnread") }
                                             on:click=move |ev| {
                                                 ev.stop_propagation();
                                                 thread_toggle_read(th_r_tid.clone(), !has_unread);
@@ -1003,6 +1108,7 @@ pub fn InboxPage() -> impl IntoView {
                                             type="button"
                                             class="inbox-row-action-btn"
                                             title=move || i18n.t("inbox.archive")
+                                            aria-label=move || i18n.t("inbox.archive")
                                             on:click=move |ev| {
                                                 ev.stop_propagation();
                                                 thread_archive(th_a_tid.clone(), is_archived);
@@ -1018,6 +1124,7 @@ pub fn InboxPage() -> impl IntoView {
                                                     type="button"
                                                     class="inbox-row-action-btn"
                                                     title=move || i18n.t("inbox.addToAgenda")
+                                                    aria-label=move || i18n.t("inbox.addToAgenda")
                                                     on:click=move |ev| {
                                                         ev.stop_propagation();
                                                         row_add_to_agenda(ag_id.clone(), ag_a.clone(), ag_s.clone(), prio_agenda);
@@ -1034,6 +1141,7 @@ pub fn InboxPage() -> impl IntoView {
                                                     type="button"
                                                     class="inbox-row-action-btn"
                                                     title=move || i18n.t("inbox.vipPill")
+                                                    aria-label=move || i18n.t("inbox.vipPill")
                                                     on:click=move |ev| {
                                                         ev.stop_propagation();
                                                         row_mark_vip(addr.clone(), nm.clone());
@@ -1176,7 +1284,6 @@ pub fn InboxPage() -> impl IntoView {
                             on:click=move |_| view_menu_open.update(|v| *v = !*v)
                         >
                             <Icon kind=IconKind::Sliders size=14 />
-                            {"⋯"}
                         </button>
 
                         <Show when=move || view_menu_open.get()>
@@ -1191,7 +1298,6 @@ pub fn InboxPage() -> impl IntoView {
                                             class=move || if view_mode.get() == ViewMode::Split { "pill-btn active" } else { "pill-btn" }
                                             on:click=move |_| view_mode.set(ViewMode::Split)
                                         >
-                                            <Icon kind=IconKind::Columns size=13 />
                                             {tr!(i18n, "inbox.view.split")}
                                         </button>
                                         <button
@@ -1200,7 +1306,6 @@ pub fn InboxPage() -> impl IntoView {
                                             class=move || if view_mode.get() == ViewMode::Page { "pill-btn active" } else { "pill-btn" }
                                             on:click=move |_| view_mode.set(ViewMode::Page)
                                         >
-                                            <Icon kind=IconKind::LayoutList size=13 />
                                             {tr!(i18n, "inbox.view.page")}
                                         </button>
                                     </div>
@@ -1271,7 +1376,6 @@ pub fn InboxPage() -> impl IntoView {
                                                 disabled=move || syncing.get()
                                                 on:click=sync_all_now
                                             >
-                                                <Icon kind=IconKind::RefreshCw size=12 />
                                                 {move || if syncing.get() { i18n.t("inbox.syncing") } else { i18n.t("inbox.syncNow") }}
                                             </button>
                                         </Show>
@@ -1308,7 +1412,6 @@ pub fn InboxPage() -> impl IntoView {
                                 }));
                             }
                         >
-                            <Icon kind=IconKind::PenSquare size=14 />
                             {tr!(i18n, "inbox.compose")}
                         </button>
                     </Show>
@@ -1317,7 +1420,10 @@ pub fn InboxPage() -> impl IntoView {
 
             <Show when=move || triage_banner.get().is_some()>
                 {move || triage_banner.get().map(|(ok, msg)| view! {
-                    <div class=if ok { "alert alert-success py-2 text-xs" } else { "alert alert-error py-2 text-xs" }>
+                    <div
+                        class=if ok { "alert alert-success py-2 text-xs" } else { "alert alert-error py-2 text-xs" }
+                        role=if ok { "status" } else { "alert" }
+                    >
                         {msg}
                     </div>
                 })}
@@ -1339,21 +1445,58 @@ pub fn InboxPage() -> impl IntoView {
                         <button type="button" class="btn btn-secondary text-xs" on:click=move |_| run_bulk("archive")>
                             {tr!(i18n, "inbox.archive")}
                         </button>
-                        <Show
-                            when=move || confirm_bulk_delete.get()
-                            fallback=move || view! {
-                                <button type="button" class="btn btn-outline-danger text-xs" on:click=move |_| confirm_bulk_delete.set(true)>
-                                    {tr!(i18n, "inbox.deleteSelected")}
-                                </button>
-                            }
-                        >
-                            <button type="button" class="btn btn-outline-danger text-xs" on:click=move |_| run_bulk("delete")>
-                                {tr!(i18n, "common.confirmDelete")}
-                            </button>
-                        </Show>
+                        <button type="button" class="btn btn-outline-danger text-xs" on:click=move |_| confirm_bulk_delete.set(true)>
+                            {tr!(i18n, "inbox.deleteSelected")}
+                        </button>
                         <button type="button" class="btn btn-ghost text-xs" on:click=move |_| checked_ids.set(HashSet::new())>
                             {tr!(i18n, "inbox.deselectAll")}
                         </button>
+                    </div>
+                </div>
+            </Show>
+
+            // Bulk Delete Confirmation Modal (SYN-016)
+            <Show when=move || confirm_bulk_delete.get()>
+                <div class="modal-backdrop-resp" on:click=move |_| confirm_bulk_delete.set(false)>
+                    <div
+                        class="modal-panel-resp glass-panel"
+                        role="dialog"
+                        aria-modal="true"
+                        style="width: 440px; max-width: 95vw; border-color: color-mix(in srgb, var(--error) 45%, var(--border-color));"
+                        on:click=move |ev| ev.stop_propagation()
+                    >
+                        <div class="modal-header-resp">
+                            <h3 class="m-0" style="color: var(--error);">{tr!(i18n, "inbox.deleteSelected")}</h3>
+                            <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                aria-label=move || i18n.t("common.close")
+                                on:click=move |_| confirm_bulk_delete.set(false)
+                            >
+                                <Icon kind=IconKind::X size=16 />
+                            </button>
+                        </div>
+                        <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                            <p class="text-sm text-secondary m-0">
+                                {move || i18n.tf("inbox.confirmBulkDelete", &[("count", &checked_ids.get().len().to_string())])}
+                            </p>
+                        </div>
+                        <div class="modal-footer-resp">
+                            <button
+                                type="button"
+                                class="btn btn-secondary btn-sm rounded-full"
+                                on:click=move |_| confirm_bulk_delete.set(false)
+                            >
+                                {tr!(i18n, "common.cancel")}
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-danger btn-sm rounded-full"
+                                on:click=move |_| run_bulk("delete")
+                            >
+                                {tr!(i18n, "common.delete")}
+                            </button>
+                        </div>
                     </div>
                 </div>
             </Show>
@@ -1382,18 +1525,41 @@ pub fn InboxPage() -> impl IntoView {
                             </div>
                         </Show>
 
-                        <div class="inbox-list-scroll">
+                        <div class="inbox-list-scroll" role="listbox" aria-label=move || i18n.t("nav.inbox")>
+                            <Show when=move || fetch_error.get().is_some()>
+                                {move || fetch_error.get().map(|err| view! {
+                                    <div class="p-4" role="alert">
+                                        <div class="alert alert-error flex-col gap-2">
+                                            <div class="font-semibold text-xs">{tr!(i18n, "inbox.loadErrorTitle")}</div>
+                                            <div class="text-xs">{err}</div>
+                                            <div>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-secondary btn-xs rounded-full"
+                                                    on:click=move |_| refresh_nonce.update(|n| *n += 1)
+                                                >
+                                                    {tr!(i18n, "common.retry")}
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                })}
+                            </Show>
                             {move || {
                                 if loading.get() && emails.get().is_empty() && threads.get().is_empty() {
                                     return view! { <div class="p-4 text-secondary">{tr!(i18n, "common.loading")}</div> }.into_any();
                                 }
 
+                                let has_fetch_error = fetch_error.get().is_some();
                                 let is_priority_tab = active_tab.get() == InboxTab::Priority;
 
                                 match list_mode.get() {
                                     ListMode::Flat => {
                                         let list = emails.get();
                                         if list.is_empty() {
+                                            if has_fetch_error {
+                                                return view! { <span /> }.into_any();
+                                            }
                                             return view! {
                                                 <div class="p-6 text-center text-secondary">
                                                     <div class="font-semibold mb-1">{tr!(i18n, "inbox.noEmails")}</div>
@@ -1442,7 +1608,6 @@ pub fn InboxPage() -> impl IntoView {
                                                                             kind=if muted_bundle_open.get() { IconKind::ChevronDown } else { IconKind::ChevronRight }
                                                                             size=14
                                                                         />
-                                                                        <Icon kind=IconKind::Folder size=14 style="color: var(--text-muted);" />
                                                                         {i18n.tf("inbox.marketingBundle", &[("count", &bundle_cnt.to_string())])}
                                                                     </span>
                                                                     <span class="badge badge-muted text-xs">{bundle_cnt}</span>
@@ -1464,6 +1629,9 @@ pub fn InboxPage() -> impl IntoView {
                                     ListMode::Threaded => {
                                         let list = threads.get();
                                         if list.is_empty() {
+                                            if has_fetch_error {
+                                                return view! { <span /> }.into_any();
+                                            }
                                             return view! {
                                                 <div class="p-6 text-center text-secondary">
                                                     <div class="font-semibold mb-1">{tr!(i18n, "inbox.noThreads")}</div>
@@ -1512,7 +1680,6 @@ pub fn InboxPage() -> impl IntoView {
                                                                             kind=if muted_bundle_open.get() { IconKind::ChevronDown } else { IconKind::ChevronRight }
                                                                             size=14
                                                                         />
-                                                                        <Icon kind=IconKind::Folder size=14 style="color: var(--text-muted);" />
                                                                         {i18n.tf("inbox.marketingBundle", &[("count", &bundle_cnt.to_string())])}
                                                                     </span>
                                                                     <span class="badge badge-muted text-xs">{bundle_cnt}</span>
@@ -1645,7 +1812,6 @@ pub fn InboxPage() -> impl IntoView {
                                         selected_thread_id.set(None);
                                     }
                                 >
-                                    <Icon kind=IconKind::ChevronLeft size=14 />
                                     {tr!(i18n, "common.back")}
                                 </button>
                             </div>
@@ -1663,11 +1829,22 @@ pub fn InboxPage() -> impl IntoView {
 
             // Keyboard Shortcuts Modal
             <Show when=move || shortcuts_open.get()>
-                <div class="modal-backdrop-resp">
-                    <div class="modal-panel-resp glass-panel" style="max-width: 440px; width: 92vw;">
+                <div class="modal-backdrop-resp" on:click=move |_| shortcuts_open.set(false)>
+                    <div
+                        class="modal-panel-resp glass-panel"
+                        role="dialog"
+                        aria-modal="true"
+                        style="max-width: 440px; width: 92vw;"
+                        on:click=move |ev| ev.stop_propagation()
+                    >
                         <div class="modal-header-resp">
                             <h3 class="m-0">{tr!(i18n, "inbox.shortcutsTitle")}</h3>
-                            <button type="button" class="btn btn-ghost" on:click=move |_| shortcuts_open.set(false)>
+                            <button
+                                type="button"
+                                class="btn btn-ghost"
+                                aria-label=move || i18n.t("common.close")
+                                on:click=move |_| shortcuts_open.set(false)
+                            >
                                 <Icon kind=IconKind::X size=18 />
                             </button>
                         </div>

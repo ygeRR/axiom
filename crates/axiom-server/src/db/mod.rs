@@ -3,8 +3,11 @@ use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
+
+const DEFAULT_MAX_POOL_CONNECTIONS: usize = 16;
 
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -68,11 +71,51 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "010_project_discovery_state",
         sql: include_str!("../../migrations/010_project_discovery_state.sql"),
     },
+    Migration {
+        version: 11,
+        name: "011_user_cas_overlays",
+        sql: include_str!("../../migrations/011_user_cas_overlays.sql"),
+    },
 ];
 
+struct PooledConnGuard {
+    conn: Option<Connection>,
+    idle: Arc<StdMutex<Vec<Connection>>>,
+    max_idle: usize,
+}
+
+impl PooledConnGuard {
+    fn as_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("pooled SQLite connection missing")
+    }
+}
+
+impl Drop for PooledConnGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            // Never return a connection with an open transaction back to the pool.
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            if conn.is_autocommit() {
+                if let Ok(mut idle) = self.idle.lock() {
+                    if idle.len() < self.max_idle {
+                        idle.push(conn);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bounded persistent SQLite connection pool (SYN-004).
+/// Configures WAL mode once at startup and reuses open connections with warm page/statement caches.
 #[derive(Clone, Debug)]
 pub struct DbPool {
     db_path: Arc<PathBuf>,
+    idle: Arc<StdMutex<Vec<Connection>>>,
+    permits: Arc<Semaphore>,
+    max_idle: usize,
 }
 
 impl DbPool {
@@ -87,7 +130,17 @@ impl DbPool {
         }
         let pool = Self {
             db_path: Arc::new(path),
+            idle: Arc::new(StdMutex::new(Vec::with_capacity(DEFAULT_MAX_POOL_CONNECTIONS))),
+            permits: Arc::new(Semaphore::new(DEFAULT_MAX_POOL_CONNECTIONS)),
+            max_idle: DEFAULT_MAX_POOL_CONNECTIONS,
         };
+        // Configure persistent WAL mode once during initialization before running migrations.
+        {
+            let bootstrap = Self::open_configured(pool.db_path.as_ref(), true)?;
+            if let Ok(mut idle) = pool.idle.lock() {
+                idle.push(bootstrap);
+            }
+        }
         pool.run_migrations()?;
         Ok(pool)
     }
@@ -96,23 +149,50 @@ impl DbPool {
         self.db_path.as_ref()
     }
 
-    pub fn connect(&self) -> anyhow::Result<Connection> {
-        let conn = Connection::open(self.db_path.as_ref()).with_context(|| {
-            format!("Failed to open SQLite database at {}", self.db_path.display())
+    fn open_configured(path: &Path, set_wal_mode: bool) -> anyhow::Result<Connection> {
+        let conn = Connection::open(path).with_context(|| {
+            format!("Failed to open SQLite database at {}", path.display())
         })?;
         conn.busy_timeout(Duration::from_millis(10_000))
             .context("Failed to set SQLite busy_timeout")?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .context("Failed to enable SQLite WAL journal_mode")?;
+        if set_wal_mode {
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .context("Failed to enable SQLite WAL journal_mode")?;
+        }
         conn.pragma_update(None, "foreign_keys", "ON")
             .context("Failed to enable SQLite foreign_keys")?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .context("Failed to set SQLite synchronous = NORMAL")?;
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        let _ = conn.pragma_update(None, "cache_size", -16_000i64);
         Ok(conn)
     }
 
+    /// Opens a standalone configured SQLite connection (used by CLI maintenance & direct utilities).
+    pub fn connect(&self) -> anyhow::Result<Connection> {
+        Self::open_configured(self.db_path.as_ref(), false)
+    }
+
+    fn checkout(&self) -> anyhow::Result<PooledConnGuard> {
+        let existing = self
+            .idle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop();
+        let conn = match existing {
+            Some(c) => c,
+            None => Self::open_configured(self.db_path.as_ref(), false)?,
+        };
+        Ok(PooledConnGuard {
+            conn: Some(conn),
+            idle: Arc::clone(&self.idle),
+            max_idle: self.max_idle,
+        })
+    }
+
     pub fn run_migrations(&self) -> anyhow::Result<()> {
-        let mut conn = self.connect()?;
+        let mut conn_guard = self.checkout()?;
+        let conn = conn_guard.as_mut();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
@@ -181,20 +261,6 @@ impl DbPool {
         mig_res?;
         restore_fk?;
 
-        // Ensure per-user CAS editorial overlay table exists even on pre-existing DBs.
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS user_cas_overlays (
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                sha256 TEXT NOT NULL REFERENCES cas_blobs(sha256) ON DELETE CASCADE,
-                edited_text TEXT,
-                anomaly_dismissed INTEGER NOT NULL DEFAULT 0,
-                rotated_pages_json TEXT,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (user_id, sha256)
-            );",
-        )
-        .context("Failed to ensure user_cas_overlays table")?;
-
         Ok(())
     }
 
@@ -203,12 +269,75 @@ impl DbPool {
         F: FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .context("SQLite connection pool closed")?;
         let pool = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut conn = pool.connect()?;
-            f(&mut conn)
+            let _permit = permit;
+            let mut conn_guard = pool.checkout()?;
+            f(conn_guard.as_mut())
         })
         .await
         .context("SQLite blocking task panicked")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pool_reuses_connections_and_rolls_back_aborted_transactions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("pool_test.db");
+        let pool = DbPool::new(&db_path).expect("DbPool::new");
+
+        // Verify migration 011 created `user_cas_overlays`
+        let has_overlays: bool = pool
+            .call(|conn| {
+                let exists: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='user_cas_overlays'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(exists == 1)
+            })
+            .await
+            .expect("query sqlite_master");
+        assert!(has_overlays);
+
+        // Start an uncommitted transaction and return Err; PooledConnGuard must roll it back
+        // so the returned connection can be reused cleanly on the next call.
+        let err_res: anyhow::Result<()> = pool
+            .call(|conn| {
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                conn.execute(
+                    "INSERT INTO users (id, username, display_name, role, password_hash, created_at, updated_at)
+                     VALUES ('pool_rollback_u', 'pool_rollback_u', 'Rollback Test', 'member', 'hash', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    [],
+                )?;
+                anyhow::bail!("simulated failure mid-transaction")
+            })
+            .await;
+        assert!(err_res.is_err());
+
+        // Subsequent call must succeed in autocommit mode and not see the rolled-back row.
+        let (is_autocommit, row_count): (bool, i64) = pool
+            .call(|conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM users WHERE id = 'pool_rollback_u'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((conn.is_autocommit(), count))
+            })
+            .await
+            .expect("subsequent call after rollback");
+        assert!(is_autocommit);
+        assert_eq!(row_count, 0);
     }
 }

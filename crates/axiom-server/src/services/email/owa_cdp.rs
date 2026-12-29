@@ -28,12 +28,54 @@ pub struct OwaSession {
     pub cdp_port: Option<u16>,
     pub cdp_ws_url: Option<String>,
     pub is_headless: bool,
-    pub login_in_progress: bool,
+    pub login_in_progress: Arc<std::sync::atomic::AtomicBool>,
     pub captured_headers: HashMap<String, String>,
     pub captured_cookies: String,
     pub owa_origin: Option<String>,
     pub last_title: Option<String>,
     pub authenticated_at: Option<Instant>,
+}
+
+/// RAII cancellation guard ensuring dropped/timed-out interactive login futures never leave
+/// `login_in_progress` stuck `true` or leak a lingering visible browser subprocess (SYN-028).
+struct OwaLoginCancelGuard {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    session: Arc<Mutex<OwaSession>>,
+    disarmed: bool,
+}
+
+impl OwaLoginCancelGuard {
+    fn arm(flag: Arc<std::sync::atomic::AtomicBool>, session: Arc<Mutex<OwaSession>>) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self {
+            flag,
+            session,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        if !self.disarmed {
+            self.disarmed = true;
+            self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for OwaLoginCancelGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.disarmed = true;
+            self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            let sess = Arc::clone(&self.session);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let mut guard = sess.lock().await;
+                    guard.terminate_browser().await;
+                });
+            }
+        }
+    }
 }
 
 impl OwaSession {
@@ -1807,10 +1849,23 @@ impl OwaCdpConnector {
             }
         }
 
-        // If user asked for a VISIBLE browser window (!want_headless) while a headless instance is running,
-        // shut down the headless instance first so the visible login window can open on the profile.
-        if !want_headless && session.is_headless && (session.child.is_some() || session.cdp_port.is_some()) {
+        // Shut down any existing browser when switching between headless and visible modes
+        // (both headless->visible for interactive login and visible->headless after a cancelled login).
+        if session.is_headless != want_headless
+            && (session.child.is_some() || session.cdp_port.is_some())
+        {
             session.terminate_browser().await;
+        }
+
+        #[cfg(target_os = "linux")]
+        if !want_headless
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        {
+            return Err(AppError::BadRequest(
+                "No graphical display (DISPLAY/WAYLAND_DISPLAY) detected on this Linux host for interactive OWA browser login. Sign in on a desktop session or provide a remote CDP URL."
+                    .to_string(),
+            ));
         }
 
         // Verify live local CDP port before reusing cached session
@@ -1973,14 +2028,15 @@ impl OwaCdpConnector {
 
         let (capture, should_close_window) = {
             let mut session = session_arc.lock().await;
-            session.login_in_progress = true;
+            let mut login_guard =
+                OwaLoginCancelGuard::arm(Arc::clone(&session.login_in_progress), Arc::clone(&session_arc));
             let ep_res = self
                 .ensure_cdp_endpoint_locked(&mut session, &profile_key, Some(req), false)
                 .await;
             let endpoint = match ep_res {
                 Ok(ep) => ep,
                 Err(e) => {
-                    session.login_in_progress = false;
+                    login_guard.disarm();
                     return Err(e);
                 }
             };
@@ -2003,7 +2059,7 @@ impl OwaCdpConnector {
             )
             .await;
 
-            session.login_in_progress = false;
+            login_guard.disarm();
             let cap = match cap_res {
                 Ok(c) => c,
                 Err(e) => {
@@ -2520,7 +2576,10 @@ impl EmailConnector for OwaCdpConnector {
 
         let capture_res = {
             let mut session = session_arc.lock().await;
-            if session.login_in_progress {
+            if session
+                .login_in_progress
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return Err(AppError::BadRequest(
                     "Interactive OWA browser login is currently in progress".to_string(),
                 ));

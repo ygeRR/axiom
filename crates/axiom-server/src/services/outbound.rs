@@ -182,10 +182,15 @@ impl OutboundService {
         let orig = self
             .db
             .call(move |conn| {
+                let Some(target_eid) =
+                    crate::services::email::resolve_non_draft_parent_email_id(conn, &uid, &eid)?
+                else {
+                    return Ok(None);
+                };
                 conn.query_row(
-                    "SELECT account_id, from_address, from_name, to_json, cc_json, subject, reply_to
+                    "SELECT id, account_id, from_address, from_name, to_json, cc_json, subject, reply_to
                      FROM emails WHERE id = ?1 AND user_id = ?2 AND is_trashed = 0",
-                    params![eid, uid],
+                    params![target_eid, uid],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -194,7 +199,8 @@ impl OutboundService {
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
                             r.get::<_, String>(5)?,
-                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, Option<String>>(7)?,
                         ))
                     },
                 )
@@ -203,7 +209,7 @@ impl OutboundService {
             })
             .await?;
 
-        let Some((account_id, from_addr, from_name, to_json, cc_json, orig_subj, reply_to)) = orig
+        let Some((resolved_email_id, account_id, from_addr, from_name, to_json, cc_json, orig_subj, reply_to)) = orig
         else {
             return Err(AppError::NotFound("Original email not found".to_string()));
         };
@@ -260,7 +266,7 @@ impl OutboundService {
             user_id,
             &account_id,
             mode,
-            Some(email_id),
+            Some(&resolved_email_id),
             &to_list,
             &cc_list,
             &[],
@@ -578,32 +584,38 @@ impl OutboundService {
         let orig = self
             .db
             .call(move |conn| {
+                let Some(target_eid) =
+                    crate::services::email::resolve_non_draft_parent_email_id(conn, &uid, &eid)?
+                else {
+                    return Ok(None);
+                };
                 conn.query_row(
-                    "SELECT e.account_id, e.provider_message_id, e.internet_message_id, e.references_json,
+                    "SELECT e.id, e.account_id, e.provider_message_id, e.internet_message_id, e.references_json,
                             e.from_address, e.from_name, e.to_json, e.cc_json, e.reply_to, e.subject,
                             e.draft_reply, e.received_at, e.body_plain, e.body_html_sanitized,
                             t.provider_thread_id
                      FROM emails e
                      LEFT JOIN email_threads t ON t.id = e.thread_id
                      WHERE e.id = ?1 AND e.user_id = ?2 AND e.is_trashed = 0",
-                    params![eid, uid],
+                    params![target_eid, uid],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
                             r.get::<_, String>(4)?,
                             r.get::<_, String>(5)?,
                             r.get::<_, String>(6)?,
                             r.get::<_, String>(7)?,
-                            r.get::<_, Option<String>>(8)?,
-                            r.get::<_, String>(9)?,
-                            r.get::<_, Option<String>>(10)?,
-                            r.get::<_, String>(11)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, String>(10)?,
+                            r.get::<_, Option<String>>(11)?,
                             r.get::<_, String>(12)?,
-                            r.get::<_, Option<String>>(13)?,
+                            r.get::<_, String>(13)?,
                             r.get::<_, Option<String>>(14)?,
+                            r.get::<_, Option<String>>(15)?,
                         ))
                     },
                 )
@@ -613,6 +625,7 @@ impl OutboundService {
             .await?;
 
         let Some((
+            resolved_email_id,
             account_id,
             provider_msg_id,
             internet_msg_id,
@@ -729,22 +742,24 @@ impl OutboundService {
         if persist_email_draft_column {
             // Always persist the unquoted editable draft_reply locally in SQLite so it remains
             // cleanly editable in Axiom without accumulating duplicate nested quotes on re-save.
-            let eid_save = email_id.to_string();
+            let eid_save = resolved_email_id.clone();
             let uid_save = user_id.to_string();
             let draft_save = body_md.clone();
             let _ = self
                 .db
                 .call(move |conn| {
-                    conn.execute(
-                        "UPDATE emails SET draft_reply = ?1 WHERE id = ?2 AND user_id = ?3 AND is_trashed = 0",
-                        params![draft_save, eid_save, uid_save],
+                    crate::services::email::sync_draft_reply_across_thread(
+                        conn,
+                        &uid_save,
+                        &eid_save,
+                        Some(&draft_save),
                     )?;
                     Ok(())
                 })
                 .await;
 
             self.ws
-                .emit_to_user(user_id, "email:updated", json!({ "emailId": email_id }));
+                .emit_to_user(user_id, "email:updated", json!({ "emailId": resolved_email_id }));
         }
 
         let res = connector.save_draft(&payload).await?;
@@ -1090,13 +1105,17 @@ impl OutboundService {
                 ptid,
             ))) = fetched
             {
-                in_reply_to_provider_id = Some(pid);
-                in_reply_to_msg_id = mid.clone();
-                provider_thread_id = ptid;
-                references = serde_json::from_str(&refs_str).unwrap_or_default();
-                if let Some(m) = mid {
-                    if !references.contains(&m) {
-                        references.push(m);
+                // Only emit In-Reply-To / References / provider_thread_id for Reply / ReplyAll —
+                // never for Forward, so forwarded mail starts an independent thread (SYN-023).
+                if matches!(mode, ComposeMode::Reply | ComposeMode::ReplyAll) {
+                    in_reply_to_provider_id = Some(pid);
+                    in_reply_to_msg_id = mid.clone();
+                    provider_thread_id = ptid;
+                    references = serde_json::from_str(&refs_str).unwrap_or_default();
+                    if let Some(m) = mid {
+                        if !references.contains(&m) {
+                            references.push(m);
+                        }
                     }
                 }
                 orig_quote_ctx = Some((

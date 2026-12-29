@@ -7,7 +7,7 @@ use crate::services::storage::{ensure_cas_blob_row, sanitize_zip_entry_name, Loc
 use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -164,9 +164,21 @@ async fn verify_user_owns_active_blob(
     verify_user_owns_blob_filtered(state, user_id, sha256, true).await
 }
 
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    raw.split(',').any(|part| {
+        let trimmed = part.trim();
+        let unweakened = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+        trimmed == "*" || unweakened == etag
+    })
+}
+
 async fn download_signed_blob(
     auth: SignedMediaAuth,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<DownloadQuery>,
 ) -> Result<Response, AppError> {
     let sha = auth.sha256.clone();
@@ -187,9 +199,27 @@ async fn download_signed_blob(
         return Err(AppError::NotFound("Blob not found".to_string()));
     };
 
-    let bytes = state
+    let etag = format!("\"{}\"", auth.sha256);
+    if if_none_match_matches(&headers, &etag) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(etag_val) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(header::ETAG, etag_val);
+        }
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=300"),
+        );
+        resp.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        return Ok(resp);
+    }
+
+    let (stream, byte_len) = state
         .storage
-        .get_bytes(&storage_key)
+        .open_stream(&storage_key)
         .await
         .map_err(|_| AppError::NotFound("Blob file missing from storage".to_string()))?;
 
@@ -208,13 +238,19 @@ async fn download_signed_blob(
         .or(q.amp_filename.as_deref())
         .unwrap_or(&fallback_name);
 
-    let mut resp = Response::new(Body::from(bytes));
+    let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&mime_type)
             .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
+    if let Ok(len_val) = HeaderValue::from_str(&byte_len.to_string()) {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, len_val);
+    }
+    if let Ok(etag_val) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(header::ETAG, etag_val);
+    }
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

@@ -42,7 +42,6 @@ pub fn ThinkAccordion(
                 class="chat-think-toggle"
                 on:click=move |_| open.update(|v| *v = !*v)
             >
-                <Icon kind=IconKind::Brain size=14 />
                 <span>{tr!(i18n, "chat.thoughtProcess")}</span>
                 {move || if open.get() {
                     view! { <Icon kind=IconKind::ChevronUp size=14 /> }.into_any()
@@ -84,7 +83,6 @@ pub fn ToolCallBubble(tc: ChatToolCallDto) -> impl IntoView {
                 class="chat-tool-header"
                 on:click=move |_| expanded.update(|v| *v = !*v)
             >
-                <Icon kind=IconKind::Wrench size=13 />
                 <span class="chat-tool-name">{name}</span>
                 {if is_running {
                     view! { <span class="badge badge-warning text-xs">{"…"}</span> }.into_any()
@@ -357,7 +355,7 @@ fn CodeFenceBlock(lang: String, code: String) -> impl IntoView {
                 <span class="text-xs text-muted">{lang_label}</span>
                 <button type="button" class="btn btn-ghost btn-xs" on:click=on_copy>
                     {move || if copied.get() {
-                        view! { <><Icon kind=IconKind::Check size=12 /> {tr!(i18n, "common.copied")}</> }.into_any()
+                        view! { <span>{tr!(i18n, "common.copied")}</span> }.into_any()
                     } else {
                         view! { <Icon kind=IconKind::Copy size=12 /> }.into_any()
                     }}

@@ -46,6 +46,7 @@ fn test_migrations_001_to_005_idempotency_and_pragmas() {
             (8, "008_calendar_events".to_string()),
             (9, "009_projects_and_skills".to_string()),
             (10, "010_project_discovery_state".to_string()),
+            (11, "011_user_cas_overlays".to_string()),
         ]
     );
 
@@ -67,7 +68,7 @@ fn test_migrations_001_to_005_idempotency_and_pragmas() {
     let mig_count: i64 = conn2
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(mig_count, 10);
+    assert_eq!(mig_count, 11);
 
     let username: String = conn2
         .query_row("SELECT username FROM users WHERE id = 'u1'", [], |r| r.get(0))

@@ -296,6 +296,11 @@ pub fn ProjectSkillsTab(
             .collect::<Vec<_>>()
     });
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || modal_open.get()),
+        Callback::new(move |_| modal_open.set(false)),
+    );
+
     view! {
         <div class="flex-col gap-3">
             <div class="flex items-center justify-between gap-2 flex-wrap">
@@ -306,7 +311,6 @@ pub fn ProjectSkillsTab(
                         class="btn btn-primary btn-xs rounded-full"
                         on:click=move |_| open_new_skill()
                     >
-                        <Icon kind=IconKind::Plus size=12 />
                         {tr!(i18n, "projects.newSkillBtn")}
                     </button>
                 </Show>
@@ -399,7 +403,6 @@ pub fn ProjectSkillsTab(
                                                                 disabled=move || busy.get()
                                                                 on:click=move |_| review_skill(sid_approve.get_value(), ReviewSkillAction::Activate)
                                                             >
-                                                                <Icon kind=IconKind::Check size=11 />
                                                                 {tr!(i18n, "projects.skillApproveActivateBtn")}
                                                             </button>
                                                             <button
@@ -443,7 +446,7 @@ pub fn ProjectSkillsTab(
                                                     class="btn btn-secondary btn-xs rounded-full"
                                                     on:click=move |_| sk_edit.with_value(|s| open_edit_skill(s))
                                                 >
-                                                    <Icon kind=IconKind::Edit size=11 />
+                                                    {tr!(i18n, "common.edit")}
                                                 </button>
                                                 <Show
                                                     when=move || confirm_delete_skill.get().as_deref() == Some(sid_del_chk.get_value().as_str())
@@ -507,6 +510,8 @@ pub fn ProjectSkillsTab(
                 <div class="modal-backdrop-resp" on:click=move |_| modal_open.set(false)>
                     <div
                         class="modal-panel-resp glass-panel"
+                        role="dialog"
+                        aria-modal="true"
                         style="width: 600px; max-width: 95vw;"
                         on:click=move |ev| ev.stop_propagation()
                     >
@@ -519,7 +524,7 @@ pub fn ProjectSkillsTab(
                                     i18n.t("projects.newSkillTitle")
                                 }}
                             </h3>
-                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| modal_open.set(false)>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| modal_open.set(false)>
                                 <Icon kind=IconKind::X size=16 />
                             </button>
                         </div>
@@ -662,7 +667,6 @@ pub fn ProjectSkillsTab(
                                             || sk_instructions.get().trim().is_empty()
                                     }
                                 >
-                                    <Icon kind=IconKind::Save size=13 />
                                     {move || if busy.get() {
                                         i18n.t("common.saving")
                                     } else {
@@ -815,7 +819,6 @@ pub fn Milestone2ProposalCard(
                                 class="btn btn-primary btn-xs rounded-full"
                                 on:click=move |_| on_review_draft.run(prop_for_modal.get_value())
                             >
-                                <Icon kind=IconKind::Edit size=11 />
                                 {tr!(i18n, "projects.reviewDraftBtn")}
                             </button>
                         }.into_any(),
@@ -831,7 +834,6 @@ pub fn Milestone2ProposalCard(
                                         i18n.t("projects.proposalSkillUpdatedToast"),
                                     )
                                 >
-                                    <Icon kind=IconKind::Check size=11 />
                                     {tr!(i18n, "projects.applySkillUpdateBtn")}
                                 </button>
                             </Show>
@@ -871,7 +873,6 @@ pub fn Milestone2ProposalCard(
                             attr:class="btn btn-ghost btn-xs rounded-full"
                             attr:style="padding: 1px 6px;"
                         >
-                            <Icon kind=IconKind::ExternalLink size=10 />
                             {tr!(i18n, "projects.openInInbox")}
                         </A>
                     })}
@@ -1201,11 +1202,18 @@ pub fn ProposalDraftReviewModal(
         wrap_draft_preview_srcdoc(&html, &i18n.t("compose.outlookPreviewEmpty"))
     });
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || proposal.get().is_some()),
+        Callback::new(move |_| proposal.set(None)),
+    );
+
     view! {
         <Show when=move || proposal.get().is_some()>
             <div class="modal-backdrop-resp" on:click=move |_| proposal.set(None)>
                 <div
                     class="modal-panel-resp glass-panel"
+                    role="dialog"
+                    aria-modal="true"
                     style="width: 980px; max-width: 96vw; max-height: 92vh; display: flex; flex-direction: column;"
                     on:click=move |ev| ev.stop_propagation()
                 >
@@ -1217,7 +1225,7 @@ pub fn ProposalDraftReviewModal(
                                 <span class="badge badge-warning">{format_confidence_pct(p.confidence)}</span>
                             })}
                         </div>
-                        <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| proposal.set(None)>
+                        <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| proposal.set(None)>
                             <Icon kind=IconKind::X size=16 />
                         </button>
                     </div>
@@ -1289,7 +1297,6 @@ pub fn ProposalDraftReviewModal(
                                                         href=format!("/inbox?email={eid}")
                                                         attr:class="btn btn-ghost btn-xs rounded-full"
                                                     >
-                                                        <Icon kind=IconKind::ExternalLink size=11 />
                                                         {tr!(i18n, "projects.openInInbox")}
                                                     </A>
                                                 })}
@@ -1373,7 +1380,6 @@ pub fn ProposalDraftReviewModal(
                                         class=move || if view_mode.get() == DraftViewMode::Edit { "pill-btn active" } else { "pill-btn" }
                                         on:click=move |_| view_mode.set(DraftViewMode::Edit)
                                     >
-                                        <Icon kind=IconKind::Edit size=11 />
                                         {tr!(i18n, "projects.draftViewEdit")}
                                     </button>
                                     <button
@@ -1381,7 +1387,6 @@ pub fn ProposalDraftReviewModal(
                                         class=move || if view_mode.get() == DraftViewMode::Split { "pill-btn active" } else { "pill-btn" }
                                         on:click=move |_| view_mode.set(DraftViewMode::Split)
                                     >
-                                        <Icon kind=IconKind::Columns size=11 />
                                         {tr!(i18n, "projects.draftViewSplit")}
                                     </button>
                                     <button
@@ -1389,7 +1394,6 @@ pub fn ProposalDraftReviewModal(
                                         class=move || if view_mode.get() == DraftViewMode::Preview { "pill-btn active" } else { "pill-btn" }
                                         on:click=move |_| view_mode.set(DraftViewMode::Preview)
                                     >
-                                        <Icon kind=IconKind::Eye size=11 />
                                         {tr!(i18n, "projects.draftViewPreview")}
                                     </button>
                                 </div>
@@ -1482,7 +1486,6 @@ pub fn ProposalDraftReviewModal(
                                     disabled=move || busy.get()
                                     on:click=move |_| execute_draft(ExecuteProposalMode::Dismiss)
                                 >
-                                    <Icon kind=IconKind::X size=13 />
                                     {tr!(i18n, "common.dismiss")}
                                 </button>
                             </Show>
@@ -1503,7 +1506,6 @@ pub fn ProposalDraftReviewModal(
                                     disabled=move || busy.get()
                                     on:click=move |_| execute_draft(ExecuteProposalMode::SaveDraft)
                                 >
-                                    <Icon kind=IconKind::Save size=14 />
                                     {tr!(i18n, "projects.saveToOutlookDraftsBtn")}
                                 </button>
                                 <button
@@ -1512,7 +1514,6 @@ pub fn ProposalDraftReviewModal(
                                     disabled=move || busy.get()
                                     on:click=move |_| execute_draft(ExecuteProposalMode::Send)
                                 >
-                                    <Icon kind=IconKind::Send size=14 />
                                     {tr!(i18n, "projects.sendWithUndoBtn")}
                                 </button>
                             </Show>

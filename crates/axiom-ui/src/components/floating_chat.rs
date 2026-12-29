@@ -74,7 +74,6 @@ pub fn FloatingChatWidget() -> impl IntoView {
                             on:click=move |_| is_open.set(true)
                             title=move || i18n.t("chat.floatingTitle")
                         >
-                            <Icon kind=IconKind::Bot size=20 />
                             <span>{tr!(i18n, "chat.title")}</span>
                         </button>
                     }
@@ -207,7 +206,6 @@ pub fn FloatingChatWidget() -> impl IntoView {
                                                                 class="chat-chip-btn"
                                                                 on:click=move |_| chat.send_message(i18n.t(k))
                                                             >
-                                                                <Icon kind=IconKind::Sparkles size=12 />
                                                                 <span>{tr!(i18n, k)}</span>
                                                             </button>
                                                         }

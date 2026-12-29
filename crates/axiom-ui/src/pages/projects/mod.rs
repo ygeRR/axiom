@@ -251,7 +251,6 @@ pub(crate) fn InlineEmailPreviewBody(
                                 class="btn btn-secondary btn-xs rounded-full"
                                 on:click=move |_| cb.run(eid_c.clone())
                             >
-                                <Icon kind=IconKind::Eye size=12 />
                                 {tr!(i18n, "actions.viewEmail")}
                             </button>
                         }
@@ -260,7 +259,6 @@ pub(crate) fn InlineEmailPreviewBody(
                         href=format!("/inbox?email={email_id_for_link}")
                         attr:class="btn btn-ghost btn-xs rounded-full"
                     >
-                        <Icon kind=IconKind::ExternalLink size=12 />
                         {tr!(i18n, "projects.openInInbox")}
                     </A>
                 </div>
@@ -352,7 +350,6 @@ pub(crate) fn InlineEmailPreviewBody(
                                                 });
                                             }
                                         >
-                                            <Icon kind=IconKind::Download size=12 style="color: var(--accent-primary); flex-shrink: 0;" />
                                             <span class="text-xs font-medium truncate">{att_name}</span>
                                             <span class="text-xs text-muted flex-shrink-0">
                                                 {format!("({kb} KB)")}
@@ -372,7 +369,6 @@ pub(crate) fn InlineEmailPreviewBody(
                                                     }
                                                 }
                                             >
-                                                <Icon kind=IconKind::FileText size=11 />
                                                 {tr!(i18n, "emailDetail.attachmentInsights")}
                                             </button>
                                         })}
@@ -862,6 +858,14 @@ pub fn ProjectsPage() -> impl IntoView {
     });
     let review_count = Signal::derive(move || review_queue.get().total_count.max(0));
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || discover_modal_open.get() || new_modal_open.get()),
+        Callback::new(move |_| {
+            discover_modal_open.set(false);
+            new_modal_open.set(false);
+        }),
+    );
+
     view! {
         <div class="animate-fade-in flex-col gap-4" style="width: 100%; padding-bottom: 2rem;">
             // Top Header & Toolbar
@@ -927,11 +931,6 @@ pub fn ProjectsPage() -> impl IntoView {
                                 discover_modal_open.set(true);
                             }
                         >
-                            <Icon
-                                kind=IconKind::Sparkles
-                                size=14
-                                style="color: var(--accent-primary);"
-                            />
                             {move || if discovery_status.get().running {
                                 i18n.t("projects.discoveringBtn")
                             } else {
@@ -944,7 +943,6 @@ pub fn ProjectsPage() -> impl IntoView {
                             class="btn btn-primary btn-sm rounded-full"
                             on:click=move |_| new_modal_open.set(true)
                         >
-                            <Icon kind=IconKind::Plus size=14 />
                             {tr!(i18n, "projects.newProjectBtn")}
                         </button>
                     </Show>
@@ -1035,7 +1033,6 @@ pub fn ProjectsPage() -> impl IntoView {
                                 class="btn btn-primary btn-sm rounded-full"
                                 on:click=toggle_auto_learn
                             >
-                                <Icon kind=IconKind::Brain size=14 />
                                 {tr!(i18n, "projects.enableAutoLearnBtn")}
                             </button>
                             <button
@@ -1046,7 +1043,6 @@ pub fn ProjectsPage() -> impl IntoView {
                                     discover_modal_open.set(true);
                                 }
                             >
-                                <Icon kind=IconKind::Sparkles size=14 />
                                 {tr!(i18n, "projects.discoverBtn")}
                             </button>
                         </div>
@@ -1062,7 +1058,6 @@ pub fn ProjectsPage() -> impl IntoView {
                         class=move || if active_tab.get() == ProjectsTab::Active { "pill-btn active" } else { "pill-btn" }
                         on:click=move |_| active_tab.set(ProjectsTab::Active)
                     >
-                        <Icon kind=IconKind::Folder size=13 />
                         {tr!(i18n, "projects.tabActive")}
                         <span class="badge badge-muted">{move || active_count.get()}</span>
                     </button>
@@ -1071,7 +1066,6 @@ pub fn ProjectsPage() -> impl IntoView {
                         class=move || if active_tab.get() == ProjectsTab::Review { "pill-btn active" } else { "pill-btn" }
                         on:click=move |_| active_tab.set(ProjectsTab::Review)
                     >
-                        <Icon kind=IconKind::ShieldAlert size=13 />
                         {tr!(i18n, "projects.tabNeedsReview")}
                         <span class=move || {
                             if review_count.get() > 0 {
@@ -1088,7 +1082,6 @@ pub fn ProjectsPage() -> impl IntoView {
                         class=move || if active_tab.get() == ProjectsTab::Archived { "pill-btn active" } else { "pill-btn" }
                         on:click=move |_| active_tab.set(ProjectsTab::Archived)
                     >
-                        <Icon kind=IconKind::Archive size=13 />
                         {tr!(i18n, "projects.tabArchived")}
                         <span class="badge badge-muted">{move || archived_count.get()}</span>
                     </button>
@@ -1285,6 +1278,8 @@ pub fn ProjectsPage() -> impl IntoView {
                 <div class="modal-backdrop-resp" on:click=move |_| discover_modal_open.set(false)>
                     <div
                         class="modal-panel-resp glass-panel"
+                        role="dialog"
+                        aria-modal="true"
                         style="width: 580px; max-width: 95vw;"
                         on:click=move |ev| ev.stop_propagation()
                     >
@@ -1293,7 +1288,7 @@ pub fn ProjectsPage() -> impl IntoView {
                                 <Icon kind=IconKind::Sparkles size=17 style="color: var(--accent-primary);" />
                                 {tr!(i18n, "projects.discoverModalTitle")}
                             </h3>
-                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| discover_modal_open.set(false)>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| discover_modal_open.set(false)>
                                 <Icon kind=IconKind::X size=16 />
                             </button>
                         </div>
@@ -1558,7 +1553,6 @@ pub fn ProjectsPage() -> impl IntoView {
                                         }
                                         on:click=start_discovery
                                     >
-                                        <Icon kind=IconKind::Sparkles size=14 />
                                         {move || if discovery_status.get().running || discover_starting.get() {
                                             i18n.t("projects.discoveringBtn")
                                         } else {
@@ -1577,12 +1571,14 @@ pub fn ProjectsPage() -> impl IntoView {
                 <div class="modal-backdrop-resp" on:click=move |_| new_modal_open.set(false)>
                     <div
                         class="modal-panel-resp glass-panel"
+                        role="dialog"
+                        aria-modal="true"
                         style="width: 520px; max-width: 95vw;"
                         on:click=move |ev| ev.stop_propagation()
                     >
                         <div class="modal-header-resp">
                             <h3 class="m-0">{tr!(i18n, "projects.newProjectTitle")}</h3>
-                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| new_modal_open.set(false)>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| new_modal_open.set(false)>
                                 <Icon kind=IconKind::X size=16 />
                             </button>
                         </div>
@@ -1663,7 +1659,6 @@ pub fn ProjectsPage() -> impl IntoView {
                                     class="btn btn-primary btn-sm rounded-full"
                                     disabled=move || np_saving.get() || np_name.get().trim().is_empty()
                                 >
-                                    <Icon kind=IconKind::Plus size=14 />
                                     {move || if np_saving.get() {
                                         i18n.t("common.saving")
                                     } else {

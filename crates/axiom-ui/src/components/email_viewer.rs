@@ -179,14 +179,22 @@ pub fn EmailViewer(
         let next = !d.is_read;
         action_busy.set(true);
         spawn_local(async move {
-            let _ = api_patch_json::<MarkReadResponse, _>(
+            match api_patch_json::<MarkReadResponse, _>(
                 &format!("/emails/{}/read", d.id),
                 &MarkReadRequest { is_read: next },
             )
-            .await;
-            action_busy.set(false);
-            reload_nonce.update(|n| *n += 1);
-            on_mutated.run(());
+            .await
+            {
+                Ok(_) => {
+                    action_busy.set(false);
+                    reload_nonce.update(|n| *n += 1);
+                    on_mutated.run(());
+                }
+                Err(e) => {
+                    action_busy.set(false);
+                    banner_msg.set(Some((false, e)));
+                }
+            }
         });
     };
 
@@ -197,14 +205,22 @@ pub fn EmailViewer(
         let next = !d.is_archived;
         action_busy.set(true);
         spawn_local(async move {
-            let _ = api_post_json::<ArchiveEmailResponse, _>(
+            match api_post_json::<ArchiveEmailResponse, _>(
                 &format!("/emails/{}/archive", d.id),
                 &json!({ "archived": next }),
             )
-            .await;
-            action_busy.set(false);
-            reload_nonce.update(|n| *n += 1);
-            on_mutated.run(());
+            .await
+            {
+                Ok(_) => {
+                    action_busy.set(false);
+                    reload_nonce.update(|n| *n += 1);
+                    on_mutated.run(());
+                }
+                Err(e) => {
+                    action_busy.set(false);
+                    banner_msg.set(Some((false, e)));
+                }
+            }
         });
     };
 
@@ -291,6 +307,7 @@ pub fn EmailViewer(
         let Some(d) = detail.get_untracked() else {
             return;
         };
+        confirm_delete.set(false);
         action_busy.set(true);
         spawn_local(async move {
             match api_delete::<Value>(&format!("/emails/{}", d.id)).await {
@@ -306,6 +323,11 @@ pub fn EmailViewer(
             }
         });
     };
+
+    crate::context::bind_escape_close(
+        Signal::derive(move || confirm_delete.get()),
+        Callback::new(move |_| confirm_delete.set(false)),
+    );
 
     let open_draft_panel = move |_| {
         if detail.get_untracked().is_none() {
@@ -698,7 +720,6 @@ pub fn EmailViewer(
                                                     disabled=move || action_busy.get()
                                                     on:click=move |_| set_sender_policy(vip_target, false)
                                                 >
-                                                    <Icon kind=IconKind::Star size=11 />
                                                     {tr!(i18n, "inbox.vipPill")}
                                                 </button>
                                                 <button
@@ -707,7 +728,6 @@ pub fn EmailViewer(
                                                     disabled=move || action_busy.get()
                                                     on:click=move |_| set_sender_policy(mute_target, !is_muted)
                                                 >
-                                                    <Icon kind=IconKind::EyeOff size=11 />
                                                     {if is_muted {
                                                         i18n.t("inbox.mutedPill")
                                                     } else {
@@ -751,9 +771,6 @@ pub fn EmailViewer(
                                             disabled=move || generating_draft.get()
                                             on:click=open_draft_panel
                                         >
-                                            <span class=move || if generating_draft.get() { "inline-flex animate-spin" } else { "inline-flex" }>
-                                                <Icon kind=IconKind::Sparkles size=14 />
-                                            </span>
                                             {move || if generating_draft.get() {
                                                 i18n.t("emailDetail.generatingDraft")
                                             } else {
@@ -761,15 +778,12 @@ pub fn EmailViewer(
                                             }}
                                         </button>
                                         <button type="button" class="btn btn-secondary btn-sm rounded-full text-xs" on:click=move |_| trigger_reply(false)>
-                                            <Icon kind=IconKind::Reply size=14 />
                                             {tr!(i18n, "emailDetail.reply")}
                                         </button>
                                         <button type="button" class="btn btn-secondary btn-sm rounded-full text-xs" on:click=move |_| trigger_reply(true)>
-                                            <Icon kind=IconKind::ReplyAll size=14 />
                                             {tr!(i18n, "emailDetail.replyAllFull")}
                                         </button>
                                         <button type="button" class="btn btn-secondary btn-sm rounded-full text-xs" on:click=trigger_forward>
-                                            <Icon kind=IconKind::Forward size=14 />
                                             {tr!(i18n, "emailDetail.forward")}
                                         </button>
                                         <button
@@ -778,27 +792,69 @@ pub fn EmailViewer(
                                             disabled=move || action_busy.get()
                                             on:click=add_to_agenda
                                         >
-                                            <Icon kind=IconKind::Calendar size=13 />
                                             {tr!(i18n, "inbox.addToAgenda")}
                                         </button>
                                         <button type="button" class="btn btn-ghost btn-sm rounded-full text-xs" disabled=move || action_busy.get() on:click=toggle_read>
                                             {if d.is_read { i18n.t("emailDetail.markUnread") } else { i18n.t("emailDetail.markRead") }}
                                         </button>
                                         <button type="button" class="btn btn-ghost btn-sm rounded-full text-xs" disabled=move || action_busy.get() on:click=archive_current>
-                                            <Icon kind=IconKind::Archive size=14 />
                                             {if d.is_archived { i18n.t("inbox.unarchive") } else { i18n.t("emailDetail.archive") }}
                                         </button>
-                                        <Show
-                                            when=move || confirm_delete.get()
-                                            fallback=move || view! {
-                                                <button type="button" class="btn btn-outline-danger btn-sm rounded-full text-xs" on:click=move |_| confirm_delete.set(true)>
-                                                    <Icon kind=IconKind::Trash size=14 />
-                                                </button>
-                                            }
+                                        <button
+                                            type="button"
+                                            class="btn btn-outline-danger btn-sm rounded-full text-xs"
+                                            title=move || i18n.t("common.delete")
+                                            aria-label=move || i18n.t("common.delete")
+                                            disabled=move || action_busy.get()
+                                            on:click=move |_| confirm_delete.set(true)
                                         >
-                                            <button type="button" class="btn btn-outline-danger btn-sm rounded-full text-xs" disabled=move || action_busy.get() on:click=delete_current>
-                                                {tr!(i18n, "common.confirmDelete")}
-                                            </button>
+                                            <Icon kind=IconKind::Trash size=14 />
+                                        </button>
+                                        <Show when=move || confirm_delete.get()>
+                                            <div class="modal-backdrop-resp" on:click=move |_| confirm_delete.set(false)>
+                                                <div
+                                                    class="modal-panel-resp glass-panel"
+                                                    role="dialog"
+                                                    aria-modal="true"
+                                                    style="width: 440px; max-width: 95vw; border-color: color-mix(in srgb, var(--error) 45%, var(--border-color));"
+                                                    on:click=move |ev| ev.stop_propagation()
+                                                >
+                                                    <div class="modal-header-resp">
+                                                        <h3 class="m-0" style="color: var(--error);">{tr!(i18n, "common.delete")}</h3>
+                                                        <button
+                                                            type="button"
+                                                            class="btn btn-ghost btn-sm"
+                                                            aria-label=move || i18n.t("common.close")
+                                                            on:click=move |_| confirm_delete.set(false)
+                                                        >
+                                                            <Icon kind=IconKind::X size=16 />
+                                                        </button>
+                                                    </div>
+                                                    <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                                                        <p class="text-sm text-secondary m-0">
+                                                            {tr!(i18n, "inbox.confirmDelete")}
+                                                        </p>
+                                                    </div>
+                                                    <div class="modal-footer-resp">
+                                                        <button
+                                                            type="button"
+                                                            class="btn btn-secondary btn-sm rounded-full"
+                                                            disabled=move || action_busy.get()
+                                                            on:click=move |_| confirm_delete.set(false)
+                                                        >
+                                                            {tr!(i18n, "common.cancel")}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="btn btn-danger btn-sm rounded-full"
+                                                            disabled=move || action_busy.get()
+                                                            on:click=delete_current
+                                                        >
+                                                            {tr!(i18n, "common.delete")}
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            </div>
                                         </Show>
                                     })}
                                 </div>
@@ -825,7 +881,6 @@ pub fn EmailViewer(
                                                     class=move || if !draft_preview_mode.get() { "btn btn-primary btn-xs rounded-full text-xs" } else { "btn btn-ghost btn-xs rounded-full text-xs" }
                                                     on:click=move |_| draft_preview_mode.set(false)
                                                 >
-                                                    <Icon kind=IconKind::Edit size=11 />
                                                     {tr!(i18n, "compose.tabEdit")}
                                                 </button>
                                                 <button
@@ -833,7 +888,6 @@ pub fn EmailViewer(
                                                     class=move || if draft_preview_mode.get() { "btn btn-primary btn-xs rounded-full text-xs" } else { "btn btn-ghost btn-xs rounded-full text-xs" }
                                                     on:click=move |_| draft_preview_mode.set(true)
                                                 >
-                                                    <Icon kind=IconKind::Eye size=11 />
                                                     {tr!(i18n, "compose.tabOutlookPreview")}
                                                 </button>
                                             </div>
@@ -846,6 +900,7 @@ pub fn EmailViewer(
                                         <button
                                             type="button"
                                             class="btn btn-ghost btn-sm rounded-full text-xs"
+                                            aria-label=move || i18n.t("common.close")
                                             disabled=move || generating_draft.get()
                                             on:click=move |_| draft_panel_open.set(false)
                                         >
@@ -953,7 +1008,6 @@ pub fn EmailViewer(
                                                 disabled=move || saving_draft.get() || generating_draft.get() || draft_text.get().trim().is_empty()
                                                 on:click=save_provider_draft
                                             >
-                                                <Icon kind=IconKind::Save size=13 />
                                                 {move || if saving_draft.get() {
                                                     i18n.t("common.saving")
                                                 } else {
@@ -966,7 +1020,6 @@ pub fn EmailViewer(
                                                 disabled=move || generating_draft.get() || draft_text.get().trim().is_empty()
                                                 on:click=move |_| trigger_reply(false)
                                             >
-                                                <Icon kind=IconKind::Reply size=13 />
                                                 {tr!(i18n, "emailDetail.openInReply")}
                                             </button>
                                         </div>
@@ -1088,7 +1141,6 @@ pub fn EmailViewer(
                                         {format!(" ({})", attachments.len())}
                                     </span>
                                     <button type="button" class="btn btn-secondary text-xs" on:click=download_all>
-                                        <Icon kind=IconKind::Download size=13 />
                                         {tr!(i18n, "emailDetail.downloadAll")}
                                     </button>
                                 </div>
@@ -1117,7 +1169,6 @@ pub fn EmailViewer(
                                                             });
                                                         }
                                                     >
-                                                        <Icon kind=IconKind::Download size=14 />
                                                         {tr!(i18n, "emailDetail.download")}
                                                     </button>
                                                 </div>

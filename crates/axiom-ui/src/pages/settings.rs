@@ -93,6 +93,7 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
 
     // Telegram Channel State
     let channels = RwSignal::new(Vec::<NotificationChannelDto>::new());
+    let ch_modal_open = RwSignal::new(false);
     let ch_editing_id = RwSignal::new(Option::<String>::None);
     let ch_name = RwSignal::new("Telegram Assistant".to_string());
     let ch_bot_token = RwSignal::new(String::new());
@@ -422,6 +423,7 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
             ch_busy.set(false);
             match res {
                 Ok(_) => {
+                    ch_modal_open.set(false);
                     ch_editing_id.set(None);
                     ch_name.set("Telegram Assistant".to_string());
                     ch_bot_token.set(String::new());
@@ -693,6 +695,14 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
         ),
     ];
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || confirm_full_reset.get() || ch_modal_open.get()),
+        Callback::new(move |_| {
+            confirm_full_reset.set(false);
+            ch_modal_open.set(false);
+        }),
+    );
+
     view! {
         <div class="animate-fade-in flex-col gap-4" style="width: 100%; padding-bottom: 2rem;">
             <div>
@@ -871,7 +881,6 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                             class="btn btn-secondary btn-sm rounded-full"
                                             on:click=move |_| i18n.refresh_languages()
                                         >
-                                            <Icon kind=IconKind::RefreshCw size=13 />
                                             {tr!(i18n, "settings.langReload")}
                                         </button>
                                     </div>
@@ -994,7 +1003,6 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                     disabled=move || sending_test_plan.get()
                                     on:click=send_briefing_now
                                 >
-                                    <Icon kind=IconKind::Send size=13 />
                                     {move || if sending_test_plan.get() {
                                         i18n.t("myDay.planningBusy")
                                     } else {
@@ -1164,7 +1172,6 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                     class="btn btn-primary btn-sm rounded-full"
                                     disabled=move || settings_saving.get()
                                 >
-                                    <Icon kind=IconKind::Save size=14 />
                                     {move || if settings_saving.get() { i18n.t("common.saving") } else { i18n.t("common.save") }}
                                 </button>
                             </div>
@@ -1172,14 +1179,33 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
 
                         // Telegram Personal Assistant Bot Setup Card
                         <div class="glass-panel p-6 flex-col gap-4">
-                            <div>
-                                <h3 class="m-0 flex items-center gap-2">
-                                    <Icon kind=IconKind::Send size=18 style="color: var(--accent-primary);" />
-                                    {tr!(i18n, "settings.telegramCardTitle")}
-                                </h3>
-                                <p class="text-xs text-secondary m-0 mt-1">
-                                    {tr!(i18n, "settings.telegramCardDesc")}
-                                </p>
+                            <div class="flex items-start justify-between gap-3 flex-wrap">
+                                <div>
+                                    <h3 class="m-0 flex items-center gap-2">
+                                        <Icon kind=IconKind::Send size=18 style="color: var(--accent-primary);" />
+                                        {tr!(i18n, "settings.telegramCardTitle")}
+                                    </h3>
+                                    <p class="text-xs text-secondary m-0 mt-1">
+                                        {tr!(i18n, "settings.telegramCardDesc")}
+                                    </p>
+                                </div>
+                                <Show when=move || auth.can_write()>
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary btn-sm rounded-full text-xs"
+                                        on:click=move |_| {
+                                            ch_editing_id.set(None);
+                                            ch_name.set("Telegram Assistant".to_string());
+                                            ch_bot_token.set(String::new());
+                                            ch_chat_ids.set(String::new());
+                                            ch_enabled.set(true);
+                                            ch_err.set(String::new());
+                                            ch_modal_open.set(true);
+                                        }
+                                    >
+                                        {tr!(i18n, "settings.connectTelegramBtn")}
+                                    </button>
+                                </Show>
                             </div>
 
                             <Show when=move || !ch_msg.get().is_empty()>
@@ -1268,9 +1294,10 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                                             ch_bot_token.set(String::new());
                                                             ch_chat_ids.set(ids_csv);
                                                             ch_enabled.set(ch_edit.is_enabled);
+                                                            ch_err.set(String::new());
+                                                            ch_modal_open.set(true);
                                                         }
                                                     >
-                                                        <Icon kind=IconKind::Edit size=13 />
                                                         {tr!(i18n, "common.edit")}
                                                     </button>
                                                     <button
@@ -1294,82 +1321,101 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                 </div>
                             </Show>
 
-                            <Show when=move || auth.can_write()>
-                                <form class="flex-col gap-3 pt-2" style="border-top: 1px solid var(--border-color);" on:submit=save_telegram_channel>
-                                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.9rem;">
-                                        <div>
-                                            <label class="input-label">{tr!(i18n, "channels.nameLabel")}</label>
-                                            <input
-                                                type="text"
-                                                class="input-field"
-                                                prop:value=move || ch_name.get()
-                                                on:input=move |ev| ch_name.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div>
-                                            <label class="input-label">{tr!(i18n, "channels.botTokenLabel")}</label>
-                                            <input
-                                                type="password"
-                                                class="input-field"
-                                                placeholder=move || if ch_editing_id.get().is_some() {
-                                                    i18n.t("accounts.keepCurrentBlank")
-                                                } else {
-                                                    "123456789:ABCdef...".to_string()
-                                                }
-                                                prop:value=move || ch_bot_token.get()
-                                                on:input=move |ev| ch_bot_token.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div>
-                                            <label class="input-label">{tr!(i18n, "channels.authorizedChatIds")}</label>
-                                            <input
-                                                type="text"
-                                                class="input-field"
-                                                placeholder="123456789"
-                                                prop:value=move || ch_chat_ids.get()
-                                                on:input=move |ev| ch_chat_ids.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                    </div>
-                                    <div class="flex items-center justify-between flex-wrap gap-2">
-                                        <label class="flex items-center gap-2 text-xs text-secondary cursor-pointer">
-                                            <input
-                                                type="checkbox"
-                                                prop:checked=move || ch_enabled.get()
-                                                on:change=move |ev| ch_enabled.set(event_target_checked(&ev))
-                                            />
-                                            {tr!(i18n, "common.enabled")}
-                                        </label>
-                                        <div class="flex items-center gap-2">
-                                            <Show when=move || ch_editing_id.get().is_some()>
-                                                <button
-                                                    type="button"
-                                                    class="btn btn-secondary btn-sm rounded-full text-xs"
-                                                    on:click=move |_| {
-                                                        ch_editing_id.set(None);
-                                                        ch_name.set("Telegram Assistant".to_string());
-                                                        ch_bot_token.set(String::new());
-                                                        ch_chat_ids.set(String::new());
-                                                    }
-                                                >
-                                                    {tr!(i18n, "common.cancel")}
-                                                </button>
-                                            </Show>
-                                            <button
-                                                type="submit"
-                                                class="btn btn-primary btn-sm rounded-full text-xs"
-                                                disabled=move || ch_busy.get()
-                                            >
-                                                <Icon kind=IconKind::Save size=13 />
+                            // Add / Edit Telegram Channel Modal
+                            <Show when=move || ch_modal_open.get() && auth.can_write()>
+                                <div class="modal-backdrop-resp" on:click=move |_| ch_modal_open.set(false)>
+                                    <div
+                                        class="modal-panel-resp glass-panel"
+                                        role="dialog"
+                                        aria-modal="true"
+                                        style="width: 520px; max-width: 95vw;"
+                                        on:click=move |ev| ev.stop_propagation()
+                                    >
+                                        <div class="modal-header-resp">
+                                            <h3 class="m-0">
                                                 {move || if ch_editing_id.get().is_some() {
-                                                    i18n.t("common.save")
+                                                    i18n.t("common.edit")
                                                 } else {
                                                     i18n.t("settings.connectTelegramBtn")
                                                 }}
+                                            </h3>
+                                            <button
+                                                type="button"
+                                                class="btn btn-ghost btn-sm"
+                                                aria-label=move || i18n.t("common.close")
+                                                on:click=move |_| ch_modal_open.set(false)
+                                            >
+                                                <Icon kind=IconKind::X size=16 />
                                             </button>
                                         </div>
+                                        <form class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;" on:submit=save_telegram_channel>
+                                            <Show when=move || !ch_err.get().is_empty()>
+                                                <div class="alert alert-error text-xs">{move || ch_err.get()}</div>
+                                            </Show>
+                                            <div>
+                                                <label class="input-label">{tr!(i18n, "channels.nameLabel")}</label>
+                                                <input
+                                                    type="text"
+                                                    class="input-field"
+                                                    prop:value=move || ch_name.get()
+                                                    on:input=move |ev| ch_name.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                            <div>
+                                                <label class="input-label">{tr!(i18n, "channels.botTokenLabel")}</label>
+                                                <input
+                                                    type="password"
+                                                    class="input-field"
+                                                    placeholder=move || if ch_editing_id.get().is_some() {
+                                                        i18n.t("accounts.keepCurrentBlank")
+                                                    } else {
+                                                        "123456789:ABCdef...".to_string()
+                                                    }
+                                                    prop:value=move || ch_bot_token.get()
+                                                    on:input=move |ev| ch_bot_token.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                            <div>
+                                                <label class="input-label">{tr!(i18n, "channels.authorizedChatIds")}</label>
+                                                <input
+                                                    type="text"
+                                                    class="input-field"
+                                                    placeholder="123456789"
+                                                    prop:value=move || ch_chat_ids.get()
+                                                    on:input=move |ev| ch_chat_ids.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                            <label class="flex items-center gap-2 text-xs text-secondary cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    prop:checked=move || ch_enabled.get()
+                                                    on:change=move |ev| ch_enabled.set(event_target_checked(&ev))
+                                                />
+                                                {tr!(i18n, "common.enabled")}
+                                            </label>
+                                            <div class="flex items-center justify-end gap-2 pt-2">
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-secondary btn-sm rounded-full text-xs"
+                                                    on:click=move |_| ch_modal_open.set(false)
+                                                >
+                                                    {tr!(i18n, "common.cancel")}
+                                                </button>
+                                                <button
+                                                    type="submit"
+                                                    class="btn btn-primary btn-sm rounded-full text-xs"
+                                                    disabled=move || ch_busy.get()
+                                                >
+                                                    {move || if ch_editing_id.get().is_some() {
+                                                        i18n.t("common.save")
+                                                    } else {
+                                                        i18n.t("settings.connectTelegramBtn")
+                                                    }}
+                                                </button>
+                                            </div>
+                                        </form>
                                     </div>
-                                </form>
+                                </div>
                             </Show>
                         </div>
                     </div>
@@ -1430,7 +1476,6 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                             </div>
                             <div class="flex justify-end">
                                 <button type="submit" class="btn btn-primary btn-sm rounded-full" disabled=move || settings_saving.get()>
-                                    <Icon kind=IconKind::Save size=14 />
                                     {tr!(i18n, "common.save")}
                                 </button>
                             </div>
@@ -1447,7 +1492,6 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                     disabled=move || maint_busy.get()
                                     on:click=run_requeue_jobs
                                 >
-                                    <Icon kind=IconKind::Play size=13 />
                                     {tr!(i18n, "dashboard.requeuePending")}
                                 </button>
                                 <button
@@ -1456,40 +1500,72 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                     disabled=move || maint_busy.get()
                                     on:click=run_reindex_rag
                                 >
-                                    <Icon kind=IconKind::Database size=13 />
                                     {tr!(i18n, "dashboard.reindexRag")}
                                 </button>
-                                <Show
-                                    when=move || confirm_full_reset.get()
-                                    fallback=move || view! {
-                                        <button
-                                            type="button"
-                                            class="btn btn-outline-danger btn-sm rounded-full"
-                                            disabled=move || maint_busy.get()
-                                            on:click=move |_| confirm_full_reset.set(true)
-                                        >
-                                            <Icon kind=IconKind::RotateCcw size=13 />
-                                            {tr!(i18n, "dashboard.fullReset")}
-                                        </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-outline-danger btn-sm rounded-full"
+                                    disabled=move || maint_busy.get()
+                                    on:click=move |_| confirm_full_reset.set(true)
+                                >
+                                    {tr!(i18n, "dashboard.fullReset")}
+                                </button>
+                            </div>
+
+                            <Show when=move || confirm_full_reset.get()>
+                                <div
+                                    class="modal-backdrop-resp"
+                                    on:click=move |_| confirm_full_reset.set(false)
+                                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                        if ev.key() == "Escape" {
+                                            confirm_full_reset.set(false);
+                                        }
                                     }
                                 >
-                                    <button
-                                        type="button"
-                                        class="btn btn-danger btn-sm rounded-full"
-                                        disabled=move || maint_busy.get()
-                                        on:click=run_full_mail_reset
+                                    <div
+                                        class="modal-panel-resp glass-panel"
+                                        role="dialog"
+                                        aria-modal="true"
+                                        style="width: 460px; max-width: 95vw; border-color: color-mix(in srgb, var(--error) 45%, var(--border-color));"
+                                        on:click=move |ev| ev.stop_propagation()
                                     >
-                                        {tr!(i18n, "common.confirm")}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="btn btn-secondary btn-sm rounded-full"
-                                        on:click=move |_| confirm_full_reset.set(false)
-                                    >
-                                        {tr!(i18n, "common.cancel")}
-                                    </button>
-                                </Show>
-                            </div>
+                                        <div class="modal-header-resp">
+                                            <h3 class="m-0" style="color: var(--error);">{tr!(i18n, "dashboard.fullReset")}</h3>
+                                            <button
+                                                type="button"
+                                                class="btn btn-ghost btn-sm"
+                                                aria-label=move || i18n.t("common.close")
+                                                on:click=move |_| confirm_full_reset.set(false)
+                                            >
+                                                <Icon kind=IconKind::X size=16 />
+                                            </button>
+                                        </div>
+                                        <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                                            <p class="text-sm text-secondary m-0">
+                                                {tr!(i18n, "dashboard.fullResetConfirm")}
+                                            </p>
+                                        </div>
+                                        <div class="modal-footer-resp">
+                                            <button
+                                                type="button"
+                                                class="btn btn-secondary btn-sm rounded-full"
+                                                disabled=move || maint_busy.get()
+                                                on:click=move |_| confirm_full_reset.set(false)
+                                            >
+                                                {tr!(i18n, "common.cancel")}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn btn-danger btn-sm rounded-full"
+                                                disabled=move || maint_busy.get()
+                                                on:click=run_full_mail_reset
+                                            >
+                                                {tr!(i18n, "dashboard.fullResetBtn")}
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </Show>
                         </div>
 
                         // Workspace Backup & Restore Card (Admin Maintenance)
@@ -1574,7 +1650,6 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                                 disabled=move || backup_exporting.get() || backup_importing.get()
                                                 on:click=run_backup_export
                                             >
-                                                <Icon kind=IconKind::Download size=13 />
                                                 {move || if backup_exporting.get() {
                                                     i18n.t("settings.backupExportingBtn")
                                                 } else {
@@ -1657,7 +1732,6 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                                         }
                                                         on:click=move |_| confirm_backup_import.set(true)
                                                     >
-                                                        <Icon kind=IconKind::Archive size=13 />
                                                         {move || if backup_importing.get() {
                                                             i18n.t("settings.backupImportingBtn")
                                                         } else {
@@ -1704,7 +1778,6 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                     class="btn btn-outline-danger btn-sm rounded-full"
                                     on:click=move |_| shutdown_open.set(true)
                                 >
-                                    <Icon kind=IconKind::Power size=14 />
                                     {tr!(i18n, "settings.stopServerBtn")}
                                 </button>
                             </div>
@@ -1739,7 +1812,6 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                     disabled=move || logs_loading.get()
                                     on:click=move |_| load_logs()
                                 >
-                                    <Icon kind=IconKind::RefreshCw size=13 />
                                     {tr!(i18n, "common.refresh")}
                                 </button>
                             </div>

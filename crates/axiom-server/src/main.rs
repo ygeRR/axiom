@@ -8,9 +8,11 @@ use axiom_server::tray::{
 };
 use axiom_shared::app_version_tag;
 use clap::Parser;
-use std::net::SocketAddr;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -21,16 +23,43 @@ use tracing_subscriber::EnvFilter;
     about = "Axiom 100% Rust Self-Contained Email Intelligence Server"
 )]
 pub struct CliArgs {
-    #[arg(long, env = "PORT", default_value_t = 3000)]
+    #[arg(
+        long,
+        env = "HOST",
+        default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        help = "IP address to bind the HTTP server to (use 127.0.0.1 for local-only access)"
+    )]
+    pub host: IpAddr,
+
+    #[arg(
+        long,
+        env = "PORT",
+        default_value_t = 3000,
+        help = "TCP port to listen on (0 selects an ephemeral OS port)"
+    )]
     pub port: u16,
 
-    #[arg(long, env = "DATA_DIR", default_value = "data")]
+    #[arg(
+        long,
+        env = "DATA_DIR",
+        default_value = "data",
+        help = "Directory for SQLite database, master key, attachments, and logs"
+    )]
     pub data_dir: PathBuf,
 
-    #[arg(long, env = "LANGS_DIR", default_value = "langs")]
+    #[arg(
+        long,
+        env = "LANGS_DIR",
+        default_value = "langs",
+        help = "Directory containing JSON UI translation packs"
+    )]
     pub langs_dir: PathBuf,
 
-    #[arg(long, default_value_t = false)]
+    #[arg(
+        long,
+        default_value_t = false,
+        help = "Automatically open the Axiom web UI in the default browser on startup"
+    )]
     pub open: bool,
 
     #[arg(
@@ -43,9 +72,16 @@ pub struct CliArgs {
 
     #[arg(
         long,
-        help = "Reset password for all admin users in DATA_DIR to the given password (>= 8 chars) and exit"
+        help = "Reset password for all admin users in DATA_DIR (>= 8 chars) and exit; prefer --reset-admin-password-stdin to avoid shell history exposure"
     )]
     pub reset_admin_password: Option<String>,
+
+    #[arg(
+        long,
+        default_value_t = false,
+        help = "Read the new admin password from stdin (or AXIOM_RESET_ADMIN_PASSWORD env var) and exit"
+    )]
+    pub reset_admin_password_stdin: bool,
 }
 
 fn resolve_portable_dir(configured: &Path) -> PathBuf {
@@ -133,10 +169,24 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    if let Some(new_pw) = args.reset_admin_password.as_deref() {
-        let _ = axiom_server::services::backup::apply_pending_restore_if_present(&data_dir);
-        if new_pw.len() < 8 {
-            anyhow::bail!("--reset-admin-password must be at least 8 characters");
+    let reset_pw_opt: Option<String> = if args.reset_admin_password_stdin {
+        if let Ok(env_pw) = std::env::var("AXIOM_RESET_ADMIN_PASSWORD") {
+            Some(env_pw.trim_end_matches(&['\r', '\n'][..]).to_string())
+        } else {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| anyhow::anyhow!("Failed reading admin password from stdin: {e}"))?;
+            Some(buf.trim_end_matches(&['\r', '\n'][..]).to_string())
+        }
+    } else {
+        args.reset_admin_password.clone()
+    };
+
+    if let Some(new_pw) = reset_pw_opt.as_deref() {
+        axiom_server::services::backup::apply_pending_restore_if_present(&data_dir)?;
+        if new_pw.chars().count() < 8 {
+            anyhow::bail!("Admin password must be at least 8 characters");
         }
         let phc_hash = axiom_server::services::crypto::CryptoService::hash_password(new_pw)?;
         anyhow::ensure!(
@@ -204,34 +254,16 @@ async fn main() -> anyhow::Result<()> {
         .digest
         .spawn_scheduler(state.shutdown_token.clone());
 
-    let db_for_exit = state.db.clone();
     let db_for_post_serve = state.db.clone();
     let shutdown_token = state.shutdown_token.clone();
+    let shutdown_requested = state.shutdown_requested.clone();
     let ai_queue_for_shutdown = state.ai_queue.clone();
-    let owa_for_exit = state.owa_sessions.clone();
     let owa_for_post_serve = state.owa_sessions.clone();
-    let restart_for_exit = state.restart_requested.clone();
     let restart_for_post_serve = state.restart_requested.clone();
-
-    let drain_guard = CancellationToken::new();
-    let drain_listener = drain_guard.clone();
-    tokio::spawn(async move {
-        drain_listener.cancelled().await;
-        owa_for_exit.shutdown_all().await;
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        tracing::info!("HTTP drain timeout reached; checkpointing SQLite WAL and exiting");
-        let _ = db_for_exit
-            .call(|conn| {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                Ok(())
-            })
-            .await;
-        respawn_self_if_requested(&restart_for_exit);
-        std::process::exit(0);
-    });
+    let drain_deadline_trigger = CancellationToken::new();
 
     let app = build_app_router(state);
-    let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
+    let addr = SocketAddr::new(args.host, args.port);
     let listener = {
         let max_attempts = if is_restarting { 12 } else { 1 };
         let mut bound = None;
@@ -266,8 +298,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
+    let bound_addr = listener.local_addr().unwrap_or(addr);
+    let actual_port = bound_addr.port();
     tracing::info!(
-        %addr,
+        addr = %bound_addr,
         data_dir = %data_dir.display(),
         log_file = %log_sink.log_path().display(),
         "Axiom server listening"
@@ -276,7 +310,7 @@ async fn main() -> anyhow::Result<()> {
     let tray_handle = spawn_tray(
         !args.no_tray,
         TrayConfig {
-            port: args.port,
+            port: actual_port,
             data_dir: data_dir.clone(),
             log_path: log_sink.log_path().to_path_buf(),
             version: app_version_tag(),
@@ -287,22 +321,33 @@ async fn main() -> anyhow::Result<()> {
     .await;
 
     if args.open {
-        let url = format!("http://127.0.0.1:{}", args.port);
+        let url = format!("http://127.0.0.1:{actual_port}");
         std::thread::spawn(move || {
             let _ = open::that(&url);
         });
     }
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(
-            shutdown_token,
-            drain_guard,
-            ai_queue_for_shutdown,
-        ))
-        .await?;
+    let drain_watcher = drain_deadline_trigger.clone();
+    let serve_fut = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal(
+        shutdown_token,
+        shutdown_requested,
+        drain_deadline_trigger,
+        ai_queue_for_shutdown,
+    ));
+
+    tokio::select! {
+        res = serve_fut => {
+            res?;
+        }
+        _ = async move {
+            drain_watcher.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        } => {
+            tracing::info!("HTTP drain timeout reached; proceeding with unified shutdown cleanup");
+        }
+    }
 
     tray_handle.shutdown().await;
-
     owa_for_post_serve.shutdown_all().await;
     let _ = db_for_post_serve
         .call(|conn| {
@@ -318,7 +363,8 @@ async fn main() -> anyhow::Result<()> {
 
 async fn shutdown_signal(
     shutdown_token: CancellationToken,
-    drain_guard: CancellationToken,
+    shutdown_requested: Arc<AtomicBool>,
+    drain_trigger: CancellationToken,
     ai_queue: axiom_server::services::ai_queue::AiQueueService,
 ) {
     let ctrl_c = async {
@@ -346,11 +392,12 @@ async fn shutdown_signal(
             tracing::info!("Received SIGTERM, shutting down...");
         }
         _ = shutdown_token.cancelled() => {
-            tracing::info!("Received API shutdown signal, shutting down...");
+            tracing::info!("Received API/tray shutdown signal, shutting down...");
         }
     }
 
+    shutdown_requested.store(true, Ordering::SeqCst);
     ai_queue.terminate_all("system", "Server shutting down");
     shutdown_token.cancel();
-    drain_guard.cancel();
+    drain_trigger.cancel();
 }

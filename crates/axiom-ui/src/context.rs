@@ -1,4 +1,7 @@
-use crate::api::{api_get, api_post_empty, clear_tokens, store_tokens};
+use crate::api::{
+    api_get, api_post_empty, clear_tokens, current_timezone_offset_minutes,
+    store_timezone_offset_minutes, store_tokens,
+};
 use crate::i18n::I18nContext;
 use axiom_shared::{
     app_version_tag, AuthResponse, CancelComposeResponse, ComposeQueuedResponse, MeResponse,
@@ -8,11 +11,14 @@ use axiom_shared::{
 use chrono::{DateTime, FixedOffset, Utc};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
-use serde_json::{json, Value};
-use std::cell::RefCell;
+use serde_json::Value;
+use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -30,6 +36,45 @@ pub fn write_ui_pref(key: &str, value: &str) {
     if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
         let _ = ls.set_item(key, value);
     }
+}
+
+/// Attaches a temporary window `Escape` listener while `is_open` is true and tears it down
+/// immediately on close, yielding to any open `CustomSelect` popover (SYN-041).
+pub fn bind_escape_close(is_open: Signal<bool>, on_close: Callback<()>) {
+    Effect::new(move |_| {
+        if !is_open.get() {
+            return;
+        }
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let cb = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
+            move |ev: web_sys::KeyboardEvent| {
+                if ev.key() == "Escape" {
+                    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                        if doc
+                            .query_selector(".custom-select-popover")
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            return;
+                        }
+                    }
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    on_close.run(());
+                }
+            },
+        );
+        let _ = win.add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
+        let js_fn = cb.into_js_value();
+        on_cleanup(move || {
+            if let Some(w) = web_sys::window() {
+                let _ = w.remove_event_listener_with_callback("keydown", js_fn.unchecked_ref());
+            }
+        });
+    });
 }
 
 fn normalize_theme(raw: &str) -> String {
@@ -102,6 +147,7 @@ impl AppPreferencesContext {
         self.enable_chat_bubble.set(dto.enable_chat_bubble);
         self.enable_sent_via_axiom.set(dto.enable_sent_via_axiom);
         self.disable_onboarding.set(dto.disable_onboarding);
+        store_timezone_offset_minutes(dto.timezone_offset_minutes);
         self.timezone_offset_minutes
             .set(dto.timezone_offset_minutes);
     }
@@ -128,7 +174,7 @@ pub fn provide_app_preferences() -> AppPreferencesContext {
     let enable_sent_via_axiom = RwSignal::new(true);
     let disable_onboarding = RwSignal::new(false);
     let show_onboarding_modal = RwSignal::new(false);
-    let timezone_offset_minutes = RwSignal::new(180);
+    let timezone_offset_minutes = RwSignal::new(current_timezone_offset_minutes());
 
     let ctx = AppPreferencesContext {
         app_version,
@@ -140,6 +186,10 @@ pub fn provide_app_preferences() -> AppPreferencesContext {
         timezone_offset_minutes,
     };
     provide_context(ctx);
+
+    Effect::new(move |_| {
+        store_timezone_offset_minutes(timezone_offset_minutes.get());
+    });
 
     Effect::new(move |_| {
         let v = app_version.get();
@@ -271,6 +321,54 @@ impl Drop for ActiveSocket {
     }
 }
 
+struct CloseSignalState {
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+#[derive(Clone)]
+struct LocalCloseSignal(Rc<RefCell<CloseSignalState>>);
+
+impl LocalCloseSignal {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new(CloseSignalState {
+            closed: false,
+            waker: None,
+        })))
+    }
+
+    fn notify(&self) {
+        let waker = {
+            let mut st = self.0.borrow_mut();
+            st.closed = true;
+            st.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn wait(&self) -> LocalCloseWait {
+        LocalCloseWait(self.0.clone())
+    }
+}
+
+struct LocalCloseWait(Rc<RefCell<CloseSignalState>>);
+
+impl Future for LocalCloseWait {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut st = self.0.borrow_mut();
+        if st.closed {
+            Poll::Ready(())
+        } else {
+            st.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
 pub fn provide_ws_context() -> WsContext {
     let auth = use_auth();
     let connected = RwSignal::new(false);
@@ -285,16 +383,31 @@ pub fn provide_ws_context() -> WsContext {
     let generation = Arc::new(AtomicU64::new(0));
     let active_ws: StoredValue<Rc<RefCell<Option<ActiveSocket>>>, LocalStorage> =
         StoredValue::new_local(Rc::new(RefCell::new(None)));
+    let active_close_signal: StoredValue<Rc<RefCell<Option<LocalCloseSignal>>>, LocalStorage> =
+        StoredValue::new_local(Rc::new(RefCell::new(None)));
 
     let gen_cleanup = generation.clone();
     on_cleanup(move || {
         gen_cleanup.fetch_add(1, Ordering::SeqCst);
+        active_close_signal.with_value(|cell| {
+            if let Some(sig) = cell.borrow_mut().take() {
+                sig.notify();
+            }
+        });
+        active_ws.with_value(|cell| {
+            cell.borrow_mut().take();
+        });
     });
 
     Effect::new(move |_| {
         let cur_user = auth.user.get();
         let next_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
 
+        active_close_signal.with_value(|cell| {
+            if let Some(sig) = cell.borrow_mut().take() {
+                sig.notify();
+            }
+        });
         active_ws.with_value(|cell| {
             cell.borrow_mut().take();
         });
@@ -307,8 +420,9 @@ pub fn provide_ws_context() -> WsContext {
 
         let gen_ref = generation.clone();
         let active_ref = active_ws.get_value();
+        let close_ref = active_close_signal.get_value();
         spawn_local(async move {
-            let mut backoff_ms: u32 = 1000;
+            let backoff_ms = Rc::new(Cell::new(1000u32));
             loop {
                 if gen_ref.load(Ordering::SeqCst) != next_gen {
                     break;
@@ -319,8 +433,9 @@ pub fn provide_ws_context() -> WsContext {
                     if gen_ref.load(Ordering::SeqCst) != next_gen {
                         break;
                     }
-                    TimeoutFuture::new(backoff_ms).await;
-                    backoff_ms = (backoff_ms * 2).min(30_000);
+                    let wait = backoff_ms.get();
+                    TimeoutFuture::new(wait).await;
+                    backoff_ms.set((wait * 2).min(30_000));
                     continue;
                 };
 
@@ -345,15 +460,18 @@ pub fn provide_ws_context() -> WsContext {
                 };
 
                 let Ok(ws) = WebSocket::new(&ws_url) else {
-                    TimeoutFuture::new(backoff_ms).await;
-                    backoff_ms = (backoff_ms * 2).min(30_000);
+                    let wait = backoff_ms.get();
+                    TimeoutFuture::new(wait).await;
+                    backoff_ms.set((wait * 2).min(30_000));
                     continue;
                 };
 
-                let closed_signal = Rc::new(RefCell::new(false));
-                let closed_on_close = closed_signal.clone();
+                let close_signal = LocalCloseSignal::new();
+                let close_on_close = close_signal.clone();
+                let backoff_on_open = backoff_ms.clone();
 
                 let onopen = Closure::<dyn FnMut()>::new(move || {
+                    backoff_on_open.set(1000);
                     if connected.try_get_untracked().is_some() {
                         connected.set(true);
                     }
@@ -376,10 +494,10 @@ pub fn provide_ws_context() -> WsContext {
                 });
 
                 let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |_| {
-                    *closed_on_close.borrow_mut() = true;
                     if connected.try_get_untracked().is_some() {
                         connected.set(false);
                     }
+                    close_on_close.notify();
                 });
 
                 ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
@@ -387,6 +505,7 @@ pub fn provide_ws_context() -> WsContext {
                 ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
                 ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
 
+                *close_ref.borrow_mut() = Some(close_signal.clone());
                 *active_ref.borrow_mut() = Some(ActiveSocket {
                     ws,
                     _onopen: onopen,
@@ -395,27 +514,17 @@ pub fn provide_ws_context() -> WsContext {
                     _onclose: onclose,
                 });
 
-                // Wait until socket closes or generation changes
-                loop {
-                    TimeoutFuture::new(500).await;
-                    if gen_ref.load(Ordering::SeqCst) != next_gen {
-                        active_ref.borrow_mut().take();
-                        return;
-                    }
-                    if *closed_signal.borrow() {
-                        break;
-                    }
-                    if connected.try_get_untracked() == Some(true) {
-                        backoff_ms = 1000;
-                    }
-                }
+                // Event-driven wait until WebSocket closes or auth generation changes (SYN-038).
+                close_signal.wait().await;
+                close_ref.borrow_mut().take();
 
                 if gen_ref.load(Ordering::SeqCst) != next_gen {
+                    active_ref.borrow_mut().take();
                     break;
                 }
-                let _ = json!(null);
-                TimeoutFuture::new(backoff_ms).await;
-                backoff_ms = (backoff_ms * 2).min(30_000);
+                let wait = backoff_ms.get();
+                TimeoutFuture::new(wait).await;
+                backoff_ms.set((wait * 2).min(30_000));
             }
         });
     });

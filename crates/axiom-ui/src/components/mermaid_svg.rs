@@ -50,7 +50,6 @@ pub fn MermaidSvg(code: String) -> impl IntoView {
                                 class="btn btn-ghost btn-xs"
                                 on:click=move |_| show_source.update(|v| *v = !*v)
                             >
-                                <Icon kind=IconKind::Code size=13 />
                                 {move || if show_source.get() { i18n.t("mermaid.showDiagram") } else { i18n.t("mermaid.showSource") }}
                             </button>
                         }.into_any()
@@ -64,9 +63,9 @@ pub fn MermaidSvg(code: String) -> impl IntoView {
                         title=move || i18n.t("mermaid.copySource")
                     >
                         {move || if copied.get() {
-                            view! { <><Icon kind=IconKind::Check size=13 /> {tr!(i18n, "common.copied")}</> }.into_any()
+                            i18n.t("common.copied")
                         } else {
-                            view! { <><Icon kind=IconKind::Copy size=13 /> {tr!(i18n, "mermaid.copySource")}</> }.into_any()
+                            i18n.t("mermaid.copySource")
                         }}
                     </button>
                 </div>

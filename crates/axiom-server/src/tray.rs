@@ -468,7 +468,7 @@ mod linux_tray {
                 ("x-terminal-emulator", &["-e", "tail", "-n", "200", "-f", &log_str]),
                 ("konsole", &["-e", "tail", "-n", "200", "-f", &log_str]),
                 ("gnome-terminal", &["--", "tail", "-n", "200", "-f", &log_str]),
-                ("xfce4-terminal", &["-e", &format!("tail -n 200 -f '{log_str}'")]),
+                ("xfce4-terminal", &["-x", "tail", "-n", "200", "-f", &log_str]),
                 ("alacritty", &["-e", "tail", "-n", "200", "-f", &log_str]),
                 ("kitty", &["tail", "-n", "200", "-f", &log_str]),
                 ("xterm", &["-e", "tail", "-n", "200", "-f", &log_str]),

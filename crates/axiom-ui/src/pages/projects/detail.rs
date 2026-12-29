@@ -1071,7 +1071,6 @@ pub fn ProjectDetailPanel(
                                 disabled=move || busy.get()
                                 on:click=move |_| review_link_quick(link_id_approve.get_value(), ReviewLinkAction::Approve)
                             >
-                                <Icon kind=IconKind::Check size=11 />
                                 {tr!(i18n, "projects.approveBtn")}
                             </button>
                             <button
@@ -1203,7 +1202,6 @@ pub fn ProjectDetailPanel(
                                         disabled=move || busy.get()
                                         on:click=move |_| review_subtask(sid_approve.get_value(), ReviewDecisionAction::Approve)
                                     >
-                                        <Icon kind=IconKind::Check size=11 />
                                         {tr!(i18n, "projects.approveBtn")}
                                     </button>
                                     <button
@@ -1223,7 +1221,6 @@ pub fn ProjectDetailPanel(
                                     disabled=move || busy.get()
                                     on:click=move |_| complete_subtask(sid_done.get_value())
                                 >
-                                    <Icon kind=IconKind::CheckCircle size=12 />
                                     {tr!(i18n, "actions.markDone")}
                                 </button>
                             })}
@@ -1234,7 +1231,6 @@ pub fn ProjectDetailPanel(
                                     disabled=move || busy.get()
                                     on:click=move |_| reopen_subtask(sid_reopen.get_value())
                                 >
-                                    <Icon kind=IconKind::RefreshCw size=11 />
                                     {tr!(i18n, "actions.reopen")}
                                 </button>
                             })}
@@ -1243,7 +1239,6 @@ pub fn ProjectDetailPanel(
                                 class="btn btn-secondary btn-xs rounded-full"
                                 on:click=move |_| sub_for_edit.with_value(|s| open_edit_subtask(s))
                             >
-                                <Icon kind=IconKind::Edit size=11 />
                                 {tr!(i18n, "common.edit")}
                             </button>
                             {(all_subtasks_count >= 2).then(|| view! {
@@ -1255,7 +1250,6 @@ pub fn ProjectDetailPanel(
                                         merge_subtask_src.set(Some((sid_merge.get_value(), title_merge.get_value())));
                                     }
                                 >
-                                    <Icon kind=IconKind::GitBranch size=11 />
                                     {tr!(i18n, "projects.mergeBtn")}
                                 </button>
                             })}
@@ -1378,6 +1372,29 @@ pub fn ProjectDetailPanel(
             </div>
         }
     };
+
+    crate::context::bind_escape_close(
+        Signal::derive(move || {
+            edit_proj_open.get()
+                || merge_proj_open.get()
+                || subtask_modal_open.get()
+                || merge_subtask_src.get().is_some()
+                || editing_brief.get()
+                || st_form_open.get()
+                || mem_form_open.get()
+                || modal_email_id.get().is_some()
+        }),
+        Callback::new(move |_| {
+            edit_proj_open.set(false);
+            merge_proj_open.set(false);
+            subtask_modal_open.set(false);
+            merge_subtask_src.set(None);
+            editing_brief.set(false);
+            st_form_open.set(false);
+            mem_form_open.set(false);
+            modal_email_id.set(None);
+        }),
+    );
 
     view! {
         <div class="glass-panel p-5 flex-col gap-4">
@@ -1517,7 +1534,6 @@ pub fn ProjectDetailPanel(
                                     href=chat_href
                                     attr:class="btn btn-secondary btn-xs rounded-full"
                                 >
-                                    <Icon kind=IconKind::MessageSquare size=12 style="color: var(--accent-primary);" />
                                     {tr!(i18n, "projects.askInChatBtn")}
                                 </A>
 
@@ -1531,7 +1547,6 @@ pub fn ProjectDetailPanel(
                                                     disabled=move || busy.get()
                                                     on:click=move |_| review_current_project(ReviewDecisionAction::Approve)
                                                 >
-                                                    <Icon kind=IconKind::Check size=12 />
                                                     {tr!(i18n, "projects.approveBtn")}
                                                 </button>
                                                 <button
@@ -1549,7 +1564,6 @@ pub fn ProjectDetailPanel(
                                             class="btn btn-secondary btn-xs rounded-full"
                                             on:click=move |_| proj_for_edit.with_value(|p| open_edit_project(p))
                                         >
-                                            <Icon kind=IconKind::Edit size=12 />
                                             {tr!(i18n, "common.edit")}
                                         </button>
                                         {has_other_projects.then(|| view! {
@@ -1561,7 +1575,6 @@ pub fn ProjectDetailPanel(
                                                     merge_proj_open.set(true);
                                                 }
                                             >
-                                                <Icon kind=IconKind::GitBranch size=12 />
                                                 {tr!(i18n, "projects.mergeBtn")}
                                             </button>
                                         })}
@@ -1598,7 +1611,7 @@ pub fn ProjectDetailPanel(
                             </div>
                         </div>
 
-                        // Editable Living Brief
+                        // Editable Living Brief (opens modal on Edit)
                         <div
                             class="p-4 flex-col gap-2"
                             style="border-radius: var(--radius-md); background: var(--bg-tertiary); border-left: 3px solid var(--accent-primary);"
@@ -1608,70 +1621,33 @@ pub fn ProjectDetailPanel(
                                     <Icon kind=IconKind::FileText size=13 />
                                     {tr!(i18n, "projects.livingBriefTitle")}
                                 </span>
-                                <Show when=move || { auth.can_write() && !editing_brief.get() }>
+                                <Show when=move || auth.can_write()>
                                     <button
                                         type="button"
-                                        class="btn btn-ghost btn-xs rounded-full"
+                                        class="btn btn-secondary btn-xs rounded-full"
                                         on:click=move |_| {
                                             brief_draft.set(proj_for_brief.get_value());
                                             editing_brief.set(true);
                                         }
                                     >
-                                        <Icon kind=IconKind::Edit size=12 />
                                         {tr!(i18n, "common.edit")}
                                     </button>
                                 </Show>
                             </div>
 
-                            <Show
-                                when=move || editing_brief.get()
-                                fallback={
-                                    let brief_txt = proj.living_brief.clone();
-                                    move || {
-                                        if brief_txt.trim().is_empty() {
-                                            view! {
-                                                <p class="text-xs text-muted m-0">
-                                                    {tr!(i18n, "projects.livingBriefEmpty")}
-                                                </p>
-                                            }.into_any()
-                                        } else {
-                                            view! {
-                                                <p class="text-sm text-primary m-0" style="line-height: 1.55; white-space: pre-wrap;">
-                                                    {brief_txt.clone()}
-                                                </p>
-                                            }.into_any()
-                                        }
-                                    }
-                                }
-                            >
-                                <div class="flex-col gap-2">
-                                    <textarea
-                                        class="form-input"
-                                        rows="4"
-                                        placeholder=move || i18n.t("projects.livingBriefPlaceholder")
-                                        prop:value=move || brief_draft.get()
-                                        on:input=move |ev| brief_draft.set(event_target_value(&ev))
-                                    />
-                                    <div class="flex items-center justify-end gap-2">
-                                        <button
-                                            type="button"
-                                            class="btn btn-ghost btn-xs rounded-full"
-                                            on:click=move |_| editing_brief.set(false)
-                                        >
-                                            {tr!(i18n, "common.cancel")}
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="btn btn-primary btn-xs rounded-full"
-                                            disabled=move || busy.get()
-                                            on:click=on_save_brief
-                                        >
-                                            <Icon kind=IconKind::Save size=12 />
-                                            {tr!(i18n, "common.save")}
-                                        </button>
-                                    </div>
-                                </div>
-                            </Show>
+                            {if proj.living_brief.trim().is_empty() {
+                                view! {
+                                    <p class="text-xs text-muted m-0">
+                                        {tr!(i18n, "projects.livingBriefEmpty")}
+                                    </p>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <p class="text-sm text-primary m-0" style="line-height: 1.55; white-space: pre-wrap;">
+                                        {proj.living_brief.clone()}
+                                    </p>
+                                }.into_any()
+                            }}
 
                             // Staged project_brief_update proposals
                             {(!brief_proposals.is_empty()).then(|| view! {
@@ -1748,7 +1724,6 @@ pub fn ProjectDetailPanel(
                                 class=move || if sub_tab.get() == DetailSubTab::WorkstreamsMail { "pill-btn active" } else { "pill-btn" }
                                 on:click=move |_| sub_tab.set(DetailSubTab::WorkstreamsMail)
                             >
-                                <Icon kind=IconKind::LayoutList size=13 />
                                 {tr!(i18n, "projects.subtabWorkstreams")}
                                 <span class="badge badge-muted">{subtasks_count}</span>
                             </button>
@@ -1757,7 +1732,6 @@ pub fn ProjectDetailPanel(
                                 class=move || if sub_tab.get() == DetailSubTab::Stakeholders { "pill-btn active" } else { "pill-btn" }
                                 on:click=move |_| sub_tab.set(DetailSubTab::Stakeholders)
                             >
-                                <Icon kind=IconKind::Users size=13 />
                                 {tr!(i18n, "projects.subtabStakeholders")}
                                 <span class="badge badge-muted">{sh_count}</span>
                             </button>
@@ -1766,7 +1740,6 @@ pub fn ProjectDetailPanel(
                                 class=move || if sub_tab.get() == DetailSubTab::Skills { "pill-btn active" } else { "pill-btn" }
                                 on:click=move |_| sub_tab.set(DetailSubTab::Skills)
                             >
-                                <Icon kind=IconKind::Zap size=13 />
                                 {tr!(i18n, "projects.subtabSkills")}
                                 <span class={if skills_pending_count > 0 { "badge badge-warning" } else { "badge badge-muted" }}>
                                     {skills_count}
@@ -1777,7 +1750,6 @@ pub fn ProjectDetailPanel(
                                 class=move || if sub_tab.get() == DetailSubTab::MemoryRules { "pill-btn active" } else { "pill-btn" }
                                 on:click=move |_| sub_tab.set(DetailSubTab::MemoryRules)
                             >
-                                <Icon kind=IconKind::Brain size=13 />
                                 {tr!(i18n, "projects.subtabMemory")}
                                 <span class="badge badge-muted">{mem_count}</span>
                             </button>
@@ -1803,7 +1775,6 @@ pub fn ProjectDetailPanel(
                                                     class="btn btn-primary btn-xs rounded-full"
                                                     on:click=move |_| open_new_subtask()
                                                 >
-                                                    <Icon kind=IconKind::Plus size=12 />
                                                     {tr!(i18n, "projects.newSubtaskBtn")}
                                                 </button>
                                             </Show>
@@ -1882,73 +1853,10 @@ pub fn ProjectDetailPanel(
                                                     class="btn btn-primary btn-xs rounded-full"
                                                     on:click=move |_| open_new_stakeholder()
                                                 >
-                                                    <Icon kind=IconKind::Plus size=12 />
                                                     {tr!(i18n, "projects.addStakeholderBtn")}
                                                 </button>
                                             </Show>
                                         </div>
-
-                                        <Show when=move || st_form_open.get()>
-                                            <form
-                                                class="p-4 flex-col gap-3"
-                                                style="border-radius: var(--radius-md); background: var(--bg-tertiary); border: 1px solid var(--border-color);"
-                                                on:submit=on_save_stakeholder
-                                            >
-                                                <div class="flex gap-2 flex-wrap">
-                                                    <input
-                                                        type="email"
-                                                        class="form-input"
-                                                        style="flex: 1; min-width: 190px;"
-                                                        required=true
-                                                        placeholder=move || i18n.t("projects.stakeholderEmailPlaceholder")
-                                                        prop:value=move || sh_email.get()
-                                                        on:input=move |ev| sh_email.set(event_target_value(&ev))
-                                                    />
-                                                    <input
-                                                        type="text"
-                                                        class="form-input"
-                                                        style="flex: 1; min-width: 160px;"
-                                                        placeholder=move || i18n.t("projects.stakeholderNamePlaceholder")
-                                                        prop:value=move || sh_name.get()
-                                                        on:input=move |ev| sh_name.set(event_target_value(&ev))
-                                                    />
-                                                </div>
-                                                <div class="flex gap-2 flex-wrap">
-                                                    <input
-                                                        type="text"
-                                                        class="form-input"
-                                                        style="flex: 1; min-width: 160px;"
-                                                        placeholder=move || i18n.t("projects.stakeholderRolePlaceholder")
-                                                        prop:value=move || sh_role.get()
-                                                        on:input=move |ev| sh_role.set(event_target_value(&ev))
-                                                    />
-                                                    <input
-                                                        type="text"
-                                                        class="form-input"
-                                                        style="flex: 1; min-width: 160px;"
-                                                        placeholder=move || i18n.t("projects.stakeholderOrgPlaceholder")
-                                                        prop:value=move || sh_org.get()
-                                                        on:input=move |ev| sh_org.set(event_target_value(&ev))
-                                                    />
-                                                </div>
-                                                <input
-                                                    type="text"
-                                                    class="form-input"
-                                                    placeholder=move || i18n.t("projects.stakeholderNotesPlaceholder")
-                                                    prop:value=move || sh_notes.get()
-                                                    on:input=move |ev| sh_notes.set(event_target_value(&ev))
-                                                />
-                                                <div class="flex items-center justify-end gap-2">
-                                                    <button type="button" class="btn btn-ghost btn-xs rounded-full" on:click=move |_| st_form_open.set(false)>
-                                                        {tr!(i18n, "common.cancel")}
-                                                    </button>
-                                                    <button type="submit" class="btn btn-primary btn-xs rounded-full" disabled=move || busy.get()>
-                                                        <Icon kind=IconKind::Save size=12 />
-                                                        {tr!(i18n, "common.save")}
-                                                    </button>
-                                                </div>
-                                            </form>
-                                        </Show>
 
                                         {if sh_list.is_empty() {
                                             view! {
@@ -2016,7 +1924,6 @@ pub fn ProjectDetailPanel(
                                                                                 disabled=move || busy.get()
                                                                                 on:click=move |_| approve_stakeholder(sid_app.get_value(), email_app.get_value())
                                                                             >
-                                                                                <Icon kind=IconKind::Check size=11 />
                                                                                 {tr!(i18n, "projects.approveBtn")}
                                                                             </button>
                                                                         })}
@@ -2025,7 +1932,7 @@ pub fn ProjectDetailPanel(
                                                                             class="btn btn-secondary btn-xs rounded-full"
                                                                             on:click=move |_| s_edit.with_value(|sh| open_edit_stakeholder(sh))
                                                                         >
-                                                                            <Icon kind=IconKind::Edit size=11 />
+                                                                            {tr!(i18n, "common.edit")}
                                                                         </button>
                                                                         <Show
                                                                             when=move || confirm_delete_stakeholder.get().as_deref() == Some(sid_del_chk.get_value().as_str())
@@ -2085,54 +1992,10 @@ pub fn ProjectDetailPanel(
                                                     class="btn btn-primary btn-xs rounded-full"
                                                     on:click=move |_| open_new_memory()
                                                 >
-                                                    <Icon kind=IconKind::Plus size=12 />
                                                     {tr!(i18n, "projects.addMemoryBtn")}
                                                 </button>
                                             </Show>
                                         </div>
-
-                                        <Show when=move || mem_form_open.get()>
-                                            <form
-                                                class="p-4 flex-col gap-3"
-                                                style="border-radius: var(--radius-md); background: var(--bg-tertiary); border: 1px solid var(--border-color);"
-                                                on:submit=on_save_memory
-                                            >
-                                                <div class="flex gap-2 flex-wrap items-center">
-                                                    <CustomSelect
-                                                        compact=true
-                                                        style="width: 210px;"
-                                                        options=Signal::derive(move || vec![
-                                                            SelectOption::new("routing_positive", i18n.t("projects.memoryType.routingPositive")),
-                                                            SelectOption::new("routing_negative", i18n.t("projects.memoryType.routingNegative")),
-                                                            SelectOption::new("terminology", i18n.t("projects.memoryType.terminology")),
-                                                            SelectOption::new("decision", i18n.t("projects.memoryType.decision")),
-                                                            SelectOption::new("stakeholder_rule", i18n.t("projects.memoryType.stakeholderRule")),
-                                                            SelectOption::new("user_preference", i18n.t("projects.memoryType.userPreference")),
-                                                        ])
-                                                        value=mem_type
-                                                        on_change=Callback::new(move |v: String| mem_type.set(v))
-                                                    />
-                                                    <input
-                                                        type="text"
-                                                        class="form-input"
-                                                        style="flex: 1; min-width: 220px;"
-                                                        required=true
-                                                        placeholder=move || i18n.t("projects.memorySummaryPlaceholder")
-                                                        prop:value=move || mem_summary.get()
-                                                        on:input=move |ev| mem_summary.set(event_target_value(&ev))
-                                                    />
-                                                </div>
-                                                <div class="flex items-center justify-end gap-2">
-                                                    <button type="button" class="btn btn-ghost btn-xs rounded-full" on:click=move |_| mem_form_open.set(false)>
-                                                        {tr!(i18n, "common.cancel")}
-                                                    </button>
-                                                    <button type="submit" class="btn btn-primary btn-xs rounded-full" disabled=move || busy.get()>
-                                                        <Icon kind=IconKind::Save size=12 />
-                                                        {tr!(i18n, "common.save")}
-                                                    </button>
-                                                </div>
-                                            </form>
-                                        </Show>
 
                                         {if facts.is_empty() {
                                             view! {
@@ -2195,7 +2058,7 @@ pub fn ProjectDetailPanel(
                                                                             class="btn btn-secondary btn-xs rounded-full"
                                                                             on:click=move |_| m_edit.with_value(|mf| open_edit_memory(mf))
                                                                         >
-                                                                            <Icon kind=IconKind::Edit size=11 />
+                                                                            {tr!(i18n, "common.edit")}
                                                                         </button>
                                                                         <Show
                                                                             when=move || confirm_delete_mem.get().as_deref() == Some(mid_del_chk.get_value().as_str())
@@ -2259,10 +2122,10 @@ pub fn ProjectDetailPanel(
             // Edit Project Modal
             <Show when=move || edit_proj_open.get()>
                 <div class="modal-backdrop-resp" on:click=move |_| edit_proj_open.set(false)>
-                    <div class="modal-panel-resp glass-panel" style="width: 500px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 500px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">{tr!(i18n, "projects.editProjectTitle")}</h3>
-                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| edit_proj_open.set(false)>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| edit_proj_open.set(false)>
                                 <Icon kind=IconKind::X size=16 />
                             </button>
                         </div>
@@ -2323,7 +2186,6 @@ pub fn ProjectDetailPanel(
                                     {tr!(i18n, "common.cancel")}
                                 </button>
                                 <button type="submit" class="btn btn-primary btn-sm rounded-full" disabled=move || busy.get()>
-                                    <Icon kind=IconKind::Save size=13 />
                                     {tr!(i18n, "common.save")}
                                 </button>
                             </div>
@@ -2335,10 +2197,10 @@ pub fn ProjectDetailPanel(
             // Merge Project Modal
             <Show when=move || merge_proj_open.get()>
                 <div class="modal-backdrop-resp" on:click=move |_| merge_proj_open.set(false)>
-                    <div class="modal-panel-resp glass-panel" style="width: 460px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 460px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">{tr!(i18n, "projects.mergeProjectTitle")}</h3>
-                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| merge_proj_open.set(false)>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| merge_proj_open.set(false)>
                                 <Icon kind=IconKind::X size=16 />
                             </button>
                         </div>
@@ -2367,7 +2229,6 @@ pub fn ProjectDetailPanel(
                                     class="btn btn-primary btn-sm rounded-full"
                                     disabled=move || busy.get() || merge_target_pid.get().trim().is_empty()
                                 >
-                                    <Icon kind=IconKind::GitBranch size=13 />
                                     {tr!(i18n, "projects.mergeConfirmBtn")}
                                 </button>
                             </div>
@@ -2379,7 +2240,7 @@ pub fn ProjectDetailPanel(
             // Create / Edit Subtask Modal
             <Show when=move || subtask_modal_open.get()>
                 <div class="modal-backdrop-resp" on:click=move |_| subtask_modal_open.set(false)>
-                    <div class="modal-panel-resp glass-panel" style="width: 520px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 520px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">
                                 {move || if editing_subtask_id.get().is_some() {
@@ -2388,7 +2249,7 @@ pub fn ProjectDetailPanel(
                                     i18n.t("projects.newSubtaskTitle")
                                 }}
                             </h3>
-                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| subtask_modal_open.set(false)>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| subtask_modal_open.set(false)>
                                 <Icon kind=IconKind::X size=16 />
                             </button>
                         </div>
@@ -2475,7 +2336,6 @@ pub fn ProjectDetailPanel(
                                     {tr!(i18n, "common.cancel")}
                                 </button>
                                 <button type="submit" class="btn btn-primary btn-sm rounded-full" disabled=move || busy.get()>
-                                    <Icon kind=IconKind::Save size=13 />
                                     {tr!(i18n, "common.save")}
                                 </button>
                             </div>
@@ -2487,10 +2347,10 @@ pub fn ProjectDetailPanel(
             // Merge Subtask Modal
             <Show when=move || merge_subtask_src.get().is_some()>
                 <div class="modal-backdrop-resp" on:click=move |_| merge_subtask_src.set(None)>
-                    <div class="modal-panel-resp glass-panel" style="width: 460px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 460px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">{tr!(i18n, "projects.mergeSubtaskTitle")}</h3>
-                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| merge_subtask_src.set(None)>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| merge_subtask_src.set(None)>
                                 <Icon kind=IconKind::X size=16 />
                             </button>
                         </div>
@@ -2528,8 +2388,188 @@ pub fn ProjectDetailPanel(
                                     class="btn btn-primary btn-sm rounded-full"
                                     disabled=move || busy.get() || merge_subtask_target.get().trim().is_empty()
                                 >
-                                    <Icon kind=IconKind::GitBranch size=13 />
                                     {tr!(i18n, "projects.mergeConfirmBtn")}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            </Show>
+
+            // Edit Living Brief Modal
+            <Show when=move || editing_brief.get()>
+                <div class="modal-backdrop-resp" on:click=move |_| editing_brief.set(false)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 560px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                        <div class="modal-header-resp">
+                            <h3 class="m-0">{tr!(i18n, "projects.livingBriefTitle")}</h3>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| editing_brief.set(false)>
+                                <Icon kind=IconKind::X size=16 />
+                            </button>
+                        </div>
+                        <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                            <textarea
+                                class="form-input"
+                                rows="8"
+                                placeholder=move || i18n.t("projects.livingBriefPlaceholder")
+                                prop:value=move || brief_draft.get()
+                                on:input=move |ev| brief_draft.set(event_target_value(&ev))
+                            />
+                            <div class="flex items-center justify-end gap-2 pt-2">
+                                <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm rounded-full"
+                                    on:click=move |_| editing_brief.set(false)
+                                >
+                                    {tr!(i18n, "common.cancel")}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm rounded-full"
+                                    disabled=move || busy.get()
+                                    on:click=on_save_brief
+                                >
+                                    {tr!(i18n, "common.save")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </Show>
+
+            // Add / Edit Stakeholder Modal
+            <Show when=move || st_form_open.get()>
+                <div class="modal-backdrop-resp" on:click=move |_| st_form_open.set(false)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 520px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                        <div class="modal-header-resp">
+                            <h3 class="m-0">
+                                {move || if editing_stakeholder_id.get().is_some() {
+                                    i18n.t("projects.editStakeholderTitle")
+                                } else {
+                                    i18n.t("projects.addStakeholderBtn")
+                                }}
+                            </h3>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| st_form_open.set(false)>
+                                <Icon kind=IconKind::X size=16 />
+                            </button>
+                        </div>
+                        <form class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;" on:submit=on_save_stakeholder>
+                            <div class="flex gap-2 flex-wrap">
+                                <div class="flex-col gap-1" style="flex: 1; min-width: 200px;">
+                                    <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.stakeholderEmailPlaceholder")}</label>
+                                    <input
+                                        type="email"
+                                        class="form-input"
+                                        required=true
+                                        placeholder=move || i18n.t("projects.stakeholderEmailPlaceholder")
+                                        prop:value=move || sh_email.get()
+                                        on:input=move |ev| sh_email.set(event_target_value(&ev))
+                                    />
+                                </div>
+                                <div class="flex-col gap-1" style="flex: 1; min-width: 180px;">
+                                    <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.stakeholderNamePlaceholder")}</label>
+                                    <input
+                                        type="text"
+                                        class="form-input"
+                                        placeholder=move || i18n.t("projects.stakeholderNamePlaceholder")
+                                        prop:value=move || sh_name.get()
+                                        on:input=move |ev| sh_name.set(event_target_value(&ev))
+                                    />
+                                </div>
+                            </div>
+                            <div class="flex gap-2 flex-wrap">
+                                <div class="flex-col gap-1" style="flex: 1; min-width: 180px;">
+                                    <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.stakeholderRolePlaceholder")}</label>
+                                    <input
+                                        type="text"
+                                        class="form-input"
+                                        placeholder=move || i18n.t("projects.stakeholderRolePlaceholder")
+                                        prop:value=move || sh_role.get()
+                                        on:input=move |ev| sh_role.set(event_target_value(&ev))
+                                    />
+                                </div>
+                                <div class="flex-col gap-1" style="flex: 1; min-width: 180px;">
+                                    <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.stakeholderOrgPlaceholder")}</label>
+                                    <input
+                                        type="text"
+                                        class="form-input"
+                                        placeholder=move || i18n.t("projects.stakeholderOrgPlaceholder")
+                                        prop:value=move || sh_org.get()
+                                        on:input=move |ev| sh_org.set(event_target_value(&ev))
+                                    />
+                                </div>
+                            </div>
+                            <div class="flex-col gap-1">
+                                <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.stakeholderNotesPlaceholder")}</label>
+                                <textarea
+                                    class="form-input"
+                                    rows="3"
+                                    placeholder=move || i18n.t("projects.stakeholderNotesPlaceholder")
+                                    prop:value=move || sh_notes.get()
+                                    on:input=move |ev| sh_notes.set(event_target_value(&ev))
+                                />
+                            </div>
+                            <div class="flex items-center justify-end gap-2 pt-2">
+                                <button type="button" class="btn btn-ghost btn-sm rounded-full" on:click=move |_| st_form_open.set(false)>
+                                    {tr!(i18n, "common.cancel")}
+                                </button>
+                                <button type="submit" class="btn btn-primary btn-sm rounded-full" disabled=move || busy.get()>
+                                    {tr!(i18n, "common.save")}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            </Show>
+
+            // Add / Edit Memory & Rules Modal
+            <Show when=move || mem_form_open.get()>
+                <div class="modal-backdrop-resp" on:click=move |_| mem_form_open.set(false)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 520px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                        <div class="modal-header-resp">
+                            <h3 class="m-0">
+                                {move || if editing_mem_id.get().is_some() {
+                                    i18n.t("projects.editMemoryTitle")
+                                } else {
+                                    i18n.t("projects.addMemoryBtn")
+                                }}
+                            </h3>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| mem_form_open.set(false)>
+                                <Icon kind=IconKind::X size=16 />
+                            </button>
+                        </div>
+                        <form class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;" on:submit=on_save_memory>
+                            <div class="flex-col gap-1">
+                                <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.subtabMemory")}</label>
+                                <CustomSelect
+                                    options=Signal::derive(move || vec![
+                                        SelectOption::new("routing_positive", i18n.t("projects.memoryType.routingPositive")),
+                                        SelectOption::new("routing_negative", i18n.t("projects.memoryType.routingNegative")),
+                                        SelectOption::new("terminology", i18n.t("projects.memoryType.terminology")),
+                                        SelectOption::new("decision", i18n.t("projects.memoryType.decision")),
+                                        SelectOption::new("stakeholder_rule", i18n.t("projects.memoryType.stakeholderRule")),
+                                        SelectOption::new("user_preference", i18n.t("projects.memoryType.userPreference")),
+                                    ])
+                                    value=mem_type
+                                    on_change=Callback::new(move |v: String| mem_type.set(v))
+                                />
+                            </div>
+                            <div class="flex-col gap-1">
+                                <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.memorySummaryPlaceholder")}</label>
+                                <textarea
+                                    class="form-input"
+                                    rows="4"
+                                    required=true
+                                    placeholder=move || i18n.t("projects.memorySummaryPlaceholder")
+                                    prop:value=move || mem_summary.get()
+                                    on:input=move |ev| mem_summary.set(event_target_value(&ev))
+                                />
+                            </div>
+                            <div class="flex items-center justify-end gap-2 pt-2">
+                                <button type="button" class="btn btn-ghost btn-sm rounded-full" on:click=move |_| mem_form_open.set(false)>
+                                    {tr!(i18n, "common.cancel")}
+                                </button>
+                                <button type="submit" class="btn btn-primary btn-sm rounded-full" disabled=move || busy.get()>
+                                    {tr!(i18n, "common.save")}
                                 </button>
                             </div>
                         </form>
@@ -2539,11 +2579,11 @@ pub fn ProjectDetailPanel(
 
             // Full EmailViewer Modal (optional deeper reader right inside Projects)
             <Show when=move || modal_email_id.get().is_some()>
-                <div class="modal-backdrop-resp">
-                    <div class="modal-panel-resp glass-panel" style="width: 920px; max-width: 96vw; height: 86vh;">
+                <div class="modal-backdrop-resp" on:click=move |_| modal_email_id.set(None)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 920px; max-width: 96vw; height: 86vh;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">{tr!(i18n, "actions.viewEmail")}</h3>
-                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| modal_email_id.set(None)>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| modal_email_id.set(None)>
                                 <Icon kind=IconKind::X size=16 />
                             </button>
                         </div>

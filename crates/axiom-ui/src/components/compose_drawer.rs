@@ -17,10 +17,70 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use gloo_timers::future::TimeoutFuture;
 use js_sys::{ArrayBuffer, Uint8Array};
 use leptos::prelude::*;
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 const DRAFT_STORAGE_KEY: &str = "axiom_compose_autosave";
+const FORWARD_DRAFT_STORAGE_PREFIX: &str = "axiom_forward_draft_";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SavedComposeDraft {
+    #[serde(default)]
+    account_id: String,
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    cc: String,
+    #[serde(default)]
+    bcc: String,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    body_md: String,
+}
+
+fn load_saved_send_draft() -> Option<SavedComposeDraft> {
+    let raw = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|ls| ls.get_item(DRAFT_STORAGE_KEY).ok().flatten())?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<SavedComposeDraft>(&raw) {
+        Some(parsed)
+    } else {
+        // Backward compatibility with legacy plain-text body autosave
+        Some(SavedComposeDraft {
+            body_md: raw,
+            ..Default::default()
+        })
+    }
+}
+
+fn clear_saved_send_draft() {
+    if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = ls.remove_item(DRAFT_STORAGE_KEY);
+    }
+}
+
+fn forward_draft_key(email_id: &str) -> String {
+    format!("{FORWARD_DRAFT_STORAGE_PREFIX}{email_id}")
+}
+
+fn load_saved_forward_draft(email_id: &str) -> Option<String> {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|ls| ls.get_item(&forward_draft_key(email_id)).ok().flatten())
+        .filter(|s| !s.is_empty())
+}
+
+fn clear_saved_forward_draft(email_id: &str) {
+    if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = ls.remove_item(&forward_draft_key(email_id));
+    }
+}
 
 fn parse_recipient_list(raw: &str) -> Vec<RecipientDto> {
     raw.split([',', ';'])
@@ -73,11 +133,94 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
     let orig_email = RwSignal::new(Option::<EmailDetailDto>::None);
     let quote_expanded = RwSignal::new(true);
     let preview_mode = RwSignal::new(false);
+    let confirm_discard = RwSignal::new(false);
+
+    let is_draft_dirty = move || -> bool {
+        let Some(payload) = launch.get_untracked() else {
+            return false;
+        };
+        if !attachments.get_untracked().is_empty() {
+            return true;
+        }
+        let body = body_md.get_untracked();
+        match payload.mode {
+            ComposeMode::Send => {
+                !to_str.get_untracked().trim().is_empty()
+                    || !cc_str.get_untracked().trim().is_empty()
+                    || !bcc_str.get_untracked().trim().is_empty()
+                    || !subject.get_untracked().trim().is_empty()
+                    || !body.trim().is_empty()
+            }
+            ComposeMode::Reply | ComposeMode::ReplyAll => {
+                body != last_saved_reply.get_untracked()
+            }
+            ComposeMode::Forward => {
+                !to_str.get_untracked().trim().is_empty()
+                    || !cc_str.get_untracked().trim().is_empty()
+                    || !bcc_str.get_untracked().trim().is_empty()
+                    || !body.trim().is_empty()
+            }
+        }
+    };
+
+    let request_close = move || {
+        if is_draft_dirty() {
+            confirm_discard.set(true);
+        } else {
+            confirm_discard.set(false);
+            launch.set(None);
+        }
+    };
+
+    let discard_and_close = move || {
+        if let Some(payload) = launch.get_untracked() {
+            match payload.mode {
+                ComposeMode::Send => clear_saved_send_draft(),
+                ComposeMode::Forward => {
+                    if let Some(ref eid) = payload.email_id {
+                        clear_saved_forward_draft(eid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        confirm_discard.set(false);
+        attachments.set(Vec::new());
+        launch.set(None);
+    };
+
+    // Handle Escape inside ComposeDrawer so dirty drafts always trigger confirmation (SYN-039).
+    Effect::new(move |_| {
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let key_cb = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
+            move |ev: web_sys::KeyboardEvent| {
+                if ev.key() == "Escape" && launch.get_untracked().is_some() {
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    if confirm_discard.get_untracked() {
+                        confirm_discard.set(false);
+                    } else {
+                        request_close();
+                    }
+                }
+            },
+        );
+        let _ = win.add_event_listener_with_callback("keydown", key_cb.as_ref().unchecked_ref());
+        let key_fn = key_cb.into_js_value();
+        on_cleanup(move || {
+            if let Some(w) = web_sys::window() {
+                let _ = w.remove_event_listener_with_callback("keydown", key_fn.unchecked_ref());
+            }
+        });
+    });
 
     Effect::new(move |_| {
         if let Some(payload) = launch.get() {
             err_msg.set(None);
             info_msg.set(None);
+            confirm_discard.set(false);
             attachments.set(Vec::new());
             orig_email.set(None);
             quote_expanded.set(true);
@@ -93,10 +236,31 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
             subject.set(payload.subject.clone());
 
             let initial_body_empty = payload.body_markdown.is_empty();
-            if payload.mode == ComposeMode::Send && initial_body_empty {
-                let saved = web_sys::window()
-                    .and_then(|w| w.local_storage().ok().flatten())
-                    .and_then(|ls| ls.get_item(DRAFT_STORAGE_KEY).ok().flatten())
+            let mut preset_aid = payload.account_id.clone().unwrap_or_default();
+            if payload.mode == ComposeMode::Send
+                && initial_body_empty
+                && payload.to.trim().is_empty()
+                && payload.cc.trim().is_empty()
+                && payload.subject.trim().is_empty()
+            {
+                if let Some(saved) = load_saved_send_draft() {
+                    if preset_aid.is_empty() && !saved.account_id.is_empty() {
+                        preset_aid = saved.account_id;
+                    }
+                    to_str.set(saved.to);
+                    cc_str.set(saved.cc);
+                    bcc_str.set(saved.bcc);
+                    subject.set(saved.subject);
+                    body_md.set(saved.body_md);
+                } else {
+                    body_md.set(String::new());
+                }
+                last_saved_reply.set(String::new());
+            } else if payload.mode == ComposeMode::Forward && initial_body_empty {
+                let saved = payload
+                    .email_id
+                    .as_deref()
+                    .and_then(load_saved_forward_draft)
                     .unwrap_or_default();
                 body_md.set(saved);
                 last_saved_reply.set(String::new());
@@ -105,7 +269,6 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                 last_saved_reply.set(payload.body_markdown.clone());
             }
 
-            let preset_aid = payload.account_id.clone().unwrap_or_default();
             account_id.set(preset_aid.clone());
             let target_eid = payload.email_id.clone();
             let launch_mode = payload.mode;
@@ -156,16 +319,50 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
         }
     });
 
-    // Auto-save new compose body to localStorage
+    // Auto-save full Send draft JSON and Forward body draft to localStorage (SYN-039)
     Effect::new(move |_| {
-        let is_new = launch
-            .get()
-            .map(|p| p.mode == ComposeMode::Send)
-            .unwrap_or(false);
+        let payload_opt = launch.get();
+        let aid = account_id.get();
+        let to = to_str.get();
+        let cc = cc_str.get();
+        let bcc = bcc_str.get();
+        let subj = subject.get();
         let body = body_md.get();
-        if is_new {
-            if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-                let _ = ls.set_item(DRAFT_STORAGE_KEY, &body);
+        let Some(payload) = payload_opt else {
+            return;
+        };
+        if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            match payload.mode {
+                ComposeMode::Send => {
+                    if to.trim().is_empty()
+                        && cc.trim().is_empty()
+                        && bcc.trim().is_empty()
+                        && subj.trim().is_empty()
+                        && body.trim().is_empty()
+                    {
+                        let _ = ls.remove_item(DRAFT_STORAGE_KEY);
+                    } else if let Ok(json_str) = serde_json::to_string(&SavedComposeDraft {
+                        account_id: aid,
+                        to,
+                        cc,
+                        bcc,
+                        subject: subj,
+                        body_md: body,
+                    }) {
+                        let _ = ls.set_item(DRAFT_STORAGE_KEY, &json_str);
+                    }
+                }
+                ComposeMode::Forward => {
+                    if let Some(ref eid) = payload.email_id {
+                        let key = forward_draft_key(eid);
+                        if body.trim().is_empty() {
+                            let _ = ls.remove_item(&key);
+                        } else {
+                            let _ = ls.set_item(&key, &body);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     });
@@ -455,7 +652,7 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                     .await
                 }
                 ComposeMode::Reply | ComposeMode::ReplyAll => {
-                    let eid = payload.email_id.unwrap_or_default();
+                    let eid = payload.email_id.as_deref().unwrap_or_default();
                     api_post_json::<ComposeQueuedResponse, _>(
                         &format!("/compose/reply/{eid}"),
                         &ComposeReplyRequest {
@@ -468,7 +665,7 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                     .await
                 }
                 ComposeMode::Forward => {
-                    let eid = payload.email_id.unwrap_or_default();
+                    let eid = payload.email_id.as_deref().unwrap_or_default();
                     api_post_json::<ComposeQueuedResponse, _>(
                         &format!("/compose/forward/{eid}"),
                         &ComposeForwardRequest {
@@ -488,13 +685,14 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
             match res {
                 Ok(queued) => {
                     if payload.mode == ComposeMode::Send {
-                        if let Some(ls) =
-                            web_sys::window().and_then(|w| w.local_storage().ok().flatten())
-                        {
-                            let _ = ls.remove_item(DRAFT_STORAGE_KEY);
+                        clear_saved_send_draft();
+                    } else if payload.mode == ComposeMode::Forward {
+                        if let Some(ref eid) = payload.email_id {
+                            clear_saved_forward_draft(eid);
                         }
                     }
                     undo_ctx.push_queued(&queued, &subj);
+                    confirm_discard.set(false);
                     launch.set(None);
                 }
                 Err(e) => err_msg.set(Some(e)),
@@ -562,8 +760,13 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
 
     view! {
         <Show when=move || launch.get().is_some()>
-            <div class="compose-backdrop">
-                <div class="compose-drawer glass-panel">
+            <div class="compose-backdrop" on:click=move |_| request_close()>
+                <div
+                    class="compose-drawer glass-panel"
+                    role="dialog"
+                    aria-modal="true"
+                    on:click=move |ev| ev.stop_propagation()
+                >
                     <div class="modal-header-resp">
                         <div class="flex items-center gap-2">
                             <Icon kind=IconKind::PenSquare size=18 style="color: var(--accent-primary);" />
@@ -576,12 +779,38 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                                 }}
                             </h3>
                         </div>
-                        <button type="button" class="btn btn-ghost" on:click=move |_| launch.set(None)>
+                        <button
+                            type="button"
+                            class="btn btn-ghost"
+                            aria-label=move || i18n.t("common.close")
+                            on:click=move |_| request_close()
+                        >
                             <Icon kind=IconKind::X size=18 />
                         </button>
                     </div>
 
                     <div class="modal-body-resp flex-col gap-3">
+                        <Show when=move || confirm_discard.get()>
+                            <div class="alert alert-warning flex items-center justify-between gap-2 flex-wrap" role="alert">
+                                <span class="text-xs font-medium">{tr!(i18n, "compose.unsavedDiscardPrompt")}</span>
+                                <div class="flex items-center gap-2">
+                                    <button
+                                        type="button"
+                                        class="btn btn-secondary btn-xs rounded-full"
+                                        on:click=move |_| confirm_discard.set(false)
+                                    >
+                                        {tr!(i18n, "compose.keepEditingBtn")}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn btn-danger btn-xs rounded-full"
+                                        on:click=move |_| discard_and_close()
+                                    >
+                                        {tr!(i18n, "compose.discardBtn")}
+                                    </button>
+                                </div>
+                            </div>
+                        </Show>
                         <Show when=move || err_msg.get().is_some()>
                             <div class="alert alert-error">
                                 {move || err_msg.get().unwrap_or_default()}
@@ -715,7 +944,6 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                                         class=move || if !preview_mode.get() { "btn btn-primary btn-xs rounded-full text-xs" } else { "btn btn-ghost btn-xs rounded-full text-xs" }
                                         on:click=move |_| preview_mode.set(false)
                                     >
-                                        <Icon kind=IconKind::Edit size=11 />
                                         {tr!(i18n, "compose.tabEdit")}
                                     </button>
                                     <button
@@ -723,7 +951,6 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                                         class=move || if preview_mode.get() { "btn btn-primary btn-xs rounded-full text-xs" } else { "btn btn-ghost btn-xs rounded-full text-xs" }
                                         on:click=move |_| preview_mode.set(true)
                                     >
-                                        <Icon kind=IconKind::Eye size=11 />
                                         {tr!(i18n, "compose.tabOutlookPreview")}
                                     </button>
                                 </div>
@@ -814,7 +1041,6 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                                     on:click=move |_| quote_expanded.update(|v| *v = !*v)
                                 >
                                     <span class="flex items-center gap-1 font-medium text-secondary">
-                                        <Icon kind=IconKind::Reply size=12 />
                                         {tr!(i18n, "compose.quotedOriginal")}
                                     </span>
                                     <span class="text-muted">
@@ -856,7 +1082,6 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
 
                         <div class="flex items-center justify-between gap-2 flex-wrap">
                             <label class="btn btn-secondary btn-sm rounded-full text-xs cursor-pointer">
-                                <Icon kind=IconKind::Paperclip size=14 />
                                 {tr!(i18n, "compose.attachFiles")}
                                 <input type="file" multiple style="display: none;" on:change=on_file_pick />
                             </label>
@@ -886,11 +1111,10 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                             disabled=move || sending.get()
                             on:click=save_draft
                         >
-                            <Icon kind=IconKind::Save size=14 />
                             {tr!(i18n, "emailDetail.saveToDrafts")}
                         </button>
                         <div class="flex items-center gap-2">
-                            <button type="button" class="btn btn-ghost btn-sm rounded-full" on:click=move |_| launch.set(None)>
+                            <button type="button" class="btn btn-ghost btn-sm rounded-full" on:click=move |_| request_close()>
                                 {tr!(i18n, "common.cancel")}
                             </button>
                             <button
@@ -899,7 +1123,6 @@ pub fn ComposeDrawer(launch: RwSignal<Option<ComposeLaunchPayload>>) -> impl Int
                                 disabled=move || sending.get()
                                 on:click=submit_send
                             >
-                                <Icon kind=IconKind::Send size=15 />
                                 {move || if sending.get() { i18n.t("inbox.composeSending") } else { i18n.t("inbox.composeSend") }}
                             </button>
                         </div>

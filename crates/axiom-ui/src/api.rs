@@ -5,6 +5,10 @@ use js_sys::{Reflect, Uint8Array};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -15,6 +19,46 @@ use web_sys::{
 pub const API_BASE: &str = "/api";
 pub const TOKEN_STORAGE_KEY: &str = "axiom_token";
 pub const REFRESH_STORAGE_KEY: &str = "axiom_refresh_token";
+pub const TZ_OFFSET_STORAGE_KEY: &str = "axiom_tz_offset_minutes";
+
+pub fn store_timezone_offset_minutes(offset_minutes: i32) {
+    let clamped = offset_minutes.clamp(-720, 840);
+    if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = ls.set_item(TZ_OFFSET_STORAGE_KEY, &clamped.to_string());
+    }
+}
+
+pub fn current_timezone_offset_minutes() -> i32 {
+    if let Some(raw) = read_storage(TZ_OFFSET_STORAGE_KEY) {
+        if let Ok(parsed) = raw.parse::<i32>() {
+            return parsed.clamp(-720, 840);
+        }
+    }
+    let browser_mins = -(js_sys::Date::new_0().get_timezone_offset().round() as i32);
+    if (-720..=840).contains(&browser_mins) {
+        browser_mins
+    } else {
+        180
+    }
+}
+
+fn format_tz_label(offset_minutes: i32) -> String {
+    match offset_minutes {
+        180 => "TRT".to_string(),
+        0 => "UTC".to_string(),
+        mins => {
+            let sign = if mins >= 0 { '+' } else { '-' };
+            let abs = mins.unsigned_abs();
+            let hh = abs / 60;
+            let mm = abs % 60;
+            if mm == 0 {
+                format!("UTC{sign}{hh:02}")
+            } else {
+                format!("UTC{sign}{hh:02}:{mm:02}")
+            }
+        }
+    }
+}
 
 pub fn store_tokens(access: &str, refresh: &str) {
     if let Some(win) = web_sys::window() {
@@ -74,7 +118,91 @@ fn should_skip_refresh(path: &str) -> bool {
         || path == "/version"
 }
 
-async fn try_refresh_session() -> bool {
+struct RefreshFlightState {
+    in_flight: bool,
+    generation: u64,
+    last_result: bool,
+    waiters: Vec<Waker>,
+}
+
+thread_local! {
+    static REFRESH_FLIGHT: RefCell<RefreshFlightState> = const {
+        RefCell::new(RefreshFlightState {
+            in_flight: false,
+            generation: 0,
+            last_result: false,
+            waiters: Vec::new(),
+        })
+    };
+}
+
+struct RefreshWaiter {
+    target_gen: u64,
+}
+
+impl Future for RefreshWaiter {
+    type Output = bool;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        REFRESH_FLIGHT.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if !st.in_flight || st.generation != self.target_gen {
+                Poll::Ready(st.last_result)
+            } else {
+                st.waiters.push(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+    }
+}
+
+struct RefreshFlightGuard {
+    generation: u64,
+    completed: bool,
+}
+
+impl RefreshFlightGuard {
+    fn finish(mut self, ok: bool) -> bool {
+        self.completed = true;
+        let waiters = REFRESH_FLIGHT.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.generation == self.generation {
+                st.last_result = ok;
+                st.in_flight = false;
+                std::mem::take(&mut st.waiters)
+            } else {
+                Vec::new()
+            }
+        });
+        for w in waiters {
+            w.wake();
+        }
+        ok
+    }
+}
+
+impl Drop for RefreshFlightGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let waiters = REFRESH_FLIGHT.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.generation == self.generation && st.in_flight {
+                st.last_result = false;
+                st.in_flight = false;
+                std::mem::take(&mut st.waiters)
+            } else {
+                Vec::new()
+            }
+        });
+        for w in waiters {
+            w.wake();
+        }
+    }
+}
+
+async fn perform_refresh_request() -> bool {
     let url = format!("{API_BASE}/auth/refresh");
     let body = RefreshRequest {
         refresh_token: read_storage(REFRESH_STORAGE_KEY),
@@ -112,30 +240,73 @@ async fn try_refresh_session() -> bool {
     }
 }
 
-pub async fn api_get<T: DeserializeOwned>(path: &str) -> Result<T, String> {
+/// Single-flight `/auth/refresh` guard: concurrent 401 responses share one refresh POST
+/// so rotating refresh tokens are never invalidated by racing callers (SYN-038).
+async fn try_refresh_session() -> bool {
+    let existing_gen = REFRESH_FLIGHT.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.in_flight {
+            Some(st.generation)
+        } else {
+            st.in_flight = true;
+            st.generation = st.generation.wrapping_add(1);
+            None
+        }
+    });
+
+    if let Some(target_gen) = existing_gen {
+        return RefreshWaiter { target_gen }.await;
+    }
+
+    let my_gen = REFRESH_FLIGHT.with(|cell| cell.borrow().generation);
+    let guard = RefreshFlightGuard {
+        generation: my_gen,
+        completed: false,
+    };
+    let ok = perform_refresh_request().await;
+    guard.finish(ok)
+}
+
+async fn send_gloo_text_with_refresh(
+    method: Method,
+    path: &str,
+    json_payload: Option<&str>,
+) -> Result<String, String> {
+    let url = format!("{API_BASE}{path}");
     for attempt in 0..2 {
-        let url = format!("{API_BASE}{path}");
-        let req = attach_optional_bearer(
+        let mut builder = attach_optional_bearer(
             RequestBuilder::new(&url)
-                .method(Method::GET)
+                .method(method.clone())
                 .credentials(RequestCredentials::Include),
-        )
-        .build()
-        .map_err(|e| e.to_string())?;
+        );
+        let req = if let Some(payload) = json_payload {
+            builder = builder.header("Content-Type", "application/json");
+            builder.body(payload).map_err(|e| e.to_string())?
+        } else {
+            builder.build().map_err(|e| e.to_string())?
+        };
 
         let resp = req.send().await.map_err(|e| e.to_string())?;
         let status = resp.status();
         let text = resp.text().await.map_err(|e| e.to_string())?;
-        if status == 401 && attempt == 0 && !should_skip_refresh(path) && try_refresh_session().await
+        if status == 401
+            && attempt == 0
+            && !should_skip_refresh(path)
+            && try_refresh_session().await
         {
             continue;
         }
         if !(200..300).contains(&status) {
             return Err(extract_error_message(&text, status));
         }
-        return serde_json::from_str::<T>(&text).map_err(|e| format!("JSON parse error: {e}"));
+        return Ok(text);
     }
     Err("Unauthorized".to_string())
+}
+
+pub async fn api_get<T: DeserializeOwned>(path: &str) -> Result<T, String> {
+    let text = send_gloo_text_with_refresh(Method::GET, path, None).await?;
+    serde_json::from_str::<T>(&text).map_err(|e| format!("JSON parse error: {e}"))
 }
 
 pub async fn api_request_json<T: DeserializeOwned, B: Serialize>(
@@ -144,34 +315,12 @@ pub async fn api_request_json<T: DeserializeOwned, B: Serialize>(
     body: &B,
 ) -> Result<T, String> {
     let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
-    for attempt in 0..2 {
-        let url = format!("{API_BASE}{path}");
-        let req = attach_optional_bearer(
-            RequestBuilder::new(&url)
-                .method(method.clone())
-                .credentials(RequestCredentials::Include)
-                .header("Content-Type", "application/json"),
-        )
-        .body(payload.clone())
-        .map_err(|e| e.to_string())?;
-
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(|e| e.to_string())?;
-        if status == 401 && attempt == 0 && !should_skip_refresh(path) && try_refresh_session().await
-        {
-            continue;
-        }
-        if !(200..300).contains(&status) {
-            return Err(extract_error_message(&text, status));
-        }
-        if text.trim().is_empty() {
-            return serde_json::from_str::<T>("null").map_err(|e| e.to_string());
-        } else {
-            return serde_json::from_str::<T>(&text).map_err(|e| format!("JSON parse error: {e}"));
-        }
+    let text = send_gloo_text_with_refresh(method, path, Some(&payload)).await?;
+    if text.trim().is_empty() {
+        serde_json::from_str::<T>("null").map_err(|e| e.to_string())
+    } else {
+        serde_json::from_str::<T>(&text).map_err(|e| format!("JSON parse error: {e}"))
     }
-    Err("Unauthorized".to_string())
 }
 
 pub async fn api_post_json<T: DeserializeOwned, B: Serialize>(
@@ -202,46 +351,82 @@ pub async fn api_delete_json<T: DeserializeOwned, B: Serialize>(
     api_request_json(Method::DELETE, path, body).await
 }
 
-pub async fn api_download_blob(path: &str, suggested_filename: &str) -> Result<(), String> {
-    let win = web_sys::window().ok_or_else(|| "Missing browser window".to_string())?;
-    let url = format!("{API_BASE}{path}");
+async fn fetch_web_with_refresh(
+    win: &web_sys::Window,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&wasm_bindgen::JsValue>,
+    abort_signal: Option<&AbortSignal>,
+    error_prefix: &str,
+) -> Result<Option<WebResponse>, String> {
+    let rel_path = path.strip_prefix("/api").unwrap_or(path);
+    let url = format!("{API_BASE}{rel_path}");
 
-    let mut resp_opt: Option<WebResponse> = None;
     for attempt in 0..2 {
         let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
+        for (k, v) in extra_headers {
+            headers.set(k, v).map_err(|e| format!("{e:?}"))?;
+        }
         if let Some(tok) = read_storage(TOKEN_STORAGE_KEY) {
             headers
                 .set("Authorization", &format!("Bearer {tok}"))
                 .map_err(|e| format!("{e:?}"))?;
         }
+
         let init = RequestInit::new();
-        init.set_method("GET");
+        init.set_method(method);
         init.set_credentials(RequestCredentials::Include);
         init.set_headers(&headers);
+        if let Some(b) = body {
+            init.set_body(b);
+        }
+        if let Some(sig) = abort_signal {
+            init.set_signal(Some(sig));
+        }
 
         let req =
             WebRequest::new_with_str_and_init(&url, &init).map_err(|e| format!("{e:?}"))?;
-        let resp_js = JsFuture::from(win.fetch_with_request(&req))
-            .await
-            .map_err(|e| format!("Download failed: {e:?}"))?;
+        let resp_js = match JsFuture::from(win.fetch_with_request(&req)).await {
+            Ok(v) => v,
+            Err(e) => {
+                if abort_signal.is_some() && is_abort_js_error(&e) {
+                    return Ok(None);
+                }
+                return Err(format!("{error_prefix}: {e:?}"));
+            }
+        };
         let resp: WebResponse = resp_js.dyn_into().map_err(|e| format!("{e:?}"))?;
-        if resp.status() == 401 && attempt == 0 && try_refresh_session().await {
+        if resp.status() == 401
+            && attempt == 0
+            && !should_skip_refresh(rel_path)
+            && try_refresh_session().await
+        {
             continue;
         }
-        resp_opt = Some(resp);
-        break;
+        return Ok(Some(resp));
     }
 
-    let resp = resp_opt.ok_or_else(|| "Unauthorized".to_string())?;
+    Err("Unauthorized".to_string())
+}
+
+async fn check_web_response_ok(resp: &WebResponse) -> Result<(), String> {
+    if resp.ok() {
+        return Ok(());
+    }
     let status = resp.status();
-    if !resp.ok() {
-        let text_js = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
-            .await
-            .unwrap_or_else(|_| "".into());
-        let txt = text_js.as_string().unwrap_or_default();
-        return Err(extract_error_message(&txt, status));
-    }
+    let text_js = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
+        .await
+        .unwrap_or_else(|_| "".into());
+    let txt = text_js.as_string().unwrap_or_default();
+    Err(extract_error_message(&txt, status))
+}
 
+async fn trigger_blob_download(
+    win: &web_sys::Window,
+    resp: WebResponse,
+    filename: &str,
+) -> Result<(), String> {
     let blob_js = JsFuture::from(resp.blob().map_err(|e| format!("{e:?}"))?)
         .await
         .map_err(|e| format!("Blob conversion failed: {e:?}"))?;
@@ -253,7 +438,7 @@ pub async fn api_download_blob(path: &str, suggested_filename: &str) -> Result<(
         if let Ok(el) = doc.create_element("a") {
             if let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>() {
                 anchor.set_href(&obj_url);
-                anchor.set_download(suggested_filename);
+                anchor.set_download(filename);
                 if let Some(body) = doc.body() {
                     let _ = body.append_child(&anchor);
                     anchor.click();
@@ -266,6 +451,15 @@ pub async fn api_download_blob(path: &str, suggested_filename: &str) -> Result<(
     }
     let _ = web_sys::Url::revoke_object_url(&obj_url);
     Ok(())
+}
+
+pub async fn api_download_blob(path: &str, suggested_filename: &str) -> Result<(), String> {
+    let win = web_sys::window().ok_or_else(|| "Missing browser window".to_string())?;
+    let resp = fetch_web_with_refresh(&win, "GET", path, &[], None, None, "Download failed")
+        .await?
+        .ok_or_else(|| "Download aborted".to_string())?;
+    check_web_response_ok(&resp).await?;
+    trigger_blob_download(&win, resp, suggested_filename).await
 }
 
 pub async fn api_post_empty<T: DeserializeOwned>(path: &str) -> Result<T, String> {
@@ -328,44 +522,10 @@ pub fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
 
 pub async fn api_download_blob_auto(path: &str, fallback_filename: &str) -> Result<String, String> {
     let win = web_sys::window().ok_or_else(|| "Missing browser window".to_string())?;
-    let rel_path = path.strip_prefix("/api").unwrap_or(path);
-    let url = format!("{API_BASE}{rel_path}");
-
-    let mut resp_opt: Option<WebResponse> = None;
-    for attempt in 0..2 {
-        let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
-        if let Some(tok) = read_storage(TOKEN_STORAGE_KEY) {
-            headers
-                .set("Authorization", &format!("Bearer {tok}"))
-                .map_err(|e| format!("{e:?}"))?;
-        }
-        let init = RequestInit::new();
-        init.set_method("GET");
-        init.set_credentials(RequestCredentials::Include);
-        init.set_headers(&headers);
-
-        let req =
-            WebRequest::new_with_str_and_init(&url, &init).map_err(|e| format!("{e:?}"))?;
-        let resp_js = JsFuture::from(win.fetch_with_request(&req))
-            .await
-            .map_err(|e| format!("Download failed: {e:?}"))?;
-        let resp: WebResponse = resp_js.dyn_into().map_err(|e| format!("{e:?}"))?;
-        if resp.status() == 401 && attempt == 0 && try_refresh_session().await {
-            continue;
-        }
-        resp_opt = Some(resp);
-        break;
-    }
-
-    let resp = resp_opt.ok_or_else(|| "Unauthorized".to_string())?;
-    let status = resp.status();
-    if !resp.ok() {
-        let text_js = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
-            .await
-            .unwrap_or_else(|_| "".into());
-        let txt = text_js.as_string().unwrap_or_default();
-        return Err(extract_error_message(&txt, status));
-    }
+    let resp = fetch_web_with_refresh(&win, "GET", path, &[], None, None, "Download failed")
+        .await?
+        .ok_or_else(|| "Download aborted".to_string())?;
+    check_web_response_ok(&resp).await?;
 
     let resolved_name = resp
         .headers()
@@ -375,29 +535,7 @@ pub async fn api_download_blob_auto(path: &str, fallback_filename: &str) -> Resu
         .and_then(|cd| parse_content_disposition_filename(&cd))
         .unwrap_or_else(|| fallback_filename.to_string());
 
-    let blob_js = JsFuture::from(resp.blob().map_err(|e| format!("{e:?}"))?)
-        .await
-        .map_err(|e| format!("Blob conversion failed: {e:?}"))?;
-    let blob: web_sys::Blob = blob_js.dyn_into().map_err(|e| format!("{e:?}"))?;
-    let obj_url =
-        web_sys::Url::create_object_url_with_blob(&blob).map_err(|e| format!("{e:?}"))?;
-
-    if let Some(doc) = win.document() {
-        if let Ok(el) = doc.create_element("a") {
-            if let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>() {
-                anchor.set_href(&obj_url);
-                anchor.set_download(&resolved_name);
-                if let Some(body) = doc.body() {
-                    let _ = body.append_child(&anchor);
-                    anchor.click();
-                    let _ = body.remove_child(&anchor);
-                } else {
-                    anchor.click();
-                }
-            }
-        }
-    }
-    let _ = web_sys::Url::revoke_object_url(&obj_url);
+    trigger_blob_download(&win, resp, &resolved_name).await?;
     Ok(resolved_name)
 }
 
@@ -407,49 +545,20 @@ pub async fn api_post_download_blob_auto<B: Serialize>(
     fallback_filename: &str,
 ) -> Result<String, String> {
     let win = web_sys::window().ok_or_else(|| "Missing browser window".to_string())?;
-    let rel_path = path.strip_prefix("/api").unwrap_or(path);
-    let url = format!("{API_BASE}{rel_path}");
     let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
-
-    let mut resp_opt: Option<WebResponse> = None;
-    for attempt in 0..2 {
-        let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
-        headers
-            .set("Content-Type", "application/json")
-            .map_err(|e| format!("{e:?}"))?;
-        if let Some(tok) = read_storage(TOKEN_STORAGE_KEY) {
-            headers
-                .set("Authorization", &format!("Bearer {tok}"))
-                .map_err(|e| format!("{e:?}"))?;
-        }
-        let init = RequestInit::new();
-        init.set_method("POST");
-        init.set_credentials(RequestCredentials::Include);
-        init.set_headers(&headers);
-        init.set_body(&wasm_bindgen::JsValue::from_str(&payload));
-
-        let req =
-            WebRequest::new_with_str_and_init(&url, &init).map_err(|e| format!("{e:?}"))?;
-        let resp_js = JsFuture::from(win.fetch_with_request(&req))
-            .await
-            .map_err(|e| format!("Export failed: {e:?}"))?;
-        let resp: WebResponse = resp_js.dyn_into().map_err(|e| format!("{e:?}"))?;
-        if resp.status() == 401 && attempt == 0 && try_refresh_session().await {
-            continue;
-        }
-        resp_opt = Some(resp);
-        break;
-    }
-
-    let resp = resp_opt.ok_or_else(|| "Unauthorized".to_string())?;
-    let status = resp.status();
-    if !resp.ok() {
-        let text_js = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
-            .await
-            .unwrap_or_else(|_| "".into());
-        let txt = text_js.as_string().unwrap_or_default();
-        return Err(extract_error_message(&txt, status));
-    }
+    let js_body = wasm_bindgen::JsValue::from_str(&payload);
+    let resp = fetch_web_with_refresh(
+        &win,
+        "POST",
+        path,
+        &[("Content-Type", "application/json")],
+        Some(&js_body),
+        None,
+        "Export failed",
+    )
+    .await?
+    .ok_or_else(|| "Export aborted".to_string())?;
+    check_web_response_ok(&resp).await?;
 
     let resolved_name = resp
         .headers()
@@ -459,29 +568,7 @@ pub async fn api_post_download_blob_auto<B: Serialize>(
         .and_then(|cd| parse_content_disposition_filename(&cd))
         .unwrap_or_else(|| fallback_filename.to_string());
 
-    let blob_js = JsFuture::from(resp.blob().map_err(|e| format!("{e:?}"))?)
-        .await
-        .map_err(|e| format!("Blob conversion failed: {e:?}"))?;
-    let blob: web_sys::Blob = blob_js.dyn_into().map_err(|e| format!("{e:?}"))?;
-    let obj_url =
-        web_sys::Url::create_object_url_with_blob(&blob).map_err(|e| format!("{e:?}"))?;
-
-    if let Some(doc) = win.document() {
-        if let Ok(el) = doc.create_element("a") {
-            if let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>() {
-                anchor.set_href(&obj_url);
-                anchor.set_download(&resolved_name);
-                if let Some(body_el) = doc.body() {
-                    let _ = body_el.append_child(&anchor);
-                    anchor.click();
-                    let _ = body_el.remove_child(&anchor);
-                } else {
-                    anchor.click();
-                }
-            }
-        }
-    }
-    let _ = web_sys::Url::revoke_object_url(&obj_url);
+    trigger_blob_download(&win, resp, &resolved_name).await?;
     Ok(resolved_name)
 }
 
@@ -490,42 +577,24 @@ pub async fn api_post_form_data<T: DeserializeOwned>(
     form_data: &web_sys::FormData,
 ) -> Result<T, String> {
     let win = web_sys::window().ok_or_else(|| "Missing browser window".to_string())?;
-    let rel_path = path.strip_prefix("/api").unwrap_or(path);
-    let url = format!("{API_BASE}{rel_path}");
+    let resp = fetch_web_with_refresh(
+        &win,
+        "POST",
+        path,
+        &[],
+        Some(form_data.as_ref()),
+        None,
+        "Upload failed",
+    )
+    .await?
+    .ok_or_else(|| "Upload aborted".to_string())?;
+    check_web_response_ok(&resp).await?;
 
-    for attempt in 0..2 {
-        let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
-        if let Some(tok) = read_storage(TOKEN_STORAGE_KEY) {
-            headers
-                .set("Authorization", &format!("Bearer {tok}"))
-                .map_err(|e| format!("{e:?}"))?;
-        }
-        let init = RequestInit::new();
-        init.set_method("POST");
-        init.set_credentials(RequestCredentials::Include);
-        init.set_headers(&headers);
-        init.set_body(form_data.as_ref());
-
-        let req =
-            WebRequest::new_with_str_and_init(&url, &init).map_err(|e| format!("{e:?}"))?;
-        let resp_js = JsFuture::from(win.fetch_with_request(&req))
-            .await
-            .map_err(|e| format!("Upload failed: {e:?}"))?;
-        let resp: WebResponse = resp_js.dyn_into().map_err(|e| format!("{e:?}"))?;
-        let status = resp.status();
-        if status == 401 && attempt == 0 && try_refresh_session().await {
-            continue;
-        }
-        let text_js = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
-            .await
-            .map_err(|e| format!("{e:?}"))?;
-        let text = text_js.as_string().unwrap_or_default();
-        if !(200..300).contains(&status) {
-            return Err(extract_error_message(&text, status));
-        }
-        return serde_json::from_str::<T>(&text).map_err(|e| format!("JSON parse error: {e}"));
-    }
-    Err("Unauthorized".to_string())
+    let text_js = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let text = text_js.as_string().unwrap_or_default();
+    serde_json::from_str::<T>(&text).map_err(|e| format!("JSON parse error: {e}"))
 }
 
 pub fn copy_text_to_clipboard(text: &str) {
@@ -561,63 +630,24 @@ where
 {
     let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
     let win = web_sys::window().ok_or_else(|| "Missing browser window".to_string())?;
-    let url = format!("{API_BASE}{path}");
-
-    let mut resp_opt: Option<WebResponse> = None;
-    for attempt in 0..2 {
-        let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
-        headers
-            .set("Content-Type", "application/json")
-            .map_err(|e| format!("{e:?}"))?;
-        headers
-            .set("Accept", "text/event-stream")
-            .map_err(|e| format!("{e:?}"))?;
-        if let Some(tok) = read_storage(TOKEN_STORAGE_KEY) {
-            headers
-                .set("Authorization", &format!("Bearer {tok}"))
-                .map_err(|e| format!("{e:?}"))?;
-        }
-
-        let init = RequestInit::new();
-        init.set_method("POST");
-        init.set_credentials(RequestCredentials::Include);
-        init.set_headers(&headers);
-        init.set_body(&wasm_bindgen::JsValue::from_str(&payload));
-        if let Some(sig) = abort_signal {
-            init.set_signal(Some(sig));
-        }
-
-        let req =
-            WebRequest::new_with_str_and_init(&url, &init).map_err(|e| format!("{e:?}"))?;
-        let resp_js = match JsFuture::from(win.fetch_with_request(&req)).await {
-            Ok(v) => v,
-            Err(e) => {
-                if is_abort_js_error(&e) {
-                    return Ok(());
-                }
-                return Err(format!("Network error: {e:?}"));
-            }
-        };
-
-        let resp: WebResponse = resp_js.dyn_into().map_err(|e| format!("{e:?}"))?;
-        let status = resp.status();
-        if status == 401 && attempt == 0 && !should_skip_refresh(path) && try_refresh_session().await
-        {
-            continue;
-        }
-        resp_opt = Some(resp);
-        break;
-    }
-
-    let resp = resp_opt.ok_or_else(|| "Unauthorized".to_string())?;
-    let status = resp.status();
-    if !resp.ok() {
-        let text_js = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
-            .await
-            .unwrap_or_else(|_| "".into());
-        let txt = text_js.as_string().unwrap_or_default();
-        return Err(extract_error_message(&txt, status));
-    }
+    let js_body = wasm_bindgen::JsValue::from_str(&payload);
+    let Some(resp) = fetch_web_with_refresh(
+        &win,
+        "POST",
+        path,
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "text/event-stream"),
+        ],
+        Some(&js_body),
+        abort_signal,
+        "Network error",
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    check_web_response_ok(&resp).await?;
 
     let Some(body_stream) = resp.body() else {
         return Ok(());
@@ -686,52 +716,36 @@ where
 }
 
 pub async fn api_delete<T: DeserializeOwned>(path: &str) -> Result<T, String> {
-    for attempt in 0..2 {
-        let url = format!("{API_BASE}{path}");
-        let req = attach_optional_bearer(
-            RequestBuilder::new(&url)
-                .method(Method::DELETE)
-                .credentials(RequestCredentials::Include),
-        )
-        .build()
-        .map_err(|e| e.to_string())?;
-
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(|e| e.to_string())?;
-        if status == 401 && attempt == 0 && !should_skip_refresh(path) && try_refresh_session().await
-        {
-            continue;
-        }
-        if !(200..300).contains(&status) {
-            return Err(extract_error_message(&text, status));
-        }
-        if text.trim().is_empty() {
-            return serde_json::from_str::<T>("null").map_err(|e| e.to_string());
-        } else {
-            return serde_json::from_str::<T>(&text).map_err(|e| format!("JSON parse error: {e}"));
-        }
+    let text = send_gloo_text_with_refresh(Method::DELETE, path, None).await?;
+    if text.trim().is_empty() {
+        serde_json::from_str::<T>("null").map_err(|e| e.to_string())
+    } else {
+        serde_json::from_str::<T>(&text).map_err(|e| format!("JSON parse error: {e}"))
     }
-    Err("Unauthorized".to_string())
 }
 
+/// Formats an ISO-8601 / SQLite UTC timestamp in the user's configured local timezone
+/// (`AppPreferencesContext::timezone_offset_minutes`, persisted in localStorage, SYN-038).
 pub fn format_tr_datetime(iso: &str) -> String {
     let s = iso.trim();
     if s.is_empty() {
         return "—".to_string();
     }
-    let tr_offset = FixedOffset::east_opt(3 * 3600).unwrap();
+    let offset_mins = current_timezone_offset_minutes();
+    let offset = FixedOffset::east_opt(offset_mins * 60)
+        .unwrap_or_else(|| FixedOffset::east_opt(3 * 3600).unwrap());
+    let tz_label = format_tz_label(offset_mins);
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return format!(
-            "{} TRT",
-            dt.with_timezone(&tr_offset).format("%Y-%m-%d %H:%M:%S")
+            "{} {tz_label}",
+            dt.with_timezone(&offset).format("%Y-%m-%d %H:%M:%S")
         );
     }
     if let Ok(naive) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
         let utc_dt = Utc.from_utc_datetime(&naive);
         return format!(
-            "{} TRT",
-            utc_dt.with_timezone(&tr_offset).format("%Y-%m-%d %H:%M:%S")
+            "{} {tz_label}",
+            utc_dt.with_timezone(&offset).format("%Y-%m-%d %H:%M:%S")
         );
     }
     s.to_string()

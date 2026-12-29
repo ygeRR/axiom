@@ -13,13 +13,50 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 pub const OCR_PAGE_CONCURRENCY: usize = 3;
 pub const PDF_MAX_RENDER_EDGE_PX: f32 = 1650.0;
+
+static RE_SIG_CUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:signature|signatory|signed\s+on\s+behalf|imza|kaşe|kase|mühür|muhur|stamp|seal|adına\s+imzalanmıştır|yetkili)",
+    )
+    .expect("valid RE_SIG_CUE regex")
+});
+static RE_CID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\(cid:\d+\)").expect("valid RE_CID regex"));
+static RE_WATERMARK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(scanned\s+by\s+camscanner|camscanner|adobe\s+scan|genius\s+scan|tapscanner|fast\s+scanner)",
+    )
+    .expect("valid RE_WATERMARK regex")
+});
+static RE_FIN_FILENAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(financial|bilan|balance|budget|bütçe|butce|mali|fatura|invoice)")
+        .expect("valid RE_FIN_FILENAME regex")
+});
+static RE_ESIG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(elektronik\s+imza|e-imza|sayfa\s+\d+|page\s+\d+)")
+        .expect("valid RE_ESIG regex")
+});
+static RE_TESS_ROTATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)Rotate:\s*(-?\d+)").expect("valid RE_TESS_ROTATE regex"));
+static RE_TESS_CONF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)Orientation confidence:\s*([\d.]+)").expect("valid RE_TESS_CONF regex")
+});
+static RE_GIBBERISH_KW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:fatura|sözleşme|teklif|sipariş|ödeme|tarih|madde|sayfa|rapor|mali|gelir|gider|bilanço|toplam|türkiye|türk|ankara|istanbul|project|report|budget|invoice|contract|payment|total|december|statement|balance|sheet)",
+    )
+    .expect("valid RE_GIBBERISH_KW regex")
+});
+static RE_PAGE_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^--- Page (\d+)([^\n]*?)---").expect("valid RE_PAGE_HEADER regex")
+});
 
 #[async_trait]
 pub trait VisionOcrProvider: Send + Sync {
@@ -443,6 +480,16 @@ impl OcrService {
         let Ok(doc) = LoDocument::load_mem(pdf_bytes) else {
             return BTreeMap::new();
         };
+        Self::detect_hybrid_stamp_or_signature_pages_with_doc(&doc, digital_map)
+    }
+
+    fn detect_hybrid_stamp_or_signature_pages_with_doc(
+        doc: &LoDocument,
+        digital_map: &BTreeMap<usize, String>,
+    ) -> BTreeMap<usize, usize> {
+        if digital_map.is_empty() {
+            return BTreeMap::new();
+        }
         let pages = doc.get_pages();
         let page_count = pages.len();
         if page_count == 0 {
@@ -454,16 +501,11 @@ impl OcrService {
 
         for (&p_num_u32, &page_id) in &pages {
             let p_num = p_num_u32 as usize;
-            for img_id in collect_page_image_xobjects(&doc, page_id) {
+            for img_id in collect_page_image_xobjects(doc, page_id) {
                 entries.push((p_num, img_id));
                 obj_pages.entry(img_id).or_default().insert(p_num);
             }
         }
-
-        let sig_cue_re = Regex::new(
-            r"(?i)(?:signature|signatory|signed\s+on\s+behalf|imza|kaşe|kase|mühür|muhur|stamp|seal|adına\s+imzalanmıştır|yetkili)",
-        )
-        .unwrap();
 
         let mut hybrid_pages = BTreeMap::new();
         for (p_num, obj_id) in entries {
@@ -484,7 +526,7 @@ impl OcrService {
             if page_count <= 12
                 || p_num == 1
                 || p_num == page_count
-                || sig_cue_re.is_match(dig_text)
+                || RE_SIG_CUE.is_match(dig_text)
             {
                 *hybrid_pages.entry(p_num).or_insert(0) += 1;
             }
@@ -524,47 +566,114 @@ impl OcrService {
         user_id: Option<&str>,
         priority: TaskPriority,
     ) -> ProcessPdfResult {
-        let lopdf_count = LoDocument::load_mem(pdf_bytes)
-            .map(|d| d.get_pages().len())
-            .unwrap_or(0);
+        let target_set: Option<HashSet<usize>> =
+            only_pages.map(|slice| slice.iter().copied().collect());
+        let cached_blocks = existing_extracted_text
+            .filter(|_| target_set.is_some())
+            .map(parse_existing_page_blocks)
+            .unwrap_or_default();
+        let cached_page_nums: HashSet<usize> = cached_blocks.keys().copied().collect();
 
-        let pdf_vec = pdf_bytes.to_vec();
-        let raw_digital_pages = tokio::task::spawn_blocking(move || {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pdf_extract::extract_text_from_mem_by_pages(&pdf_vec).or_else(|_| {
-                    pdf_extract::extract_text_from_mem_by_pages_encrypted(&pdf_vec, "")
-                })
-            })) {
-                Ok(res) => res.unwrap_or_default(),
-                Err(_) => {
-                    tracing::warn!(
-                        "pdf_extract panicked during per-page PDF extraction; falling back to raster/OCR"
-                    );
-                    Vec::new()
+        // Consolidate `LoDocument::load_mem`, `pdf_extract`, and hybrid stamp/signature
+        // detection into a single `spawn_blocking` pass over one shared `Arc<Vec<u8>>`
+        // so the Tokio executor is never blocked and the PDF is only parsed once (SYN-032).
+        let pdf_shared: Arc<Vec<u8>> = Arc::new(pdf_bytes.to_vec());
+        let pdf_for_parse = Arc::clone(&pdf_shared);
+        let target_set_for_parse = target_set.clone();
+
+        struct PdfInitialParse {
+            page_count: usize,
+            fallback_text: String,
+            digital_map: BTreeMap<usize, String>,
+            hybrid_pages: BTreeMap<usize, usize>,
+        }
+
+        let parsed = tokio::task::spawn_blocking(move || {
+            let lo_doc = LoDocument::load_mem(&pdf_for_parse).ok();
+            let lopdf_count = lo_doc.as_ref().map(|d| d.get_pages().len()).unwrap_or(0);
+
+            let raw_digital_pages =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pdf_extract::extract_text_from_mem_by_pages(&pdf_for_parse).or_else(|_| {
+                        pdf_extract::extract_text_from_mem_by_pages_encrypted(&pdf_for_parse, "")
+                    })
+                })) {
+                    Ok(res) => res.unwrap_or_default(),
+                    Err(_) => {
+                        tracing::warn!(
+                            "pdf_extract panicked during per-page PDF extraction; falling back to raster/OCR"
+                        );
+                        Vec::new()
+                    }
+                };
+
+            let page_count = lopdf_count.max(raw_digital_pages.len());
+            if page_count == 0 {
+                let fallback_text =
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pdf_extract::extract_text_from_mem(&pdf_for_parse)
+                    })) {
+                        Ok(res) => res.unwrap_or_default().trim().to_string(),
+                        Err(_) => {
+                            tracing::warn!(
+                                "pdf_extract panicked during fallback PDF extraction; returning empty text"
+                            );
+                            String::new()
+                        }
+                    };
+                return PdfInitialParse {
+                    page_count: 0,
+                    fallback_text,
+                    digital_map: BTreeMap::new(),
+                    hybrid_pages: BTreeMap::new(),
+                };
+            }
+
+            let needs_processing = |p: usize| -> bool {
+                match &target_set_for_parse {
+                    None => true,
+                    Some(ts) => ts.contains(&p) || !cached_page_nums.contains(&p),
                 }
+            };
+
+            let mut digital_map: BTreeMap<usize, String> = BTreeMap::new();
+            for p in 1..=page_count {
+                if !needs_processing(p) {
+                    continue;
+                }
+                if let Some(raw) = raw_digital_pages.get(p - 1) {
+                    let t = raw.trim().to_string();
+                    if !t.is_empty() && !is_gibberish(&t) {
+                        digital_map.insert(p, t);
+                    }
+                }
+            }
+
+            let hybrid_pages = lo_doc
+                .as_ref()
+                .map(|doc| {
+                    Self::detect_hybrid_stamp_or_signature_pages_with_doc(doc, &digital_map)
+                })
+                .unwrap_or_default();
+
+            PdfInitialParse {
+                page_count,
+                fallback_text: String::new(),
+                digital_map,
+                hybrid_pages,
             }
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or(PdfInitialParse {
+            page_count: 0,
+            fallback_text: String::new(),
+            digital_map: BTreeMap::new(),
+            hybrid_pages: BTreeMap::new(),
+        });
 
-        let page_count = lopdf_count.max(raw_digital_pages.len());
+        let page_count = parsed.page_count;
         if page_count == 0 {
-            let pdf_vec_fb = pdf_bytes.to_vec();
-            let fallback = tokio::task::spawn_blocking(move || {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    pdf_extract::extract_text_from_mem(&pdf_vec_fb)
-                })) {
-                    Ok(res) => res.unwrap_or_default().trim().to_string(),
-                    Err(_) => {
-                        tracing::warn!(
-                            "pdf_extract panicked during fallback PDF extraction; returning empty text"
-                        );
-                        String::new()
-                    }
-                }
-            })
-            .await
-            .unwrap_or_default();
+            let fallback = parsed.fallback_text;
             let status = if !fallback.is_empty() && !Self::is_gibberish(&fallback) {
                 "completed"
             } else {
@@ -589,12 +698,6 @@ impl OcrService {
             };
         }
 
-        let target_set: Option<HashSet<usize>> =
-            only_pages.map(|slice| slice.iter().copied().collect());
-        let cached_blocks = existing_extracted_text
-            .filter(|_| target_set.is_some())
-            .map(parse_existing_page_blocks)
-            .unwrap_or_default();
         let needs_processing = |p: usize| -> bool {
             match &target_set {
                 None => true,
@@ -602,20 +705,8 @@ impl OcrService {
             }
         };
 
-        let mut digital_map: BTreeMap<usize, String> = BTreeMap::new();
-        for p in 1..=page_count {
-            if !needs_processing(p) {
-                continue;
-            }
-            if let Some(raw) = raw_digital_pages.get(p - 1) {
-                let t = raw.trim().to_string();
-                if !t.is_empty() && !is_gibberish(&t) {
-                    digital_map.insert(p, t);
-                }
-            }
-        }
-
-        let hybrid_pages = Self::detect_hybrid_stamp_or_signature_pages(pdf_bytes, &digital_map);
+        let digital_map = parsed.digital_map;
+        let hybrid_pages = parsed.hybrid_pages;
 
         let mut pages_needing_ocr: Vec<usize> = Vec::new();
         for p in 1..=page_count {
@@ -634,11 +725,12 @@ impl OcrService {
 
         let mut ocr_outcomes: HashMap<usize, PageOcrOutcome> = HashMap::new();
         if !pages_needing_ocr.is_empty() && (self.has_tesseract() || vision_ready) {
-            let pdf_vec = pdf_bytes.to_vec();
+            let pdf_for_render = Arc::clone(&pdf_shared);
             let pages_clone = pages_needing_ocr.clone();
             let rendered_pngs = tokio::task::spawn_blocking(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Self::render_pdf_pages_for_ocr(&pdf_vec, &pages_clone).unwrap_or_default()
+                    Self::render_pdf_pages_for_ocr(&pdf_for_render, &pages_clone)
+                        .unwrap_or_default()
                 }))
                 .unwrap_or_else(|_| {
                     tracing::warn!("hayro PDF rasterization panicked; returning empty pages");
@@ -960,18 +1052,42 @@ impl OcrService {
         let _permit = self.page_semaphore.acquire().await.ok();
 
         let raw_vec = image_bytes.to_vec();
+        let prepare_tmp_for_tesseract = self.has_tesseract() && self.tesseract_bin.is_some();
+        // Decode image ONCE inside `spawn_blocking` for both ink-density check and margin
+        // trimming, and perform temp PNG disk write in the same blocking pass (SYN-035).
         let prep = tokio::task::spawn_blocking(move || {
-            let density = calculate_ink_density(&raw_vec);
-            if density < 0.001 {
-                return None;
-            }
-            Some(trim_image_margins(&raw_vec))
+            let trimmed_png = match image::load_from_memory(&raw_vec) {
+                Ok(img) => {
+                    if calculate_ink_density_from_image(&img) < 0.001 {
+                        return None;
+                    }
+                    trim_image_margins_from_image(img, &raw_vec)
+                }
+                Err(_) => raw_vec,
+            };
+
+            let tmp_file = if prepare_tmp_for_tesseract {
+                match tempfile::Builder::new().suffix(".png").tempfile() {
+                    Ok(tmp) => {
+                        if std::fs::write(tmp.path(), &trimmed_png).is_ok() {
+                            Some(tmp)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            Some((trimmed_png, tmp_file))
         })
         .await
         .ok()
         .flatten();
 
-        let Some(trimmed_png) = prep else {
+        let Some((trimmed_png, tmp_file_opt)) = prep else {
             return PageOcrOutcome {
                 text: String::new(),
                 is_blank: true,
@@ -984,23 +1100,20 @@ impl OcrService {
         let mut suggested_rotation = 0;
 
         if self.has_tesseract() {
-            if let Some(ref tess_bin) = self.tesseract_bin {
-                if let Ok(tmp_file) = tempfile::Builder::new().suffix(".png").tempfile() {
-                    if std::fs::write(tmp_file.path(), &trimmed_png).is_ok() {
-                        let img_path = tmp_file.path().to_path_buf();
-                        let ocr_fut = run_tesseract_cli(
-                            tess_bin,
-                            self.tessdata_dir.as_deref(),
-                            &img_path,
-                            timeout_ms,
-                        );
-                        let osd_fut =
-                            run_tesseract_osd(tess_bin, self.tessdata_dir.as_deref(), &img_path);
-                        let (t, r) = tokio::join!(ocr_fut, osd_fut);
-                        tess_text = t;
-                        suggested_rotation = r;
-                    }
-                }
+            if let (Some(ref tess_bin), Some(tmp_file)) = (&self.tesseract_bin, tmp_file_opt) {
+                let img_path = tmp_file.path().to_path_buf();
+                let ocr_fut = run_tesseract_cli(
+                    tess_bin,
+                    self.tessdata_dir.as_deref(),
+                    &img_path,
+                    timeout_ms,
+                );
+                let osd_fut = run_tesseract_osd(tess_bin, self.tessdata_dir.as_deref(), &img_path);
+                let (t, r) = tokio::join!(ocr_fut, osd_fut);
+                tess_text = t;
+                suggested_rotation = r;
+                // Drop `tmp_file` after Tesseract finishes to clean up the temporary PNG.
+                drop(tmp_file);
             }
         }
 
@@ -1134,8 +1247,7 @@ pub fn evaluate_attachment_anomaly(
     }
 
     // Vector 2: CID Font Corruption
-    let cid_re = Regex::new(r"(?i)\(cid:\d+\)").unwrap();
-    let cid_count = cid_re.find_iter(text).count();
+    let cid_count = RE_CID.find_iter(text).count();
     let replacement_count = text.chars().filter(|&c| c == '\u{FFFD}').count();
     let text_len = text.chars().count();
     if cid_count > 10
@@ -1152,11 +1264,8 @@ pub fn evaluate_attachment_anomaly(
     }
 
     // Vector 4: CamScanner / Mobile Scanner Watermark Only
-    let wm_re = Regex::new(
-        r"(?i)(scanned\s+by\s+camscanner|camscanner|adobe\s+scan|genius\s+scan|tapscanner|fast\s+scanner)",
-    )
-    .unwrap();
-    if wm_re.is_match(text) && wm_re.replace_all(text, "").trim().chars().count() < 50 {
+    if RE_WATERMARK.is_match(text) && RE_WATERMARK.replace_all(text, "").trim().chars().count() < 50
+    {
         return AnomalyEvaluation::flagged(
             "CAMSCANNER_WATERMARK_ONLY",
             "WARNING",
@@ -1166,12 +1275,10 @@ pub fn evaluate_attachment_anomaly(
     }
 
     // Vector 5: Tabular Scan Unextracted
-    let fin_re = Regex::new(r"(?i)(financial|bilan|balance|budget|bütçe|butce|mali|fatura|invoice)").unwrap();
-    let esig_re = Regex::new(r"(?i)(elektronik\s+imza|e-imza|sayfa\s+\d+|page\s+\d+)").unwrap();
-    if fin_re.is_match(filename)
+    if RE_FIN_FILENAME.is_match(filename)
         && byte_size >= 300 * 1024
         && chars < 450
-        && (esig_re.is_match(text) || chars < 150)
+        && (RE_ESIG.is_match(text) || chars < 150)
     {
         return AnomalyEvaluation::flagged(
             "TABULAR_SCAN_UNEXTRACTED",
@@ -1365,15 +1472,12 @@ async fn run_tesseract_osd(tess_bin: &Path, tessdata_dir: Option<&Path>, img_pat
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let rot_re = Regex::new(r"(?i)Rotate:\s*(-?\d+)").unwrap();
-    let conf_re = Regex::new(r"(?i)Orientation confidence:\s*([\d.]+)").unwrap();
-
-    let rotate: i32 = rot_re
+    let rotate: i32 = RE_TESS_ROTATE
         .captures(&text)
         .and_then(|c| c.get(1)?.as_str().parse::<i32>().ok())
         .map(|v| v.rem_euclid(360))
         .unwrap_or(0);
-    let conf: f64 = conf_re
+    let conf: f64 = RE_TESS_CONF
         .captures(&text)
         .and_then(|c| c.get(1)?.as_str().parse().ok())
         .unwrap_or(0.0);
@@ -1417,6 +1521,10 @@ pub fn calculate_ink_density(img_bytes: &[u8]) -> f64 {
     let Ok(img) = image::load_from_memory(img_bytes) else {
         return 1.0;
     };
+    calculate_ink_density_from_image(&img)
+}
+
+fn calculate_ink_density_from_image(img: &DynamicImage) -> f64 {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return 1.0;
@@ -1445,9 +1553,13 @@ pub fn trim_image_margins(img_bytes: &[u8]) -> Vec<u8> {
     let Ok(img) = image::load_from_memory(img_bytes) else {
         return img_bytes.to_vec();
     };
+    trim_image_margins_from_image(img, img_bytes)
+}
+
+fn trim_image_margins_from_image(img: DynamicImage, raw_bytes: &[u8]) -> Vec<u8> {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
-        return img_bytes.to_vec();
+        return raw_bytes.to_vec();
     }
     let max_edge = w.max(h);
     let working: DynamicImage = if max_edge > 1800 {
@@ -1490,14 +1602,14 @@ pub fn trim_image_margins(img_bytes: &[u8]) -> Vec<u8> {
     } else if max_edge > 1800 {
         working
     } else {
-        return img_bytes.to_vec();
+        return raw_bytes.to_vec();
     };
 
     let mut out = Cursor::new(Vec::new());
     if final_img.write_to(&mut out, ImageFormat::Png).is_ok() {
         out.into_inner()
     } else {
-        img_bytes.to_vec()
+        raw_bytes.to_vec()
     }
 }
 
@@ -1542,11 +1654,7 @@ pub fn is_gibberish(text: &str) -> bool {
             0.0
         };
 
-        let kw_re = Regex::new(
-            r"(?i)(?:fatura|sözleşme|teklif|sipariş|ödeme|tarih|madde|sayfa|rapor|mali|gelir|gider|bilanço|toplam|türkiye|türk|ankara|istanbul|project|report|budget|invoice|contract|payment|total|december|statement|balance|sheet)",
-        )
-        .unwrap();
-        let kw_hits = kw_re.find_iter(clean).count();
+        let kw_hits = RE_GIBBERISH_KW.find_iter(clean).count();
         if kw_hits < 2 {
             if short_ratio > 0.50 && valid_ratio < 0.25 {
                 return true;
@@ -1653,9 +1761,8 @@ struct CachedPageBlock {
 
 fn parse_existing_page_blocks(existing: &str) -> HashMap<usize, CachedPageBlock> {
     let mut map = HashMap::new();
-    let header_re = Regex::new(r"(?m)^--- Page (\d+)([^\n]*?)---").unwrap();
-    let matches: Vec<_> = header_re.captures_iter(existing).collect();
-    let positions: Vec<_> = header_re.find_iter(existing).collect();
+    let matches: Vec<_> = RE_PAGE_HEADER.captures_iter(existing).collect();
+    let positions: Vec<_> = RE_PAGE_HEADER.find_iter(existing).collect();
 
     for idx in 0..positions.len() {
         let m = &positions[idx];

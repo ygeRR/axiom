@@ -904,6 +904,7 @@ impl EmailConnector for GmailConnector {
         }
 
         let mut emails = Vec::new();
+        let mut fetch_failures = 0usize;
         for id in msg_ids {
             match self
                 .fetch_and_map_message(&api_base, &id, selected_folders)
@@ -911,13 +912,19 @@ impl EmailConnector for GmailConnector {
             {
                 Ok(Some(mapped)) => emails.push(mapped),
                 Ok(None) => {}
+                Err(AppError::NotFound(_)) => {}
                 Err(e) => {
+                    fetch_failures += 1;
                     tracing::warn!(msg_id = %id, error = %e, "Failed fetching Gmail message");
                 }
             }
         }
 
-        let new_cursor = if let Some(hid) = latest_history_id {
+        // Hold back cursor advancement if any non-404 message fetches failed so transient errors
+        // never permanently drop messages (SYN-020).
+        let new_cursor = if fetch_failures > 0 {
+            cursor.clone()
+        } else if let Some(hid) = latest_history_id {
             json!({ "historyId": hid })
         } else {
             json!({})

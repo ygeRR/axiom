@@ -259,6 +259,16 @@ pub fn ChatPage() -> impl IntoView {
         split_email_id.set(Some(cit.email_id));
     });
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || {
+            editing_session_id.get().is_some() || editing_msg_id.get().is_some()
+        }),
+        Callback::new(move |_| {
+            editing_session_id.set(None);
+            editing_msg_id.set(None);
+        }),
+    );
+
     view! {
         <div class="chat-page-root">
             // Left Session Sidebar
@@ -276,7 +286,6 @@ pub fn ChatPage() -> impl IntoView {
                                 on:click=move |_| chat.create_new_session(None, None)
                                 title=move || i18n.t("chat.newConversation")
                             >
-                                <Icon kind=IconKind::Plus size=14 />
                                 {tr!(i18n, "chat.newConversation")}
                             </button>
                         </Show>
@@ -507,7 +516,6 @@ pub fn ChatPage() -> impl IntoView {
                                     attr:class="badge badge-accent text-xs flex items-center gap-1"
                                     attr:style="text-decoration: none;"
                                 >
-                                    <Icon kind=IconKind::Folder size=11 />
                                     <span>{proj_name}</span>
                                 </A>
                             })
@@ -521,9 +529,7 @@ pub fn ChatPage() -> impl IntoView {
                                 class="btn btn-ghost btn-xs"
                                 on:click=move |_| export_menu_open.update(|v| *v = !*v)
                             >
-                                <Icon kind=IconKind::Download size=14 />
                                 {tr!(i18n, "chat.export")}
-                                <Icon kind=IconKind::ChevronDown size=12 />
                             </button>
                         </Show>
                         <Show when=move || export_menu_open.get()>
@@ -623,7 +629,6 @@ pub fn ChatPage() -> impl IntoView {
                                         class="chat-chip-btn"
                                         on:click=move |_| chat.send_message(i18n.t(key))
                                     >
-                                        <Icon kind=IconKind::Sparkles size=12 />
                                         <span>{tr!(i18n, key)}</span>
                                     </button>
                                 }
@@ -661,7 +666,6 @@ pub fn ChatPage() -> impl IntoView {
                                         }
                                     }
                                 >
-                                    <Icon kind=IconKind::StopCircle size=16 />
                                     {tr!(i18n, "chat.stop")}
                                 </button>
                             }.into_any()
@@ -673,7 +677,6 @@ pub fn ChatPage() -> impl IntoView {
                                     disabled=move || composer_text.get().trim().is_empty() || !auth.can_write()
                                     on:click=move |_| submit_composer()
                                 >
-                                    <Icon kind=IconKind::Send size=16 />
                                     {tr!(i18n, "chat.send")}
                                 </button>
                             }.into_any()
@@ -712,6 +715,94 @@ pub fn ChatPage() -> impl IntoView {
                 </aside>
             </Show>
 
+            // Rename Conversation Modal
+            <Show when=move || editing_session_id.get().is_some()>
+                <div class="modal-backdrop-resp" on:click=move |_| editing_session_id.set(None)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 440px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                        <div class="modal-header-resp">
+                            <h3 class="m-0">{tr!(i18n, "chat.rename")}</h3>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| editing_session_id.set(None)>
+                                <Icon kind=IconKind::X size=16 />
+                            </button>
+                        </div>
+                        <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                            <input
+                                type="text"
+                                class="form-input"
+                                prop:value=move || editing_session_title.get()
+                                on:input=move |ev| editing_session_title.set(event_target_value(&ev))
+                                on:keydown=move |ev: KeyboardEvent| {
+                                    if ev.key() == "Enter" {
+                                        if let Some(sid) = editing_session_id.get_untracked() {
+                                            chat.rename_session(sid, editing_session_title.get_untracked());
+                                            editing_session_id.set(None);
+                                        }
+                                    } else if ev.key() == "Escape" {
+                                        editing_session_id.set(None);
+                                    }
+                                }
+                            />
+                            <div class="flex items-center justify-end gap-2 pt-2">
+                                <button type="button" class="btn btn-ghost btn-sm rounded-full" on:click=move |_| editing_session_id.set(None)>
+                                    {tr!(i18n, "common.cancel")}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm rounded-full"
+                                    on:click=move |_| {
+                                        if let Some(sid) = editing_session_id.get_untracked() {
+                                            chat.rename_session(sid, editing_session_title.get_untracked());
+                                            editing_session_id.set(None);
+                                        }
+                                    }
+                                >
+                                    {tr!(i18n, "common.save")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </Show>
+
+            // Edit Message Modal
+            <Show when=move || editing_msg_id.get().is_some()>
+                <div class="modal-backdrop-resp" on:click=move |_| editing_msg_id.set(None)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 520px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                        <div class="modal-header-resp">
+                            <h3 class="m-0">{tr!(i18n, "chat.editMessage")}</h3>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| editing_msg_id.set(None)>
+                                <Icon kind=IconKind::X size=16 />
+                            </button>
+                        </div>
+                        <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                            <textarea
+                                class="form-input text-sm"
+                                rows="5"
+                                prop:value=move || editing_msg_text.get()
+                                on:input=move |ev| editing_msg_text.set(event_target_value(&ev))
+                            />
+                            <div class="flex items-center justify-end gap-2 pt-2">
+                                <button type="button" class="btn btn-ghost btn-sm rounded-full" on:click=move |_| editing_msg_id.set(None)>
+                                    {tr!(i18n, "common.cancel")}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-primary btn-sm rounded-full"
+                                    on:click=move |_| {
+                                        if let Some(mid) = editing_msg_id.get_untracked() {
+                                            chat.edit_message(mid, editing_msg_text.get_untracked());
+                                            editing_msg_id.set(None);
+                                        }
+                                    }
+                                >
+                                    {tr!(i18n, "common.save")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </Show>
+
             <ComposeDrawer launch=compose_launch />
         </div>
     }
@@ -733,8 +824,6 @@ fn render_session_row(
     let sid_edit = sid.clone();
     let sid_pin = sid.clone();
     let sid_del = sid.clone();
-    let sid_rename_save = sid.clone();
-    let sid_rename_key = sid.clone();
     let title_orig = s.title.clone();
     let title_for_edit = s.title.clone();
     let is_pinned = s.is_pinned;
@@ -750,38 +839,7 @@ fn render_session_row(
             let active = chat.active_session_id.get().as_deref() == Some(sid.as_str());
             if active { "chat-session-row active" } else { "chat-session-row" }
         }>
-            {move || if editing_session_id.get().as_deref() == Some(sid_edit.as_str()) {
-                let s_save = sid_rename_save.clone();
-                let s_key = sid_rename_key.clone();
-                view! {
-                    <div class="flex items-center gap-1 w-full p-1">
-                        <input
-                            type="text"
-                            class="form-input text-xs flex-1"
-                            prop:value=move || editing_session_title.get()
-                            on:input=move |ev| editing_session_title.set(event_target_value(&ev))
-                            on:keydown=move |ev: KeyboardEvent| {
-                                if ev.key() == "Enter" {
-                                    chat.rename_session(s_key.clone(), editing_session_title.get_untracked());
-                                    editing_session_id.set(None);
-                                } else if ev.key() == "Escape" {
-                                    editing_session_id.set(None);
-                                }
-                            }
-                        />
-                        <button
-                            type="button"
-                            class="btn btn-primary btn-xs"
-                            on:click=move |_| {
-                                chat.rename_session(s_save.clone(), editing_session_title.get_untracked());
-                                editing_session_id.set(None);
-                            }
-                        >
-                            <Icon kind=IconKind::Check size=12 />
-                        </button>
-                    </div>
-                }.into_any()
-            } else if confirm_delete_sid.get().as_deref() == Some(sid_del.as_str()) {
+            {move || if confirm_delete_sid.get().as_deref() == Some(sid_del.as_str()) {
                 let s_yes = sid_del.clone();
                 view! {
                     <div class="flex flex-col gap-1 p-2 text-xs">
@@ -905,7 +963,6 @@ fn render_message_bubble(
     let is_user = msg.role == "user";
     let is_generating = msg.status == "generating";
     let mid = msg.id.clone();
-    let mid_edit = mid.clone();
     let mid_regen = mid.clone();
     let mid_pin = mid.clone();
     let mid_del = mid.clone();
@@ -969,38 +1026,7 @@ fn render_message_bubble(
                     view! { <span></span> }.into_any()
                 }}
 
-                {move || if editing_msg_id.get().as_deref() == Some(mid_edit.as_str()) {
-                    let mid_save = mid_edit.clone();
-                    view! {
-                        <div class="flex flex-col gap-2 mt-1">
-                            <textarea
-                                class="form-input text-sm"
-                                rows=3
-                                prop:value=move || editing_msg_text.get()
-                                on:input=move |ev| editing_msg_text.set(event_target_value(&ev))
-                            />
-                            <div class="flex items-center gap-2">
-                                <button
-                                    type="button"
-                                    class="btn btn-primary btn-xs"
-                                    on:click=move |_| {
-                                        chat.edit_message(mid_save.clone(), editing_msg_text.get_untracked());
-                                        editing_msg_id.set(None);
-                                    }
-                                >
-                                    {tr!(i18n, "common.save")}
-                                </button>
-                                <button
-                                    type="button"
-                                    class="btn btn-ghost btn-xs"
-                                    on:click=move |_| editing_msg_id.set(None)
-                                >
-                                    {tr!(i18n, "common.cancel")}
-                                </button>
-                            </div>
-                        </div>
-                    }.into_any()
-                } else if is_user {
+                {if is_user {
                     view! { <div class="chat-user-text">{clean_content.clone()}</div> }.into_any()
                 } else {
                     view! { <div class="chat-md-body">{render_chat_markdown(&clean_content)}</div> }.into_any()
@@ -1015,7 +1041,6 @@ fn render_message_bubble(
                                 class="chat-citations-toggle"
                                 on:click=move |_| citations_open.update(|v| *v = !*v)
                             >
-                                <Icon kind=IconKind::FileText size=13 />
                                 <span>{move || i18n.tf("chat.sourceDocuments", &[("count", &cit_count.to_string())])}</span>
                                 {move || if citations_open.get() {
                                     view! { <Icon kind=IconKind::ChevronUp size=13 /> }.into_any()
@@ -1067,7 +1092,6 @@ fn render_message_bubble(
                                 class="btn btn-danger btn-xs"
                                 on:click=move |_| chat.stop_generation(mid_stop.clone())
                             >
-                                <Icon kind=IconKind::StopCircle size=12 />
                                 {tr!(i18n, "chat.stop")}
                             </button>
                         }.into_any()

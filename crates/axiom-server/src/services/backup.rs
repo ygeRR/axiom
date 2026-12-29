@@ -196,6 +196,32 @@ fn is_lower_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Validates a CAS storage leaf filename against `LocalBlobStore::build_storage_key` grammar:
+/// either `<64-hex-sha256>` or `<64-hex-sha256>.<1..=16 lowercase ascii alphanumeric ext>`,
+/// whose first 4 hex digits match `d1`/`d2`.
+fn is_valid_storage_leaf(d1: &str, d2: &str, leaf: &str) -> bool {
+    if d1.len() != 2 || d2.len() != 2 || !is_lower_hex(d1) || !is_lower_hex(d2) {
+        return false;
+    }
+    let (sha, ext_opt) = match leaf.split_once('.') {
+        Some((s, e)) => (s, Some(e)),
+        None => (leaf, None),
+    };
+    if sha.len() != 64 || !is_lower_hex(sha) || &sha[0..2] != d1 || &sha[2..4] != d2 {
+        return false;
+    }
+    match ext_opt {
+        None => true,
+        Some(ext) => {
+            !ext.is_empty()
+                && ext.len() <= 16
+                && ext
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
+        }
+    }
+}
+
 fn collect_storage_blobs(storage_root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     if !storage_root.is_dir() {
@@ -231,11 +257,11 @@ fn collect_storage_blobs(storage_root: &Path) -> io::Result<Vec<(String, PathBuf
                 if !pleaf.is_file() {
                     continue;
                 }
-                let Some(sha) = pleaf.file_name().and_then(|s| s.to_str()) else {
+                let Some(leaf_name) = pleaf.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if sha.len() == 64 && is_lower_hex(sha) && &sha[0..2] == d1 && &sha[2..4] == d2 {
-                    out.push((format!("storage/{d1}/{d2}/{sha}"), pleaf));
+                if is_valid_storage_leaf(d1, d2, leaf_name) {
+                    out.push((format!("storage/{d1}/{d2}/{leaf_name}"), pleaf));
                 }
             }
         }
@@ -449,20 +475,12 @@ fn classify_backup_entry_path(name: &str) -> AppResult<AllowedBackupEntry> {
         _ => {
             let parts: Vec<&str> = name.split('/').collect();
             if parts.len() == 4 && parts[0] == "storage" {
-                let (d1, d2, sha) = (parts[1], parts[2], parts[3]);
-                if d1.len() == 2
-                    && d2.len() == 2
-                    && sha.len() == 64
-                    && is_lower_hex(d1)
-                    && is_lower_hex(d2)
-                    && is_lower_hex(sha)
-                    && &sha[0..2] == d1
-                    && &sha[2..4] == d2
-                {
+                let (d1, d2, leaf) = (parts[1], parts[2], parts[3]);
+                if is_valid_storage_leaf(d1, d2, leaf) {
                     return Ok(AllowedBackupEntry::StorageBlob(
                         d1.to_string(),
                         d2.to_string(),
-                        sha.to_string(),
+                        leaf.to_string(),
                     ));
                 }
             }
@@ -796,16 +814,90 @@ pub fn validate_and_stage_backup_zip_sync(
     Ok(manifest)
 }
 
-fn move_or_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_file_durable(src: &Path, dst: &Path, private_0600: bool) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+    let mut reader = File::open(src)?;
+    #[cfg(unix)]
+    let mut writer = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        if private_0600 {
+            opts.mode(0o600);
+        }
+        opts.open(dst)?
+    };
+    #[cfg(not(unix))]
+    let mut writer = {
+        let _ = private_0600;
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dst)?
+    };
+    io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()?;
+    #[cfg(unix)]
+    if private_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
     }
-    fs::copy(src, dst)?;
-    fs::remove_file(src)?;
     Ok(())
+}
+
+/// Copies `src` to a sibling temp file, fsyncs it, and atomically replaces `dst` without
+/// deleting `src` — ensuring retries remain idempotent after mid-restore crashes or I/O errors.
+fn install_file_idempotent(src: &Path, dst: &Path, private_0600: bool) -> io::Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let leaf = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(".{leaf}.restore_tmp_{}", Uuid::new_v4()));
+    let copy_res = copy_file_durable(src, &tmp, private_0600);
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match fs::rename(&tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            #[cfg(windows)]
+            {
+                if dst.exists() && fs::remove_file(dst).is_ok() {
+                    if fs::rename(&tmp, dst).is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
+            let _ = fs::remove_file(&tmp);
+            Err(first_err)
+        }
+    }
+}
+
+fn rollback_from_safety_backup(safety_dir: &Path, data_dir: &Path) {
+    for (name, private_0600) in [
+        ("sqlite.db", false),
+        ("sqlite.db-wal", false),
+        ("sqlite.db-shm", false),
+        (".master.key", true),
+    ] {
+        let src = safety_dir.join(name);
+        if src.is_file() {
+            if let Err(e) = install_file_idempotent(&src, &data_dir.join(name), private_0600) {
+                tracing::error!(
+                    file = name,
+                    error = %e,
+                    "Failed rolling back pre-restore safety file"
+                );
+            }
+        }
+    }
 }
 
 fn prune_old_pre_restore_backups(backups_root: &Path) {
@@ -832,6 +924,10 @@ fn prune_old_pre_restore_backups(backups_root: &Path) {
 /// Applies a staged backup from `data/.pending_restore/` BEFORE opening any SQLite or master-key
 /// handles. Automatically preserves the previous database & master key inside
 /// `data/backups/pre-restore-<timestamp>/`.
+///
+/// Crash-safe & idempotent: staged files and `READY.json` remain intact until `sqlite.db`,
+/// `.master.key`, and all CAS `storage/` blobs are durably installed, and any failure while
+/// swapping `sqlite.db` or `.master.key` rolls back from the safety snapshot before returning `Err`.
 pub fn apply_pending_restore_if_present(data_dir: &Path) -> anyhow::Result<bool> {
     let pending_dir = data_dir.join(PENDING_RESTORE_DIR);
     if !pending_dir.exists() {
@@ -856,6 +952,7 @@ pub fn apply_pending_restore_if_present(data_dir: &Path) -> anyhow::Result<bool>
     let cur_shm = data_dir.join("sqlite.db-shm");
     let cur_key = data_dir.join(".master.key");
 
+    let mut safety_dir_opt: Option<PathBuf> = None;
     if cur_db.exists() || cur_key.exists() {
         let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f");
         let safety_dir = data_dir.join("backups").join(format!("pre-restore-{stamp}"));
@@ -865,30 +962,38 @@ pub fn apply_pending_restore_if_present(data_dir: &Path) -> anyhow::Result<bool>
                 safety_dir.display()
             )
         })?;
-        for (src, name) in [
-            (&cur_db, "sqlite.db"),
-            (&cur_wal, "sqlite.db-wal"),
-            (&cur_shm, "sqlite.db-shm"),
-            (&cur_key, ".master.key"),
+        for (src, name, private_0600) in [
+            (&cur_db, "sqlite.db", false),
+            (&cur_wal, "sqlite.db-wal", false),
+            (&cur_shm, "sqlite.db-shm", false),
+            (&cur_key, ".master.key", true),
         ] {
             if src.exists() {
-                move_or_copy_file(src, &safety_dir.join(name)).with_context(|| {
+                copy_file_durable(src, &safety_dir.join(name), private_0600).with_context(|| {
                     format!("Failed backing up existing {name} before restore")
                 })?;
             }
         }
         prune_old_pre_restore_backups(&data_dir.join("backups"));
+        safety_dir_opt = Some(safety_dir);
     }
 
-    let _ = fs::remove_file(&cur_wal);
-    let _ = fs::remove_file(&cur_shm);
+    // Install restored sqlite.db and .master.key via durable copy + atomic rename while keeping
+    // .pending_restore/ completely intact until every step succeeds.
+    if let Err(e) = (|| -> anyhow::Result<()> {
+        let _ = fs::remove_file(&cur_wal);
+        let _ = fs::remove_file(&cur_shm);
 
-    move_or_copy_file(&staged_db, &cur_db).context("Failed installing restored sqlite.db")?;
-    move_or_copy_file(&staged_key, &cur_key).context("Failed installing restored .master.key")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&cur_key, fs::Permissions::from_mode(0o600));
+        install_file_idempotent(&staged_db, &cur_db, false)
+            .context("Failed installing restored sqlite.db")?;
+        install_file_idempotent(&staged_key, &cur_key, true)
+            .context("Failed installing restored .master.key")?;
+        Ok(())
+    })() {
+        if let Some(ref safety_dir) = safety_dir_opt {
+            rollback_from_safety_backup(safety_dir, data_dir);
+        }
+        return Err(e);
     }
 
     let staged_storage = pending_dir.join("storage");
@@ -899,12 +1004,14 @@ pub fn apply_pending_restore_if_present(data_dir: &Path) -> anyhow::Result<bool>
             if let Some(sub) = rel.strip_prefix("storage/") {
                 let dst_blob = target_storage.join(sub);
                 if !dst_blob.exists() {
-                    move_or_copy_file(&src_blob, &dst_blob)?;
+                    install_file_idempotent(&src_blob, &dst_blob, false)?;
                 }
             }
         }
     }
 
+    // Disarm READY marker first, then remove the staging directory.
+    let _ = fs::remove_file(&ready_path);
     fs::remove_dir_all(&pending_dir).context("Failed cleaning .pending_restore after apply")?;
     tracing::info!(
         data_dir = %data_dir.display(),

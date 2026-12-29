@@ -53,7 +53,9 @@ async fn list_threads(
     let rows = state
         .db
         .call(move |conn| {
-            let mut stmt = conn.prepare(
+            let is_draft_e = crate::services::email::sql_is_drafts_folder_expr("e.folder_name");
+            let is_draft_plain = crate::services::email::sql_is_drafts_folder_expr("folder_name");
+            let threads_sql = format!(
                 "SELECT t.id, t.account_id, t.subject, t.snippet, t.participant_summary_json,
                         t.message_count, t.unread_count, t.max_priority, t.latest_received_at,
                         t.is_archived,
@@ -64,12 +66,13 @@ async fn list_threads(
                         EXISTS(
                             SELECT 1 FROM emails e
                             WHERE e.thread_id = t.id AND e.is_trashed = 0
-                              AND (lower(e.folder_name) = 'drafts' OR length(trim(COALESCE(e.draft_reply, ''))) > 0)
+                              AND ({is_draft_e} OR length(trim(COALESCE(e.draft_reply, ''))) > 0)
                         ) AS has_draft
                  FROM email_threads t
                  WHERE t.user_id = ?1 AND t.message_count > 0
-                 ORDER BY t.latest_received_at DESC",
-            )?;
+                 ORDER BY t.latest_received_at DESC"
+            );
+            let mut stmt = conn.prepare(&threads_sql)?;
             let raw_rows = stmt.query_map(params![uid], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -121,16 +124,16 @@ async fn list_threads(
                     }
                 }
                 if exclude_sent {
+                    let inbound_sql = format!(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM emails
+                            WHERE thread_id = ?1 AND is_trashed = 0 AND is_sent_by_me = 0
+                              AND lower(trim(COALESCE(folder_name, ''))) NOT IN ('sent', 'sentitems', 'sent items')
+                              AND NOT {is_draft_plain}
+                         )"
+                    );
                     let has_inbound: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(
-                                SELECT 1 FROM emails
-                                WHERE thread_id = ?1 AND is_trashed = 0 AND is_sent_by_me = 0
-                                  AND lower(folder_name) NOT IN ('sent', 'sentitems', 'sent items', 'drafts')
-                             )",
-                            params![id],
-                            |r| r.get(0),
-                        )
+                        .query_row(&inbound_sql, params![id], |r| r.get(0))
                         .unwrap_or(false);
                     if !has_inbound {
                         continue;
@@ -187,22 +190,47 @@ async fn list_threads(
                     }
                 }
 
-                let latest_any: Option<(String, Option<String>)> = conn
-                    .query_row(
+                let is_drafts_view = folder_filter
+                    .as_deref()
+                    .map(|f| f.eq_ignore_ascii_case("Drafts"))
+                    .unwrap_or(false);
+                let latest_non_draft: Option<(String, Option<String>)> = if is_drafts_view {
+                    None
+                } else {
+                    let q = format!(
                         "SELECT id, classification
                          FROM emails
-                         WHERE thread_id = ?1 AND is_trashed = 0
+                         WHERE thread_id = ?1
+                           AND is_trashed = 0
+                           AND NOT {is_draft_plain}
                          ORDER BY received_at DESC
-                         LIMIT 1",
-                        params![id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
+                         LIMIT 1"
+                    );
+                    conn.query_row(&q, params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?
+                };
+                let latest_any: Option<(String, Option<String>)> = match latest_non_draft {
+                    Some(found) => Some(found),
+                    None => conn
+                        .query_row(
+                            "SELECT id, classification
+                             FROM emails
+                             WHERE thread_id = ?1 AND is_trashed = 0
+                             ORDER BY received_at DESC
+                             LIMIT 1",
+                            params![id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?,
+                };
                 let latest_inbound: Option<(String, String, Option<String>)> = conn
                     .query_row(
                         "SELECT from_address, from_name, classification
                          FROM emails
-                         WHERE thread_id = ?1 AND is_trashed = 0 AND is_sent_by_me = 0
+                         WHERE thread_id = ?1
+                           AND is_trashed = 0
+                           AND is_sent_by_me = 0
+                           AND lower(trim(COALESCE(folder_name, ''))) NOT IN ('drafts', 'taslaklar', '[gmail]/drafts', 'inbox.drafts', 'draft')
                          ORDER BY received_at DESC
                          LIMIT 1",
                         params![id],

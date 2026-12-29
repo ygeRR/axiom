@@ -2447,7 +2447,16 @@ fn upsert_pending_proposal_sync(
         )
         .optional()?
     } else {
-        None
+        // Deduplicate batch/discovery proposals with trigger_email_id IS NULL (SYN-025)
+        conn.query_row(
+            "SELECT id FROM project_proposals
+             WHERE user_id = ?1 AND project_id = ?2 AND trigger_email_id IS NULL
+               AND proposal_type = ?3 AND status = 'needs_review'
+               AND COALESCE(subtask_id, '') = COALESCE(?4, '')",
+            params![user_id, project_id, proposal_type.as_str(), subtask_id],
+            |r| r.get(0),
+        )
+        .optional()?
     };
 
     if let Some(pid) = existing_id {
@@ -3856,6 +3865,7 @@ fn compute_discovery_breakdown_sync(
             JOIN email_threads et ON et.id = e.thread_id AND et.user_id = e.user_id
             WHERE e.user_id = ?1
               AND e.is_trashed = 0
+              AND lower(trim(COALESCE(e.folder_name, ''))) NOT IN ('drafts', 'taslaklar', '[gmail]/drafts', 'inbox.drafts', 'draft')
               {where_extra}
         )
         SELECT
@@ -3938,6 +3948,7 @@ fn load_unlinked_thread_digests_sync(
          WHERE e.user_id = ?1
            AND e.is_trashed = 0
            AND e.analysis_status = 'completed'
+           AND lower(trim(COALESCE(e.folder_name, ''))) NOT IN ('drafts', 'taslaklar', '[gmail]/drafts', 'inbox.drafts', 'draft')
            AND COALESCE(lower(e.classification), '') NOT IN ('spam', 'marketing', 'newsletter')
            AND NOT EXISTS (
                SELECT 1
@@ -4410,27 +4421,37 @@ fn persist_discovery_batch_sync(
         let rationale = truncate_utf8_safe(cluster.rationale.as_deref().unwrap_or("").trim(), 1000)
             .to_string();
 
-        // Resolve or create Project (fail-closed on existingProjectId; deduplicate by normalized name & aliases)
-        let resolved_project = if let Some(raw_pid) = cluster
+        // Resolve or create Project (strictly fail-closed on explicit existingProjectId; SYN-024)
+        let explicit_pid = cluster
             .existing_project_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            tx.query_row(
-                "SELECT id, name, living_brief, review_status FROM projects
-                 WHERE id = ?1 AND user_id = ?2 AND status != 'archived'",
-                params![raw_pid, user_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()?
+            .filter(|s| !s.is_empty());
+        let resolved_project = if let Some(raw_pid) = explicit_pid {
+            let found = tx
+                .query_row(
+                    "SELECT id, name, living_brief, review_status FROM projects
+                     WHERE id = ?1 AND user_id = ?2 AND status != 'archived'",
+                    params![raw_pid, user_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if found.is_none() {
+                tracing::debug!(
+                    user_id = %user_id,
+                    existing_project_id = %raw_pid,
+                    "Skipping discovery cluster referencing archived or unowned existingProjectId"
+                );
+                continue;
+            }
+            found
         } else {
             None
         };
@@ -4505,19 +4526,30 @@ fn persist_discovery_batch_sync(
                 continue;
             }
 
-            let verified_sid = if let Some(raw_sid) = sub
+            let explicit_sid = sub
                 .existing_subtask_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                tx.query_row(
-                    "SELECT id FROM project_subtasks
-                     WHERE id = ?1 AND project_id = ?2 AND user_id = ?3 AND status != 'archived'",
-                    params![raw_sid, project_id, user_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
+                .filter(|s| !s.is_empty());
+            let verified_sid = if let Some(raw_sid) = explicit_sid {
+                let found = tx
+                    .query_row(
+                        "SELECT id FROM project_subtasks
+                         WHERE id = ?1 AND project_id = ?2 AND user_id = ?3 AND status != 'archived'",
+                        params![raw_sid, project_id, user_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                if found.is_none() {
+                    tracing::debug!(
+                        user_id = %user_id,
+                        project_id = %project_id,
+                        existing_subtask_id = %raw_sid,
+                        "Skipping discovery subtask referencing archived or unowned existingSubtaskId"
+                    );
+                    continue;
+                }
+                found
             } else {
                 None
             };

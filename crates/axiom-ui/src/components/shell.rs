@@ -80,16 +80,32 @@ pub fn ChangePasswordModal(
         });
     };
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || is_open.get()),
+        Callback::new(move |_| is_open.set(false)),
+    );
+
     view! {
         <Show when=move || is_open.get()>
-            <div class="modal-backdrop-resp" style="z-index: 9999;">
-                <div class="modal-panel-resp glass-panel" style="width: 390px;">
+            <div class="modal-backdrop-resp" style="z-index: 9999;" on:click=move |_| is_open.set(false)>
+                <div
+                    class="modal-panel-resp glass-panel"
+                    role="dialog"
+                    aria-modal="true"
+                    style="width: 390px;"
+                    on:click=move |ev| ev.stop_propagation()
+                >
                     <div class="modal-header-resp">
                         <h3 class="m-0 flex items-center gap-2">
                             <Icon kind=IconKind::Lock size=18 style="color: var(--accent-primary);" />
                             {tr!(i18n, "shell.changePassword")}
                         </h3>
-                        <button type="button" class="btn btn-ghost" on:click=close_modal>
+                        <button
+                            type="button"
+                            class="btn btn-ghost"
+                            aria-label=move || i18n.t("common.close")
+                            on:click=close_modal
+                        >
                             <Icon kind=IconKind::X size=18 />
                         </button>
                     </div>
@@ -180,10 +196,21 @@ pub fn ShutdownConfirmModal(is_open: RwSignal<bool>) -> impl IntoView {
         });
     };
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || is_open.get()),
+        Callback::new(move |_| is_open.set(false)),
+    );
+
     view! {
         <Show when=move || is_open.get()>
-            <div class="modal-backdrop-resp" style="z-index: 9999;">
-                <div class="modal-panel-resp glass-panel" style="width: 440px; border-color: color-mix(in srgb, var(--error) 45%, var(--border-color));">
+            <div class="modal-backdrop-resp" style="z-index: 9999;" on:click=move |_| is_open.set(false)>
+                <div
+                    class="modal-panel-resp glass-panel"
+                    role="dialog"
+                    aria-modal="true"
+                    style="width: 440px; border-color: color-mix(in srgb, var(--error) 45%, var(--border-color));"
+                    on:click=move |ev| ev.stop_propagation()
+                >
                     <Show
                         when=move || stopped.get()
                         fallback=move || view! {
@@ -193,7 +220,12 @@ pub fn ShutdownConfirmModal(is_open: RwSignal<bool>) -> impl IntoView {
                                         <Icon kind=IconKind::Power size=19 style="color: var(--error);" />
                                         {tr!(i18n, "shell.shutdownConfirmTitle")}
                                     </h3>
-                                    <button type="button" class="btn btn-ghost" on:click=move |_| is_open.set(false)>
+                                    <button
+                                        type="button"
+                                        class="btn btn-ghost"
+                                        aria-label=move || i18n.t("common.close")
+                                        on:click=move |_| is_open.set(false)
+                                    >
                                         <Icon kind=IconKind::X size=18 />
                                     </button>
                                 </div>
@@ -215,7 +247,6 @@ pub fn ShutdownConfirmModal(is_open: RwSignal<bool>) -> impl IntoView {
                                         disabled=move || loading.get()
                                         on:click=confirm_shutdown
                                     >
-                                        <Icon kind=IconKind::Power size=13 />
                                         {move || if loading.get() { i18n.t("shell.stoppingServer") } else { i18n.t("shell.shutdownBtn") }}
                                     </button>
                                 </div>
@@ -661,7 +692,6 @@ pub fn Sidebar(
                                                             change_pw_open.set(true);
                                                         }
                                                     >
-                                                        <Icon kind=IconKind::Lock size=12 />
                                                         <span>{tr!(i18n, "shell.changePassShort")}</span>
                                                     </button>
                                                     <button

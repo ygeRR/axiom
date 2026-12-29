@@ -77,6 +77,47 @@ struct PreFilterOutcome {
     marketing_heuristic: bool,
 }
 
+/// RAII claim guard for `in_flight_analysis` / `in_flight_embeddings` sets so panics,
+/// aborts, or early returns can never leak wedged email IDs or double-remove another worker's claim.
+struct InFlightClaimGuard {
+    set: Arc<std::sync::Mutex<HashSet<String>>>,
+    key: String,
+    released: bool,
+}
+
+impl InFlightClaimGuard {
+    fn try_acquire(set: &Arc<std::sync::Mutex<HashSet<String>>>, key: String) -> Option<Self> {
+        let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+        Some(Self {
+            set: Arc::clone(set),
+            key,
+            released: false,
+        })
+    }
+
+    fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut guard = self.set.lock().unwrap_or_else(|p| p.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
+impl Drop for InFlightClaimGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
 #[derive(Clone)]
 pub struct PipelineService {
     pub db: DbPool,
@@ -94,8 +135,8 @@ pub struct PipelineService {
     pub owa_registry: OwaSessionRegistry,
     pub ssrf: SsrfGuard,
     project_brain: Option<ProjectBrainService>,
-    in_flight_analysis: Arc<Mutex<HashSet<String>>>,
-    in_flight_embeddings: Arc<Mutex<HashSet<String>>>,
+    in_flight_analysis: Arc<std::sync::Mutex<HashSet<String>>>,
+    in_flight_embeddings: Arc<std::sync::Mutex<HashSet<String>>>,
     sync_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
@@ -133,8 +174,8 @@ impl PipelineService {
             owa_registry,
             ssrf,
             project_brain: None,
-            in_flight_analysis: Arc::new(Mutex::new(HashSet::new())),
-            in_flight_embeddings: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_analysis: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            in_flight_embeddings: Arc::new(std::sync::Mutex::new(HashSet::new())),
             sync_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -279,6 +320,9 @@ impl PipelineService {
 
     async fn account_sync_lock(&self, account_id: &str) -> Arc<Mutex<()>> {
         let mut guard = self.sync_locks.lock().await;
+        if guard.len() > 64 {
+            guard.retain(|k, lock| k == account_id || Arc::strong_count(lock) > 1);
+        }
         guard
             .entry(account_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -406,7 +450,12 @@ impl PipelineService {
 
         for raw in delta.emails {
             match self
-                .ingest_raw_email_with_cutoff(&acct, raw, backfill_cutoff_iso.as_deref())
+                .ingest_raw_email_with_connector(
+                    &acct,
+                    raw,
+                    backfill_cutoff_iso.as_deref(),
+                    Some(connector.as_ref()),
+                )
                 .await
             {
                 Ok(IngestOutcome::Queued(eid)) => {
@@ -427,18 +476,33 @@ impl PipelineService {
             }
         }
 
+        // Only advance sync_cursor_json and clear last_error when zero messages failed ingestion;
+        // otherwise hold the cursor so failed messages are retried on the next sync (SYN-020).
         let new_cursor_str =
             serde_json::to_string(&delta.new_cursor).unwrap_or_else(|_| "{}".to_string());
         let aid = acct.id.clone();
         let ts = now_iso();
+        let err_count_db = error_count;
         self.db
             .call(move |conn| {
-                conn.execute(
-                    "UPDATE email_accounts
-                     SET sync_cursor_json = ?1, last_sync_at = ?2, last_error = NULL, updated_at = ?2
-                     WHERE id = ?3",
-                    params![new_cursor_str, ts, aid],
-                )?;
+                if err_count_db == 0 {
+                    conn.execute(
+                        "UPDATE email_accounts
+                         SET sync_cursor_json = ?1, last_sync_at = ?2, last_error = NULL, updated_at = ?2
+                         WHERE id = ?3",
+                        params![new_cursor_str, ts, aid],
+                    )?;
+                } else {
+                    let partial_msg = format!(
+                        "{err_count_db} message(s) failed to ingest; sync cursor held for retry"
+                    );
+                    conn.execute(
+                        "UPDATE email_accounts
+                         SET last_sync_at = ?1, last_error = ?2, updated_at = ?1
+                         WHERE id = ?3",
+                        params![ts, partial_msg, aid],
+                    )?;
+                }
                 Ok(())
             })
             .await?;
@@ -451,24 +515,24 @@ impl PipelineService {
             error_count,
         );
 
-        for eid in pending_to_analyze {
-            let fg_guard = self.ai.queue().reserve_foreground_work();
-            let svc = self.clone();
-            tokio::spawn(async move {
-                if let Err(e) = svc.analyze_email_with_guard(&eid, fg_guard).await {
-                    tracing::warn!(email_id = %eid, error = %e, "Background email analysis failed");
-                }
-            });
-        }
+        self.spawn_bounded_analysis_batch(pending_to_analyze);
 
         Ok(SyncAccountResponse {
-            success: true,
-            status: "completed".to_string(),
+            success: error_count == 0,
+            status: if error_count == 0 {
+                "completed".to_string()
+            } else {
+                "partial".to_string()
+            },
             account_id: acct.id,
             synced_count,
             skipped_count,
             error_count,
-            message: if repaired_count > 0 {
+            message: if error_count > 0 {
+                format!(
+                    "Synced {synced_count} new email(s), {error_count} failed (cursor held for retry)"
+                )
+            } else if repaired_count > 0 {
                 format!(
                     "Synced {synced_count} new email(s), repaired {repaired_count} timestamp(s), skipped {skipped_count}"
                 )
@@ -483,14 +547,26 @@ impl PipelineService {
         acct: &AccountRow,
         raw: RawEmail,
     ) -> AppResult<IngestOutcome> {
-        self.ingest_raw_email_with_cutoff(acct, raw, None).await
+        self.ingest_raw_email_with_connector(acct, raw, None, None)
+            .await
     }
 
     pub async fn ingest_raw_email_with_cutoff(
         &self,
         acct: &AccountRow,
+        raw: RawEmail,
+        initial_backfill_cutoff_iso: Option<&str>,
+    ) -> AppResult<IngestOutcome> {
+        self.ingest_raw_email_with_connector(acct, raw, initial_backfill_cutoff_iso, None)
+            .await
+    }
+
+    async fn ingest_raw_email_with_connector(
+        &self,
+        acct: &AccountRow,
         mut raw: RawEmail,
         initial_backfill_cutoff_iso: Option<&str>,
+        connector: Option<&dyn EmailConnector>,
     ) -> AppResult<IngestOutcome> {
         if let Some(norm) = email::normalize_email_timestamp(&raw.received_at) {
             raw.received_at = norm;
@@ -586,24 +662,63 @@ impl PipelineService {
         let mut stored_atts: Vec<StoredAttachmentMeta> = Vec::new();
 
         for att in &raw.attachments {
+            // Fetch metadata-only provider attachments (e.g. OWA $expand=Attachments without ContentBytes)
+            // lazily via the connector, and still persist genuine 0-byte attachments (SYN-031).
+            let mut att_bytes_owned: Option<Vec<u8>> = None;
+            let mut resolved_mime = att.mime_type.clone();
             if att.bytes.is_empty() {
-                continue;
+                if let (Some(conn), Some(prov_att_id)) =
+                    (connector, att.provider_attachment_id.as_deref().filter(|s| !s.trim().is_empty()))
+                {
+                    match conn
+                        .fetch_attachment(&raw.provider_message_id, prov_att_id)
+                        .await
+                    {
+                        Ok(fetched) => {
+                            if !fetched.bytes.is_empty() {
+                                att_bytes_owned = Some(fetched.bytes);
+                            }
+                            if resolved_mime.trim().is_empty() && !fetched.mime_type.trim().is_empty() {
+                                resolved_mime = fetched.mime_type;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                account_id = %acct.id,
+                                provider_msg_id = %raw.provider_message_id,
+                                provider_att_id = %prov_att_id,
+                                filename = %att.filename,
+                                error = %e,
+                                "Failed lazy-fetching metadata-only attachment bytes; preserving attachment record"
+                            );
+                        }
+                    }
+                }
             }
+            let effective_bytes: &[u8] = att_bytes_owned
+                .as_deref()
+                .unwrap_or(att.bytes.as_slice());
+
             let ext = Path::new(&att.filename)
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("bin");
             let blob = self
                 .storage
-                .put_bytes(&att.bytes, ext)
+                .put_bytes(effective_bytes, ext)
                 .await
                 .map_err(|e| AppError::Internal(format!("CAS put_bytes failed: {e}")))?;
-            let mime = if att.mime_type.trim().is_empty() {
+            let mime = if resolved_mime.trim().is_empty() {
                 ParserService::guess_mime_type(&att.filename)
             } else {
-                att.mime_type.clone()
+                resolved_mime
             };
-            ensure_cas_blob_row(&self.db, &blob, &mime, None, "pending").await?;
+            let initial_ocr_status = if effective_bytes.is_empty() {
+                "skipped"
+            } else {
+                "pending"
+            };
+            ensure_cas_blob_row(&self.db, &blob, &mime, None, initial_ocr_status).await?;
 
             if let Some(ref cid) = att.content_id {
                 let clean_cid = cid
@@ -670,13 +785,18 @@ impl PipelineService {
         let raw_clone = raw.clone();
         let pre_clone = pre_filter.clone();
         let now = now_iso();
-        let initial_notified_at: Option<String> = initial_backfill_cutoff_iso.and_then(|cutoff| {
-            if !raw.received_at.is_empty() && raw.received_at.as_str() < cutoff {
-                Some("initial_backfill".to_string())
-            } else {
-                None
-            }
-        });
+        let is_draft_folder_msg = email::is_drafts_folder(&raw.folder_name);
+        let initial_notified_at: Option<String> = if is_draft_folder_msg {
+            Some("draft_folder".to_string())
+        } else {
+            initial_backfill_cutoff_iso.and_then(|cutoff| {
+                if !raw.received_at.is_empty() && raw.received_at.as_str() < cutoff {
+                    Some("initial_backfill".to_string())
+                } else {
+                    None
+                }
+            })
+        };
 
         self.db
             .call(move |conn| {
@@ -708,7 +828,15 @@ impl PipelineService {
                 }
 
                 let (analysis_status, classification, priority, is_read, initial_ai_json) =
-                    if pre_clone.skip {
+                    if is_draft_folder_msg {
+                        (
+                            "skipped",
+                            None,
+                            Some("low".to_string()),
+                            1i64,
+                            Some(json!({ "labels": pre_clone.labels, "skipped": true, "draft": true }).to_string()),
+                        )
+                    } else if pre_clone.skip {
                         (
                             "skipped",
                             Some("spam".to_string()),
@@ -899,7 +1027,7 @@ impl PipelineService {
         self.ws
             .emit_email_synced(&acct.user_id, &acct.id, &email_id, &raw.subject);
 
-        if pre_filter.skip {
+        if pre_filter.skip || is_draft_folder_msg {
             Ok(IngestOutcome::Skipped)
         } else {
             Ok(IngestOutcome::Queued(email_id))
@@ -1021,6 +1149,59 @@ impl PipelineService {
         Ok(outcome)
     }
 
+    /// Spawns a bounded-concurrency foreground analysis batch while holding a synchronous
+    /// `ForegroundWorkGuard` until every email in `email_ids` finishes its foreground phase,
+    /// preventing unbounded tokio task storms on large syncs (SYN-011) and preserving strict
+    /// `Foreground -> Background Embeddings` single-GPU phase draining (AGENTS.md §1).
+    fn spawn_bounded_analysis_batch(&self, email_ids: Vec<String>) {
+        if email_ids.is_empty() {
+            return;
+        }
+        let batch_fg_guard = self.ai.queue().reserve_foreground_work();
+        let svc = self.clone();
+        tokio::spawn(async move {
+            let status = svc.ai.queue().get_status();
+            let max_fg = status.generation_concurrency.saturating_mul(2).clamp(4, 16);
+            let max_rag = status.embedding_concurrency.saturating_mul(2).clamp(2, 8);
+            let fg_sem = Arc::new(tokio::sync::Semaphore::new(max_fg));
+            let rag_sem = Arc::new(tokio::sync::Semaphore::new(max_rag));
+            let mut fg_done_receivers = Vec::with_capacity(email_ids.len());
+
+            for eid in email_ids {
+                let Ok(permit) = fg_sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let email_fg_guard = svc.ai.queue().reserve_foreground_work();
+                let svc_c = svc.clone();
+                let rag_sem_c = Arc::clone(&rag_sem);
+                let (fg_done_tx, fg_done_rx) = tokio::sync::oneshot::channel::<()>();
+                fg_done_receivers.push(fg_done_rx);
+                tokio::spawn(async move {
+                    if let Err(e) = svc_c
+                        .analyze_email_with_guards(
+                            &eid,
+                            email_fg_guard,
+                            Some(permit),
+                            Some(fg_done_tx),
+                            Some(rag_sem_c),
+                        )
+                        .await
+                    {
+                        tracing::warn!(email_id = %eid, error = %e, "Background email analysis failed");
+                    }
+                });
+            }
+
+            // Wait until every email has completed (or exited) its foreground phase before
+            // releasing the batch reservation so background RAG embeddings start together
+            // in one contiguous VRAM phase.
+            for rx in fg_done_receivers {
+                let _ = rx.await;
+            }
+            batch_fg_guard.release();
+        });
+    }
+
     pub async fn analyze_email(&self, email_id: &str) -> AppResult<()> {
         let fg_guard = self.ai.queue().reserve_foreground_work();
         self.analyze_email_with_guard(email_id, fg_guard).await
@@ -1031,27 +1212,39 @@ impl PipelineService {
         email_id: &str,
         fg_guard: ForegroundWorkGuard,
     ) -> AppResult<()> {
-        {
-            let mut guard = self.in_flight_analysis.lock().await;
-            if !guard.insert(email_id.to_string()) {
-                return Ok(());
-            }
-        }
+        self.analyze_email_with_guards(email_id, fg_guard, None, None, None)
+            .await
+    }
 
-        let res = self.analyze_email_inner(email_id, fg_guard).await;
+    async fn analyze_email_with_guards(
+        &self,
+        email_id: &str,
+        fg_guard: ForegroundWorkGuard,
+        fg_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        fg_done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        rag_sem: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> AppResult<()> {
+        let Some(analysis_claim) =
+            InFlightClaimGuard::try_acquire(&self.in_flight_analysis, email_id.to_string())
+        else {
+            drop(fg_permit);
+            drop(fg_done_tx);
+            fg_guard.release();
+            return Ok(());
+        };
 
-        {
-            let mut guard = self.in_flight_analysis.lock().await;
-            guard.remove(email_id);
-        }
-
-        res
+        self.analyze_email_inner(email_id, fg_guard, analysis_claim, fg_permit, fg_done_tx, rag_sem)
+            .await
     }
 
     async fn analyze_email_inner(
         &self,
         email_id: &str,
         fg_guard: ForegroundWorkGuard,
+        analysis_claim: InFlightClaimGuard,
+        fg_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        fg_done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        rag_sem: Option<Arc<tokio::sync::Semaphore>>,
     ) -> AppResult<()> {
         let eid = email_id.to_string();
         #[allow(clippy::type_complexity)]
@@ -1116,6 +1309,20 @@ impl PipelineService {
         else {
             return Ok(());
         };
+
+        if email::is_drafts_folder(&folder_name) {
+            let eid_draft = id.clone();
+            self.db
+                .call(move |conn| {
+                    conn.execute(
+                        "UPDATE emails SET analysis_status = 'skipped', is_read = 1 WHERE id = ?1",
+                        params![eid_draft],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+            return Ok(());
+        }
 
         let acct = self.load_account_for_user(&user_id, &account_id).await?;
 
@@ -1832,22 +2039,28 @@ impl PipelineService {
         }
 
         // Transition out of foreground analysis phase into deferred background RAG embedding phase:
-        // Register in `in_flight_embeddings` BEFORE releasing `in_flight_analysis` / `fg_guard`
-        // so `requeue_pending` Pass #2 never double-enqueues duplicate embedding jobs.
+        // Register in `in_flight_embeddings` BEFORE releasing `analysis_claim` / `fg_guard`
+        // so `requeue_pending` Pass #2 never double-enqueues duplicate embedding jobs (SYN-003).
         let should_embed_email = !body_plain.trim().is_empty();
         let has_rag_work = should_embed_email || !attachment_rag_docs.is_empty();
-        let claimed_embedding = if has_rag_work {
-            self.in_flight_embeddings.lock().await.insert(id.clone())
+        let _embedding_claim = if has_rag_work {
+            InFlightClaimGuard::try_acquire(&self.in_flight_embeddings, id.clone())
         } else {
-            false
+            None
         };
-        {
-            self.in_flight_analysis.lock().await.remove(&id);
-        }
+        analysis_claim.release();
         fg_guard.release();
+        drop(fg_permit);
+        if let Some(tx) = fg_done_tx {
+            let _ = tx.send(());
+        }
 
         // Index email & attachments into Hybrid RAG after foreground batch drains (non-fatal if embedding model not configured)
-        if claimed_embedding {
+        if _embedding_claim.is_some() {
+            let _rag_permit = match rag_sem {
+                Some(sem) => sem.acquire_owned().await.ok(),
+                None => None,
+            };
             self.ws
                 .emit_email_analyzing(&user_id, &id, &account_id, &subject, "embeddings");
             if should_embed_email {
@@ -1896,7 +2109,6 @@ impl PipelineService {
                     tracing::debug!(email_id = %id, error = %e, "Skipping attachment RAG indexing");
                 }
             }
-            self.in_flight_embeddings.lock().await.remove(&id);
         }
 
         Ok(())
@@ -1964,22 +2176,32 @@ impl PipelineService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let clean_current_draft = opts
-            .current_draft
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        // Only enter `<current_draft>` surgical revision mode when explicit refinement
+        // instructions are supplied; empty instructions always generate a clean fresh reply.
+        let clean_current_draft = if clean_instructions.is_some() {
+            opts.current_draft
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
 
         let eid = email_id.to_string();
         let uid = user_id.to_string();
         let row = self
             .db
             .call(move |conn| {
+                let Some(target_id) =
+                    email::resolve_non_draft_parent_email_id(conn, &uid, &eid)?
+                else {
+                    return Ok(None);
+                };
                 conn.query_row(
-                    "SELECT account_id, thread_id, from_name, from_address, subject, body_plain
+                    "SELECT id, account_id, thread_id, from_name, from_address, subject, body_plain
                      FROM emails WHERE id = ?1 AND user_id = ?2 AND is_trashed = 0",
-                    params![eid, uid],
+                    params![target_id, uid],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -1988,6 +2210,7 @@ impl PipelineService {
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
                             r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
                         ))
                     },
                 )
@@ -1996,7 +2219,7 @@ impl PipelineService {
             })
             .await?;
 
-        let Some((account_id, thread_id, from_name, from_address, subject, body_plain)) = row else {
+        let Some((resolved_email_id, account_id, thread_id, from_name, from_address, subject, body_plain)) = row else {
             return Err(AppError::NotFound("Email not found".to_string()));
         };
 
@@ -2006,16 +2229,20 @@ impl PipelineService {
             resolve_draft_tone(opts.tone.as_deref(), user_settings.default_tone.as_str());
 
         let thread_id_q = thread_id.clone();
-        let eid_q = email_id.to_string();
+        let eid_q = resolved_email_id.clone();
         let uid_q = user_id.to_string();
         let (prior_thread_msgs, attachment_excerpts, project_ctx_opt) = self
             .db
             .call(move |conn| {
-                // 1) Last 3 prior messages in the thread
+                // 1) Last 3 prior real messages in the thread (strictly excluding unsent Drafts folder copies!)
                 let mut stmt = conn.prepare(
                     "SELECT from_address, received_at, body_plain
                      FROM emails
-                     WHERE thread_id = ?1 AND user_id = ?2 AND id != ?3 AND is_trashed = 0
+                     WHERE thread_id = ?1
+                       AND user_id = ?2
+                       AND id != ?3
+                       AND is_trashed = 0
+                       AND lower(trim(COALESCE(folder_name, ''))) NOT IN ('drafts', 'taslaklar', '[gmail]/drafts', 'inbox.drafts', 'draft')
                      ORDER BY received_at DESC LIMIT 3",
                 )?;
                 let mut prior = Vec::new();
@@ -2229,15 +2456,12 @@ impl PipelineService {
         }
 
         if opts.persist && opts.mode != DraftMode::Forward {
-            let eid_u = email_id.to_string();
+            let eid_res = resolved_email_id.clone();
             let uid_u = user_id.to_string();
             let d_u = draft.clone();
             self.db
                 .call(move |conn| {
-                    conn.execute(
-                        "UPDATE emails SET draft_reply = ?1 WHERE id = ?2 AND user_id = ?3 AND is_trashed = 0",
-                        params![d_u, eid_u, uid_u],
-                    )?;
+                    email::sync_draft_reply_across_thread(conn, &uid_u, &eid_res, Some(&d_u))?;
                     Ok(())
                 })
                 .await?;
@@ -2246,7 +2470,7 @@ impl PipelineService {
                 user_id,
                 "email:updated",
                 json!({
-                    "emailId": email_id,
+                    "emailId": resolved_email_id,
                     "accountId": account_id,
                     "hasDraft": true,
                 }),
@@ -2282,12 +2506,15 @@ impl PipelineService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let clean_current_draft = req
-            .current_draft
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let clean_current_draft = if clean_instructions.is_some() {
+            req.current_draft
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
         let subject_trimmed = req.subject.trim();
 
         if clean_instructions.is_none()
@@ -2347,7 +2574,7 @@ impl PipelineService {
         }
 
         let revise_rules = if clean_current_draft.is_some() {
-            "Revise <current_draft> according to <user_instructions> and the requested tone. Preserve every sentence, fact, greeting, sign-off, and manual edit not touched by the instructions."
+            "Revise <current_draft> according to <user_instructions> and the requested tone. Preserve every sentence, fact, greeting, sign-off, and manual edit not touched by the instructions. Return ONE single cohesive email body — NEVER concatenate, repeat, or append a second draft alongside <current_draft>."
         } else {
             "Draft a clear, natural email ready to send based on <compose_context> and <user_instructions>. Match the language of <user_instructions> (or subject)."
         };
@@ -2436,7 +2663,7 @@ impl PipelineService {
             let active_ids: Vec<String> = self
                 .in_flight_analysis
                 .lock()
-                .await
+                .unwrap_or_else(|p| p.into_inner())
                 .iter()
                 .cloned()
                 .collect();
@@ -2491,7 +2718,10 @@ impl PipelineService {
 
         if !proc_ids.is_empty() {
             let orphan_ids: Vec<String> = {
-                let guard = self.in_flight_analysis.lock().await;
+                let guard = self
+                    .in_flight_analysis
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
                 proc_ids
                     .into_iter()
                     .filter(|id| !guard.contains(id))
@@ -2533,19 +2763,17 @@ impl PipelineService {
             })
             .await?;
 
-        let mut queued = 0usize;
-        let active_set = self.in_flight_analysis.lock().await.clone();
-        for eid in candidate_ids {
-            if active_set.contains(&eid) {
-                continue;
-            }
-            queued += 1;
-            let fg_guard = self.ai.queue().reserve_foreground_work();
-            let svc = self.clone();
-            tokio::spawn(async move {
-                let _ = svc.analyze_email_with_guard(&eid, fg_guard).await;
-            });
-        }
+        let active_set = self
+            .in_flight_analysis
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let to_requeue: Vec<String> = candidate_ids
+            .into_iter()
+            .filter(|eid| !active_set.contains(eid))
+            .collect();
+        let queued = to_requeue.len();
+        self.spawn_bounded_analysis_batch(to_requeue);
 
         // Pass #2: queue completed non-trashed emails that have text but no RAG chunks yet
         let mut embedding_queued = 0usize;
@@ -2598,18 +2826,17 @@ impl PipelineService {
                 .await?;
 
             for row in unindexed_rows {
-                {
-                    let mut guard = self.in_flight_embeddings.lock().await;
-                    if !guard.insert(row.eid.clone()) {
-                        continue;
-                    }
-                }
+                let Some(emb_claim) =
+                    InFlightClaimGuard::try_acquire(&self.in_flight_embeddings, row.eid.clone())
+                else {
+                    continue;
+                };
                 embedding_queued += 1;
                 let rag = self.rag.clone();
-                let in_flight = self.in_flight_embeddings.clone();
                 let uid_run = user_id.to_string();
                 let eid_run = row.eid;
                 tokio::spawn(async move {
+                    let _emb_claim = emb_claim;
                     let _ = rag
                         .index_document(
                             IndexChunkInput {
@@ -2627,8 +2854,6 @@ impl PipelineService {
                             TaskPriority::Background,
                         )
                         .await;
-                    let mut guard = in_flight.lock().await;
-                    guard.remove(&eid_run);
                 });
             }
         }
@@ -3059,7 +3284,7 @@ fn resolve_or_create_thread(
 
 pub fn recompute_thread_stats(conn: &rusqlite::Connection, thread_id: &str) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
-        "SELECT from_name, from_address, snippet, is_read, is_archived, priority, received_at
+        "SELECT from_name, from_address, snippet, is_read, is_archived, priority, received_at, folder_name
          FROM emails
          WHERE thread_id = ?1 AND is_trashed = 0
          ORDER BY received_at ASC",
@@ -3073,6 +3298,7 @@ pub fn recompute_thread_stats(conn: &rusqlite::Connection, thread_id: &str) -> r
             r.get::<_, i64>(4)? != 0,
             r.get::<_, Option<String>>(5)?,
             r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
         ))
     })?;
 
@@ -3090,7 +3316,13 @@ pub fn recompute_thread_stats(conn: &rusqlite::Connection, thread_id: &str) -> r
     }
     raw_msgs.sort_by(|a, b| email::cmp_email_timestamps_asc(&a.6, &b.6));
 
-    for (fname, faddr, snip, is_read, is_arch, prio, rec) in raw_msgs {
+    // Exclude unsent Drafts-folder copies from thread stats whenever real messages exist in the thread
+    let has_non_draft = raw_msgs.iter().any(|m| !email::is_drafts_folder(&m.7));
+
+    for (fname, faddr, snip, is_read, is_arch, prio, rec, folder) in raw_msgs {
+        if has_non_draft && email::is_drafts_folder(&folder) {
+            continue;
+        }
         msg_count += 1;
         if !is_read {
             unread_count += 1;
@@ -3213,18 +3445,23 @@ fn resolve_draft_tone(tone_override: Option<&str>, default_tone: &str) -> (Strin
 }
 
 pub fn build_reply_draft_prompt(input: &ReplyDraftPromptInput<'_>) -> (String, String) {
-    let is_revise = input
-        .current_draft
+    let has_instructions = input
+        .instructions
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
+    let is_revise = has_instructions
+        && input
+            .current_draft
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
 
     let mode_rule = if is_revise {
         match input.mode {
             DraftMode::Forward => {
-                "Task: Surgically revise the forwarding note in <current_draft> according to <user_instructions>. Preserve every untouched sentence, fact, and manual edit. Do not reproduce the forwarded original email below. Output ONLY the complete revised forwarding note text with no preamble or markdown code fences."
+                "Task: Surgically revise the forwarding note in <current_draft> according to <user_instructions>. Preserve every untouched sentence, fact, and manual edit. Do not reproduce the forwarded original email below. Return ONE single cohesive forwarding note — NEVER concatenate, repeat, or append a second draft alongside <current_draft>. Output ONLY the complete revised forwarding note text with no preamble or markdown code fences."
             }
             DraftMode::Reply | DraftMode::ReplyAll => {
-                "Task: Surgically revise <current_draft> according to <user_instructions>. Preserve every sentence, fact, greeting, sign-off, and manual edit that the instructions do not ask to change. Output ONLY the complete revised email body with no preamble or markdown code fences."
+                "Task: Surgically revise <current_draft> according to <user_instructions>. Preserve every sentence, fact, greeting, sign-off, and manual edit that the instructions do not ask to change. Return ONE single cohesive reply body — NEVER concatenate, repeat, or append a second reply alongside <current_draft>. Output ONLY the complete revised email body with no preamble or markdown code fences."
             }
         }
     } else {
@@ -3276,13 +3513,15 @@ pub fn build_reply_draft_prompt(input: &ReplyDraftPromptInput<'_>) -> (String, S
         ));
     }
 
-    if let Some(cur) = input
-        .current_draft
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let safe_cur = ai::sanitize_prompt_xml_delimiters(cur);
-        sections.push(format!("<current_draft>\n{safe_cur}\n</current_draft>"));
+    if is_revise {
+        if let Some(cur) = input
+            .current_draft
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let safe_cur = ai::sanitize_prompt_xml_delimiters(cur);
+            sections.push(format!("<current_draft>\n{safe_cur}\n</current_draft>"));
+        }
     }
 
     if let Some(instr) = input.instructions.map(str::trim).filter(|s| !s.is_empty()) {

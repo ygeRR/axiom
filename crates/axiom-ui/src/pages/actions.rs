@@ -371,6 +371,23 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
         c.inbound + c.commitment + c.follow_up
     };
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || {
+            editing_id.get().is_some()
+                || sla_target.get().is_some()
+                || (preview_email_id.get().is_some() && compose_launch.get().is_none())
+        }),
+        Callback::new(move |_| {
+            if editing_id.get_untracked().is_some() {
+                editing_id.set(None);
+            } else if sla_target.get_untracked().is_some() {
+                sla_target.set(None);
+            } else if compose_launch.get_untracked().is_none() {
+                preview_email_id.set(None);
+            }
+        }),
+    );
+
     view! {
         <div class="animate-fade-in flex-col gap-4" style="width: 100%; padding-bottom: 4rem;">
             <div class="flex items-center justify-between flex-wrap gap-3">
@@ -439,7 +456,6 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                         on_change=Callback::new(move |v: String| status_filter.set(v))
                     />
                     <button type="button" class="btn btn-secondary btn-sm rounded-full" on:click=move |_| trigger_reload()>
-                        <Icon kind=IconKind::RefreshCw size=14 />
                         {tr!(i18n, "common.refresh")}
                     </button>
                 </div>
@@ -548,7 +564,6 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                         class="btn btn-primary btn-sm rounded-full"
                         disabled=move || { adding_task.get() || new_task_title.get().trim().is_empty() }
                     >
-                        <Icon kind=IconKind::Plus size=14 />
                         {tr!(i18n, "myDay.addTaskBtn")}
                     </button>
                 </form>
@@ -663,8 +678,6 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                     <div class="flex-col" style="border-top: 1px solid var(--border-light);">
                                         {items_sv.get_value().into_iter().map(|item| {
                                             let id = StoredValue::new(item.id.clone());
-                                            let id_edit_check = item.id.clone();
-                                            let id_save = item.id.clone();
 
                                             let is_overdue = item.status == ActionStatus::Todo
                                                 && now_utc.with_value(|now| {
@@ -713,154 +726,66 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                             </Show>
                                                             <span class=dot_class style="margin-top: 0.45rem;" />
                                                             <div style="flex: 1; min-width: 0;">
-                                                                {move || {
-                                                                    if editing_id.get().as_deref() == Some(id_edit_check.as_str()) {
-                                                                        let id_save_btn = id_save.clone();
-                                                                        view! {
-                                                                            <div class="flex-col gap-2">
-                                                                                <input
-                                                                                    type="text"
-                                                                                    class="form-input"
-                                                                                    prop:value=move || edit_title.get()
-                                                                                    on:input=move |ev| edit_title.set(event_target_value(&ev))
-                                                                                />
-                                                                                <input
-                                                                                    type="text"
-                                                                                    class="form-input text-xs"
-                                                                                    placeholder=move || i18n.t("actions.detailsPlaceholder")
-                                                                                    prop:value=move || edit_details.get()
-                                                                                    on:input=move |ev| edit_details.set(event_target_value(&ev))
-                                                                                />
-                                                                                <div class="flex items-center gap-2 flex-wrap">
-                                                                                    <CustomSelect
-                                                                                        compact=true
-                                                                                        style="width: 135px;"
-                                                                                        options=Signal::derive(move || {
-                                                                                            vec![
-                                                                                                SelectOption::new("high", i18n.t("actions.priority.high")),
-                                                                                                SelectOption::new("medium", i18n.t("actions.priority.medium")),
-                                                                                                SelectOption::new("low", i18n.t("actions.priority.low")),
-                                                                                            ]
-                                                                                        })
-                                                                                        value=edit_priority
-                                                                                        on_change=Callback::new(move |v: String| edit_priority.set(v))
-                                                                                    />
-                                                                                    <input
-                                                                                        type="date"
-                                                                                        class="form-input text-xs"
-                                                                                        prop:value=move || edit_deadline.get()
-                                                                                        on:input=move |ev| edit_deadline.set(event_target_value(&ev))
-                                                                                    />
-                                                                                    <button
-                                                                                        type="button"
-                                                                                        class="btn btn-primary btn-sm"
-                                                                                        on:click=move |_| {
-                                                                                            let id_u = id_save_btn.clone();
-                                                                                            let t = edit_title.get_untracked();
-                                                                                            let d = edit_details.get_untracked();
-                                                                                            let p_str = edit_priority.get_untracked();
-                                                                                            let dl_str = edit_deadline.get_untracked();
-                                                                                            let prio = p_str.parse::<Priority>().ok();
-                                                                                            let dl_opt = if dl_str.trim().is_empty() {
-                                                                                                Some(None)
-                                                                                            } else {
-                                                                                                Some(Some(dl_str.trim().to_string()))
-                                                                                            };
-                                                                                            spawn_local(async move {
-                                                                                                match api_patch_json::<ActionItemDto, _>(
-                                                                                                    &format!("/actions/{id_u}"),
-                                                                                                    &UpdateActionRequest {
-                                                                                                        title: Some(t),
-                                                                                                        details: Some(d),
-                                                                                                        assignee: None,
-                                                                                                        priority: prio,
-                                                                                                        status: None,
-                                                                                                        snooze_until: None,
-                                                                                                        deadline_at: dl_opt,
-                                                                                                    },
-                                                                                                ).await {
-                                                                                                    Ok(_) => {
-                                                                                                        editing_id.set(None);
-                                                                                                        trigger_reload();
-                                                                                                    }
-                                                                                                    Err(e) => error_msg.set(Some(e)),
-                                                                                                }
-                                                                                            });
-                                                                                        }
-                                                                                    >
-                                                                                        {tr!(i18n, "actions.saveTask")}
-                                                                                    </button>
-                                                                                    <button
-                                                                                        type="button"
-                                                                                        class="btn btn-ghost btn-sm"
-                                                                                        on:click=move |_| editing_id.set(None)
-                                                                                    >
-                                                                                        {tr!(i18n, "actions.cancelEdit")}
-                                                                                    </button>
-                                                                                </div>
-                                                                            </div>
-                                                                        }.into_any()
+                                                                {
+                                                                    let prio_label_key = match item.priority {
+                                                                        Priority::High => "actions.priority.high",
+                                                                        Priority::Medium => "actions.priority.medium",
+                                                                        Priority::Low => "actions.priority.low",
+                                                                    };
+                                                                    let context_line = if item.is_sent_by_me || item.kind != ActionKind::Inbound {
+                                                                        format!(
+                                                                            "{}: {}",
+                                                                            i18n.t("actions.sentTo"),
+                                                                            item.to_summary.as_deref().or(item.assignee.as_deref()).unwrap_or("-")
+                                                                        )
                                                                     } else {
-                                                                        let prio_label_key = match item.priority {
-                                                                            Priority::High => "actions.priority.high",
-                                                                            Priority::Medium => "actions.priority.medium",
-                                                                            Priority::Low => "actions.priority.low",
-                                                                        };
-                                                                        let context_line = if item.is_sent_by_me || item.kind != ActionKind::Inbound {
-                                                                            format!(
-                                                                                "{}: {}",
-                                                                                i18n.t("actions.sentTo"),
-                                                                                item.to_summary.as_deref().or(item.assignee.as_deref()).unwrap_or("-")
-                                                                            )
-                                                                        } else {
-                                                                            format!(
-                                                                                "{}: {}",
-                                                                                i18n.t("actions.from"),
-                                                                                item.from_name.as_deref().filter(|s| !s.is_empty()).or(item.from_address.as_deref()).unwrap_or("-")
-                                                                            )
-                                                                        };
+                                                                        format!(
+                                                                            "{}: {}",
+                                                                            i18n.t("actions.from"),
+                                                                            item.from_name.as_deref().filter(|s| !s.is_empty()).or(item.from_address.as_deref()).unwrap_or("-")
+                                                                        )
+                                                                    };
 
-                                                                        view! {
-                                                                            <div>
-                                                                                <div class="flex items-center gap-2 flex-wrap">
-                                                                                    <span class=priority_badge_class(item.priority)>
-                                                                                        {tr!(i18n, prio_label_key)}
-                                                                                    </span>
-                                                                                    <span
-                                                                                        class="font-semibold"
-                                                                                        style=if item.status == ActionStatus::Done { "text-decoration: line-through; opacity: 0.7;" } else { "" }
-                                                                                    >
-                                                                                        {item.title.clone()}
-                                                                                    </span>
-                                                                                </div>
-                                                                                {item.details.as_ref().map(|d| view! {
-                                                                                    <p class="text-xs text-secondary m-0 mt-1">{d.clone()}</p>
-                                                                                })}
-                                                                                <div class="text-xs text-muted mt-1 flex items-center gap-3 flex-wrap">
-                                                                                    <span>{context_line}</span>
-                                                                                    {item.email_subject.as_ref().map(|s| view! {
-                                                                                        <span>{format!("· {s}")}</span>
-                                                                                    })}
-                                                                                    <span>
-                                                                                        {i18n.t("actions.deadline")}{" "}
-                                                                                        {item.deadline_at.as_deref().map(format_tr_datetime).unwrap_or_else(|| i18n.t("actions.noDeadline"))}
-                                                                                    </span>
-                                                                                    {if !item.sla_reminders.is_empty() {
-                                                                                        let fired_cnt = item.sla_reminders.iter().filter(|r| r.fired_at.is_some()).count();
-                                                                                        let pending_cnt = item.sla_reminders.len() - fired_cnt;
-                                                                                        view! {
-                                                                                            <span class="badge badge-accent">
-                                                                                                {format!("SLA: {pending_cnt} {} / {fired_cnt} {}", i18n.t("actions.slaPending"), i18n.t("actions.slaFired"))}
-                                                                                            </span>
-                                                                                        }.into_any()
-                                                                                    } else {
-                                                                                        view! { <span /> }.into_any()
-                                                                                    }}
-                                                                                </div>
+                                                                    view! {
+                                                                        <div>
+                                                                            <div class="flex items-center gap-2 flex-wrap">
+                                                                                <span class=priority_badge_class(item.priority)>
+                                                                                    {tr!(i18n, prio_label_key)}
+                                                                                </span>
+                                                                                <span
+                                                                                    class="font-semibold"
+                                                                                    style=if item.status == ActionStatus::Done { "text-decoration: line-through; opacity: 0.7;" } else { "" }
+                                                                                >
+                                                                                    {item.title.clone()}
+                                                                                </span>
                                                                             </div>
-                                                                        }.into_any()
+                                                                            {item.details.as_ref().map(|d| view! {
+                                                                                <p class="text-xs text-secondary m-0 mt-1">{d.clone()}</p>
+                                                                            })}
+                                                                            <div class="text-xs text-muted mt-1 flex items-center gap-3 flex-wrap">
+                                                                                <span>{context_line}</span>
+                                                                                {item.email_subject.as_ref().map(|s| view! {
+                                                                                    <span>{format!("· {s}")}</span>
+                                                                                })}
+                                                                                <span>
+                                                                                    {i18n.t("actions.deadline")}{" "}
+                                                                                    {item.deadline_at.as_deref().map(format_tr_datetime).unwrap_or_else(|| i18n.t("actions.noDeadline"))}
+                                                                                </span>
+                                                                                {if !item.sla_reminders.is_empty() {
+                                                                                    let fired_cnt = item.sla_reminders.iter().filter(|r| r.fired_at.is_some()).count();
+                                                                                    let pending_cnt = item.sla_reminders.len() - fired_cnt;
+                                                                                    view! {
+                                                                                        <span class="badge badge-accent">
+                                                                                            {format!("SLA: {pending_cnt} {} / {fired_cnt} {}", i18n.t("actions.slaPending"), i18n.t("actions.slaFired"))}
+                                                                                        </span>
+                                                                                    }.into_any()
+                                                                                } else {
+                                                                                    view! { <span /> }.into_any()
+                                                                                }}
+                                                                            </div>
+                                                                        </div>
                                                                     }
-                                                                }}
+                                                                }
                                                             </div>
                                                         </div>
 
@@ -878,7 +803,7 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                             <Show when=move || can_write>
                                                                 <button
                                                                     type="button"
-                                                                    class="btn btn-ghost btn-sm"
+                                                                    class="btn btn-secondary btn-sm"
                                                                     title=move || i18n.t("actions.editTask")
                                                                     on:click=move |_| {
                                                                         let it = item_for_edit.get_value();
@@ -895,7 +820,7 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                                         );
                                                                     }
                                                                 >
-                                                                    <Icon kind=IconKind::Edit size=14 />
+                                                                    {tr!(i18n, "common.edit")}
                                                                 </button>
                                                                 <button
                                                                     type="button"
@@ -1023,13 +948,117 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                 </div>
             </Show>
 
+            // Edit Task Modal
+            <Show when=move || editing_id.get().is_some()>
+                <div class="modal-backdrop-resp" on:click=move |_| editing_id.set(None)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 500px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
+                        <div class="modal-header-resp">
+                            <h3 class="m-0">{tr!(i18n, "actions.editTask")}</h3>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| editing_id.set(None)>
+                                <Icon kind=IconKind::X size=16 />
+                            </button>
+                        </div>
+                        <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                            <div class="flex-col gap-1">
+                                <label class="text-xs font-semibold text-secondary">{tr!(i18n, "projects.subtaskFieldTitle")}</label>
+                                <input
+                                    type="text"
+                                    class="form-input"
+                                    prop:value=move || edit_title.get()
+                                    on:input=move |ev| edit_title.set(event_target_value(&ev))
+                                />
+                            </div>
+                            <div class="flex-col gap-1">
+                                <label class="text-xs font-semibold text-secondary">{tr!(i18n, "actions.detailsPlaceholder")}</label>
+                                <textarea
+                                    class="form-input"
+                                    rows="3"
+                                    placeholder=move || i18n.t("actions.detailsPlaceholder")
+                                    prop:value=move || edit_details.get()
+                                    on:input=move |ev| edit_details.set(event_target_value(&ev))
+                                />
+                            </div>
+                            <div class="flex gap-2 flex-wrap">
+                                <div class="flex-col gap-1" style="flex: 1; min-width: 150px;">
+                                    <label class="text-xs font-semibold text-secondary">{tr!(i18n, "actions.priorityLabel")}</label>
+                                    <CustomSelect
+                                        options=Signal::derive(move || {
+                                            vec![
+                                                SelectOption::new("high", i18n.t("actions.priority.high")),
+                                                SelectOption::new("medium", i18n.t("actions.priority.medium")),
+                                                SelectOption::new("low", i18n.t("actions.priority.low")),
+                                            ]
+                                        })
+                                        value=edit_priority
+                                        on_change=Callback::new(move |v: String| edit_priority.set(v))
+                                    />
+                                </div>
+                                <div class="flex-col gap-1" style="flex: 1; min-width: 150px;">
+                                    <label class="text-xs font-semibold text-secondary">{tr!(i18n, "actions.deadlineLabel")}</label>
+                                    <input
+                                        type="date"
+                                        class="form-input"
+                                        prop:value=move || edit_deadline.get()
+                                        on:input=move |ev| edit_deadline.set(event_target_value(&ev))
+                                    />
+                                </div>
+                            </div>
+                            <div class="flex items-center justify-end gap-2 pt-2">
+                                <button type="button" class="btn btn-secondary text-xs rounded-full" on:click=move |_| editing_id.set(None)>
+                                    {tr!(i18n, "actions.cancelEdit")}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-primary text-xs rounded-full"
+                                    on:click=move |_| {
+                                        let Some(id_u) = editing_id.get_untracked() else { return; };
+                                        let t = edit_title.get_untracked();
+                                        let d = edit_details.get_untracked();
+                                        let p_str = edit_priority.get_untracked();
+                                        let dl_str = edit_deadline.get_untracked();
+                                        let prio = p_str.parse::<Priority>().ok();
+                                        let dl_opt = if dl_str.trim().is_empty() {
+                                            Some(None)
+                                        } else {
+                                            Some(Some(dl_str.trim().to_string()))
+                                        };
+                                        spawn_local(async move {
+                                            match api_patch_json::<ActionItemDto, _>(
+                                                &format!("/actions/{id_u}"),
+                                                &UpdateActionRequest {
+                                                    title: Some(t),
+                                                    details: Some(d),
+                                                    assignee: None,
+                                                    priority: prio,
+                                                    status: None,
+                                                    snooze_until: None,
+                                                    deadline_at: dl_opt,
+                                                },
+                                            ).await {
+                                                Ok(_) => {
+                                                    editing_id.set(None);
+                                                    trigger_reload();
+                                                }
+                                                Err(e) => error_msg.set(Some(e)),
+                                            }
+                                        });
+                                    }
+                                >
+                                    {tr!(i18n, "actions.saveTask")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </Show>
+
             // SLA Reminder Modal
             <Show when=move || sla_target.get().is_some()>
-                <div class="modal-backdrop-resp">
-                    <div class="modal-panel-resp glass-panel" style="width: 440px; max-width: 95vw;">
+                <div class="modal-backdrop-resp" on:click=move |_| sla_target.set(None)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 440px; max-width: 95vw;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">{tr!(i18n, "actions.slaModalTitle")}</h3>
-                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| sla_target.set(None)>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| sla_target.set(None)>
                                 <Icon kind=IconKind::X size=16 />
                             </button>
                         </div>
@@ -1098,11 +1127,11 @@ pub fn ActionsPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
 
             // Email Preview Modal
             <Show when=move || preview_email_id.get().is_some()>
-                <div class="modal-backdrop-resp">
-                    <div class="modal-panel-resp glass-panel" style="width: 920px; max-width: 96vw; height: 86vh;">
+                <div class="modal-backdrop-resp" on:click=move |_| preview_email_id.set(None)>
+                    <div class="modal-panel-resp glass-panel" role="dialog" aria-modal="true" style="width: 920px; max-width: 96vw; height: 86vh;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">{tr!(i18n, "actions.viewEmail")}</h3>
-                            <button type="button" class="btn btn-ghost btn-sm" on:click=move |_| preview_email_id.set(None)>
+                            <button type="button" class="btn btn-ghost btn-sm" aria-label=move || i18n.t("common.close") on:click=move |_| preview_email_id.set(None)>
                                 <Icon kind=IconKind::X size=16 />
                             </button>
                         </div>

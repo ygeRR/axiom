@@ -922,25 +922,15 @@ impl AiService {
 
             let outcome = self
                 .queue
-                .run_task(
+                .run_task_with_cancel(
                     QueueLane::Generation,
                     TaskPriority::High,
                     "chat_stream",
                     "Agentic RAG chat generation (Antigravity CLI)",
                     ctx,
                     None,
+                    cancel_token.clone(),
                     move |queue_cancel| async move {
-                        let combined = CancellationToken::new();
-                        let c1 = combined.clone();
-                        let q_watch = queue_cancel.clone();
-                        let u_watch = cancel_token.clone();
-                        let watcher = tokio::spawn(async move {
-                            tokio::select! {
-                                _ = q_watch.cancelled() => c1.cancel(),
-                                _ = u_watch.cancelled() => c1.cancel(),
-                            }
-                        });
-
                         let res = agy
                             .stream_messages(
                                 &exe,
@@ -948,11 +938,10 @@ impl AiService {
                                 effort.as_deref(),
                                 &messages,
                                 timeout,
-                                combined,
+                                queue_cancel,
                                 delta_tx,
                             )
                             .await;
-                        watcher.abort();
                         match res {
                             Ok(()) => Ok(StreamInnerOutcome::Completed),
                             Err(AgyRunError::Cancelled) => Err("Cancelled".to_string()),
@@ -1005,26 +994,16 @@ impl AiService {
 
         let outcome = self
             .queue
-            .run_task(
+            .run_task_with_cancel(
                 QueueLane::Generation,
                 TaskPriority::High,
                 "chat_stream",
                 "Agentic RAG chat generation",
                 ctx,
                 None,
+                cancel_token.clone(),
                 move |queue_cancel| async move {
-                    let combined = CancellationToken::new();
-                    let c1 = combined.clone();
-                    let q_watch = queue_cancel.clone();
-                    let u_watch = cancel_token.clone();
-                    let watcher = tokio::spawn(async move {
-                        tokio::select! {
-                            _ = q_watch.cancelled() => c1.cancel(),
-                            _ = u_watch.cancelled() => c1.cancel(),
-                        }
-                    });
-
-                    let res = stream_chat_sse_with_cancel(
+                    stream_chat_sse_with_cancel(
                         &ssrf,
                         &affinity,
                         &client,
@@ -1034,12 +1013,10 @@ impl AiService {
                         payload,
                         has_tools,
                         timeout,
-                        combined,
+                        queue_cancel,
                         delta_tx,
                     )
-                    .await;
-                    watcher.abort();
-                    res
+                    .await
                 },
             )
             .await;
@@ -1634,8 +1611,14 @@ impl AiService {
     ) -> Result<DiscoverModelsResponse, AppError> {
         let inferred_kind = kind_opt.unwrap_or_else(|| {
             let trimmed = raw_url.trim();
-            let lower = trimmed.to_ascii_lowercase();
-            if lower == "agy" || lower == "agy.exe" || lower.ends_with("/agy") || lower.ends_with("\\agy.exe") {
+            let lower = trimmed.to_ascii_lowercase().replace('\\', "/");
+            if lower == "agy"
+                || lower == "agy.exe"
+                || lower == "agy.cmd"
+                || lower.ends_with("/agy")
+                || lower.ends_with("/agy.exe")
+                || lower.ends_with("/agy.cmd")
+            {
                 ProviderKind::AgyCli
             } else if lower.contains(":11434") || lower.contains("ollama") {
                 ProviderKind::Ollama
@@ -1911,7 +1894,7 @@ impl AiService {
             }
 
             let mut byte_stream = resp.bytes_stream();
-            let mut buffer = String::new();
+            let mut raw_buf: Vec<u8> = Vec::new();
             let mut layers: HashMap<String, (u64, u64)> = HashMap::new();
             let mut saw_terminal_event = false;
 
@@ -1933,10 +1916,10 @@ impl AiService {
                     }
                 };
 
-                buffer.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(nl_idx) = buffer.find('\n') {
-                    let line = buffer[..nl_idx].trim().to_string();
-                    buffer.drain(..=nl_idx);
+                raw_buf.extend_from_slice(&bytes);
+                while let Some(nl_idx) = raw_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = raw_buf.drain(..=nl_idx).collect();
+                    let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
                     if line.is_empty() {
                         continue;
                     }
@@ -1954,7 +1937,7 @@ impl AiService {
                 }
             }
 
-            let trailing = buffer.trim().to_string();
+            let trailing = String::from_utf8_lossy(&raw_buf).trim().to_string();
             if !trailing.is_empty()
                 && !process_ollama_pull_line(
                     &trailing,
@@ -2806,16 +2789,21 @@ async fn stream_chat_sse_with_cancel(
             _ = cancel_token.cancelled() => return Err("Cancelled".to_string()),
         };
         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-            emit_deltas_from_openai_chunk(&val, &delta_tx).await;
+            if let Some(err_msg) = extract_sse_error_message(&val) {
+                return Err(format!("AI stream error: {err_msg}"));
+            }
+            let _ = emit_deltas_from_openai_chunk(&val, &delta_tx).await?;
             let _ = delta_tx.send(AiStreamDelta::Done).await;
             return Ok(StreamInnerOutcome::Completed);
         }
         return Err("Invalid JSON response from AI stream endpoint".to_string());
     }
 
+    const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
     let mut byte_stream = resp.bytes_stream();
     let mut raw_buf = Vec::<u8>::new();
     let mut saw_done = false;
+    let mut saw_finish_reason = false;
 
     loop {
         let next_chunk = tokio::select! {
@@ -2842,9 +2830,16 @@ async fn stream_chat_sse_with_cancel(
                     break;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(data) {
-                    emit_deltas_from_openai_chunk(&val, &delta_tx).await;
+                    if emit_deltas_from_openai_chunk(&val, &delta_tx).await? {
+                        saw_finish_reason = true;
+                    }
                 }
             }
+        }
+        if raw_buf.len() > MAX_SSE_LINE_BYTES {
+            return Err(format!(
+                "AI SSE stream exceeded maximum single-line size ({MAX_SSE_LINE_BYTES} bytes)"
+            ));
         }
         if saw_done {
             break;
@@ -2857,33 +2852,74 @@ async fn stream_chat_sse_with_cancel(
             let trimmed = line.trim();
             if let Some(data_part) = trimmed.strip_prefix("data:") {
                 let data = data_part.trim();
-                if data != "[DONE]" {
-                    if let Ok(val) = serde_json::from_str::<Value>(data) {
-                        emit_deltas_from_openai_chunk(&val, &delta_tx).await;
+                if data == "[DONE]" {
+                    saw_done = true;
+                    break;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(data) {
+                    if emit_deltas_from_openai_chunk(&val, &delta_tx).await? {
+                        saw_finish_reason = true;
                     }
                 }
             }
         }
     }
 
+    if !saw_done && !saw_finish_reason {
+        return Err(
+            "AI stream ended unexpectedly before completion (missing [DONE] / finish_reason)"
+                .to_string(),
+        );
+    }
+
     let _ = delta_tx.send(AiStreamDelta::Done).await;
     Ok(StreamInnerOutcome::Completed)
 }
 
-async fn emit_deltas_from_openai_chunk(val: &Value, delta_tx: &mpsc::Sender<AiStreamDelta>) {
+fn extract_sse_error_message(val: &Value) -> Option<String> {
+    let err = val.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    if let Some(s) = err.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(msg) = err.get("message").and_then(|v| v.as_str()) {
+        let t = msg.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    Some(err.to_string())
+}
+
+async fn emit_deltas_from_openai_chunk(
+    val: &Value,
+    delta_tx: &mpsc::Sender<AiStreamDelta>,
+) -> Result<bool, String> {
+    if let Some(err_msg) = extract_sse_error_message(val) {
+        return Err(format!("AI stream error: {err_msg}"));
+    }
     let Some(choice) = val
         .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|a| a.first())
     else {
-        return;
+        return Ok(false);
     };
+    let finished = choice
+        .get("finish_reason")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
     let delta = choice
         .get("delta")
         .or_else(|| choice.get("message"))
         .unwrap_or(&Value::Null);
     if !delta.is_object() {
-        return;
+        return Ok(finished);
     }
 
     if let Some(reasoning) = delta
@@ -2937,6 +2973,7 @@ async fn emit_deltas_from_openai_chunk(val: &Value, delta_tx: &mpsc::Sender<AiSt
             }
         }
     }
+    Ok(finished)
 }
 
 fn is_embedding_model_name(name: &str) -> bool {

@@ -118,18 +118,16 @@ pub fn LoginPage() -> impl IntoView {
                         <img src="/axiom-logo-light.png?v=3" alt="Axiom" class="axiom-logo-light" />
                         <img src="/axiom-logo-dark.png?v=3" alt="Axiom" class="axiom-logo-dark" />
                     </div>
-                    <Show when=move || auth.needs_setup.get()>
-                        <h1 class="m-0 mb-1" style="font-size: 1.35rem;">
-                            {tr!(i18n, "login.setupTitle")}
-                        </h1>
-                    </Show>
+                    <h1 class="m-0 mb-1" style="font-size: 1.25rem;">
+                        {move || if auth.needs_setup.get() { i18n.t("login.setupTitle") } else { i18n.t("login.signIn") }}
+                    </h1>
                     <p class="text-secondary text-sm m-0">
                         {move || if auth.needs_setup.get() { i18n.t("login.setupSubtitle") } else { i18n.t("login.signInSubtitle") }}
                     </p>
                 </div>
 
                 <Show when=move || !error.get().is_empty()>
-                    <div class="mb-4 p-3" style="border-radius: var(--radius-md); background: var(--error-glow); border: 1px solid var(--error);">
+                    <div class="mb-4 p-3" role="alert" style="border-radius: var(--radius-md); background: var(--error-glow); border: 1px solid var(--error);">
                         <div class="text-xs text-center font-medium" style="color: var(--error);">
                             {move || error.get()}
                         </div>
@@ -138,13 +136,15 @@ pub fn LoginPage() -> impl IntoView {
 
                 <form on:submit=on_submit class="flex-col gap-3">
                     <div>
-                        <label class="input-label">{tr!(i18n, "login.username")}</label>
+                        <label class="input-label" for="login-username">{tr!(i18n, "login.username")}</label>
                         <div class="relative flex items-center">
                             <span style="position: absolute; left: 0.85rem; color: var(--text-muted); display: flex; pointer-events: none;">
                                 <Icon kind=IconKind::User size=16 />
                             </span>
                             <input
+                                id="login-username"
                                 type="text"
+                                autocomplete="username"
                                 required
                                 placeholder=tr!(i18n, "login.usernamePlaceholder")
                                 prop:value=move || username.get()
@@ -157,9 +157,11 @@ pub fn LoginPage() -> impl IntoView {
 
                     <Show when=move || auth.needs_setup.get()>
                         <div>
-                            <label class="input-label">{tr!(i18n, "login.displayName")}</label>
+                            <label class="input-label" for="login-display-name">{tr!(i18n, "login.displayName")}</label>
                             <input
+                                id="login-display-name"
                                 type="text"
+                                autocomplete="name"
                                 placeholder=tr!(i18n, "login.displayNamePlaceholder")
                                 prop:value=move || display_name.get()
                                 on:input=move |ev| display_name.set(event_target_value(&ev))
@@ -169,13 +171,15 @@ pub fn LoginPage() -> impl IntoView {
                     </Show>
 
                     <div>
-                        <label class="input-label">{tr!(i18n, "login.password")}</label>
+                        <label class="input-label" for="login-password">{tr!(i18n, "login.password")}</label>
                         <div class="relative flex items-center">
                             <span style="position: absolute; left: 0.85rem; color: var(--text-muted); display: flex; pointer-events: none;">
                                 <Icon kind=IconKind::Lock size=16 />
                             </span>
                             <input
+                                id="login-password"
                                 type=move || if show_password.get() { "text" } else { "password" }
+                                autocomplete=move || if auth.needs_setup.get() { "new-password" } else { "current-password" }
                                 required
                                 minlength="8"
                                 placeholder=tr!(i18n, "login.passwordPlaceholder")
@@ -188,6 +192,8 @@ pub fn LoginPage() -> impl IntoView {
                                 type="button"
                                 on:click=move |_| show_password.update(|v| *v = !*v)
                                 title=tr!(i18n, "login.togglePassword")
+                                aria-label=tr!(i18n, "login.togglePassword")
+                                aria-pressed=move || if show_password.get() { "true" } else { "false" }
                                 style="position: absolute; right: 0.75rem; background: transparent; border: none; color: var(--text-muted); cursor: pointer; display: flex;"
                             >
                                 {move || if show_password.get() {
@@ -201,9 +207,11 @@ pub fn LoginPage() -> impl IntoView {
 
                     <Show when=move || auth.needs_setup.get()>
                         <div>
-                            <label class="input-label">{tr!(i18n, "login.confirmPassword")}</label>
+                            <label class="input-label" for="login-confirm-password">{tr!(i18n, "login.confirmPassword")}</label>
                             <input
+                                id="login-confirm-password"
                                 type=move || if show_password.get() { "text" } else { "password" }
+                                autocomplete="new-password"
                                 required
                                 minlength="8"
                                 placeholder=tr!(i18n, "login.passwordPlaceholder")

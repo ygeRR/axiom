@@ -289,7 +289,6 @@ pub fn AiQueueModal(
                                             class="btn btn-outline-danger text-xs"
                                             on:click=move |_| confirm_task_id.set(Some(tid.get_value()))
                                         >
-                                            <Icon kind=IconKind::XCircle size=12 />
                                             {tr!(i18n, "aiQueue.cancelTask")}
                                         </button>
                                     </Show>
@@ -352,10 +351,21 @@ pub fn AiQueueModal(
         }
     };
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || is_open.get()),
+        Callback::new(move |_| is_open.set(false)),
+    );
+
     view! {
         <Show when=move || is_open.get()>
-            <div class="modal-backdrop-resp">
-                <div class="glass-panel modal-panel-resp" style="width: 820px;">
+            <div class="modal-backdrop-resp" on:click=move |_| is_open.set(false)>
+                <div
+                    class="glass-panel modal-panel-resp"
+                    role="dialog"
+                    aria-modal="true"
+                    style="width: 820px;"
+                    on:click=move |ev| ev.stop_propagation()
+                >
                     <div class="modal-header-resp">
                         <div>
                             <h3 class="m-0 flex items-center gap-2">
@@ -364,7 +374,12 @@ pub fn AiQueueModal(
                             </h3>
                             <p class="text-xs text-secondary m-0 mt-1">{tr!(i18n, "aiQueue.subtitle")}</p>
                         </div>
-                        <button type="button" class="btn btn-ghost" on:click=move |_| is_open.set(false)>
+                        <button
+                            type="button"
+                            class="btn btn-ghost"
+                            aria-label=move || i18n.t("common.close")
+                            on:click=move |_| is_open.set(false)
+                        >
                             <Icon kind=IconKind::X size=18 />
                         </button>
                     </div>

@@ -623,7 +623,15 @@ impl ChatAgentService {
             let mut pending_tcs: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
             let mut think_parser = StreamingThinkSplitter::default();
 
-            while let Some(delta) = delta_rx.recv().await {
+            loop {
+                let next_delta = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    d = delta_rx.recv() => d,
+                };
+                let Some(delta) = next_delta else {
+                    break;
+                };
                 match delta {
                     AiStreamDelta::Thinking(t) => {
                         turn_thinking.push_str(&t);
@@ -1763,30 +1771,43 @@ impl ChatAgentService {
         let email_row = self
             .db
             .call(move |conn| {
+                let target_eid = crate::services::email::resolve_non_draft_parent_email_id(
+                    conn, &uid, &eid,
+                )?
+                .unwrap_or_else(|| eid.clone());
                 let mut sql = String::from(
-                    "SELECT account_id, thread_id, from_name, from_address, subject, body_plain
+                    "SELECT id, account_id, thread_id, from_name, from_address, subject, body_plain
                      FROM emails WHERE id = ? AND user_id = ? AND is_trashed = 0",
                 );
-                let mut bind: Vec<SqlValue> = vec![SqlValue::Text(eid.clone()), SqlValue::Text(uid.clone())];
+                let mut bind: Vec<SqlValue> =
+                    vec![SqlValue::Text(target_eid), SqlValue::Text(uid.clone())];
                 if let Some(ref aid) = scope {
                     sql.push_str(" AND account_id = ?");
                     bind.push(SqlValue::Text(aid.clone()));
                 }
                 append_project_email_scope(&mut sql, &mut bind, "id", &uid, proj_scope.as_deref());
-                let row: Option<(String, String, String, String, String, String)> = conn
+                let row: Option<(String, String, String, String, String, String, String)> = conn
                     .query_row(&sql, params_from_iter(bind.iter()), |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
                     })
                     .optional()?;
-                let Some((account_id, thread_id, from_name, from_address, subject, body_plain)) = row else {
+                let Some((resolved_eid, account_id, thread_id, from_name, from_address, subject, body_plain)) = row else {
                     return Ok(None);
                 };
                 let mut t_sql = String::from(
                     "SELECT from_address, received_at, body_plain
-                     FROM emails WHERE thread_id = ? AND user_id = ? AND is_trashed = 0",
+                     FROM emails
+                     WHERE thread_id = ?
+                       AND user_id = ?
+                       AND id != ?
+                       AND is_trashed = 0
+                       AND lower(trim(COALESCE(folder_name, ''))) NOT IN ('drafts', 'taslaklar', '[gmail]/drafts', 'inbox.drafts', 'draft')",
                 );
-                let mut t_bind: Vec<SqlValue> =
-                    vec![SqlValue::Text(thread_id), SqlValue::Text(uid.clone())];
+                let mut t_bind: Vec<SqlValue> = vec![
+                    SqlValue::Text(thread_id),
+                    SqlValue::Text(uid.clone()),
+                    SqlValue::Text(resolved_eid.clone()),
+                ];
                 append_project_email_scope(&mut t_sql, &mut t_bind, "id", &uid, proj_scope.as_deref());
                 t_sql.push_str(" ORDER BY received_at DESC, rowid DESC LIMIT 3");
                 let mut stmt = conn.prepare(&t_sql)?;
@@ -1795,11 +1816,11 @@ impl ChatAgentService {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
                     })?
                     .collect::<Result<Vec<(String, String, String)>, _>>()?;
-                Ok(Some((account_id, from_name, from_address, subject, body_plain, thread_ctx)))
+                Ok(Some((resolved_eid, account_id, from_name, from_address, subject, body_plain, thread_ctx)))
             })
             .await;
 
-        let Ok(Some((account_id, from_name, from_address, subject, body_plain, thread_ctx))) = email_row else {
+        let Ok(Some((resolved_eid, account_id, from_name, from_address, subject, body_plain, thread_ctx))) = email_row else {
             return "Email not found or outside current account scope".to_string();
         };
 
@@ -1861,7 +1882,7 @@ impl ChatAgentService {
         };
 
         let draft = strip_think_tags(&raw);
-        let eid_u = p.email_id.trim().to_string();
+        let eid_u = resolved_eid.clone();
         let uid_u = ctx.user_id.clone();
         let d_u = draft.clone();
         let _ = self
@@ -1880,7 +1901,7 @@ impl ChatAgentService {
                 .outbound
                 .save_provider_draft(
                     &ctx.user_id,
-                    p.email_id.trim(),
+                    &resolved_eid,
                     SaveProviderDraftRequest {
                         body_markdown: Some(draft.clone()),
                         body: None,
@@ -1957,7 +1978,10 @@ impl ChatAgentService {
                 let mut sql = String::from(
                     "SELECT id, from_address, from_name, subject, received_at, body_plain
                      FROM emails
-                     WHERE thread_id = ? AND user_id = ? AND is_trashed = 0",
+                     WHERE thread_id = ?
+                       AND user_id = ?
+                       AND is_trashed = 0
+                       AND lower(trim(COALESCE(folder_name, ''))) NOT IN ('drafts', 'taslaklar', '[gmail]/drafts', 'inbox.drafts', 'draft')",
                 );
                 let mut bind: Vec<SqlValue> = vec![SqlValue::Text(tid.clone()), SqlValue::Text(uid.clone())];
                 if let Some(ref aid) = scope {

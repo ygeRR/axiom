@@ -132,10 +132,21 @@ pub fn FolderSelectorModal(
         });
     };
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || account.get().is_some()),
+        Callback::new(move |_| account.set(None)),
+    );
+
     view! {
         <Show when=move || account.get().is_some()>
-            <div class="modal-backdrop-resp">
-                <div class="modal-panel-resp glass-panel" style="max-width: 640px; width: 95vw;">
+            <div class="modal-backdrop-resp" on:click=move |_| account.set(None)>
+                <div
+                    class="modal-panel-resp glass-panel"
+                    role="dialog"
+                    aria-modal="true"
+                    style="max-width: 640px; width: 95vw;"
+                    on:click=move |ev| ev.stop_propagation()
+                >
                     <div class="modal-header-resp">
                         <div class="flex items-center gap-2">
                             <Icon kind=IconKind::Folder size=18 style="color: var(--accent-primary);" />
@@ -145,7 +156,12 @@ pub fn FolderSelectorModal(
                                 {tr!(i18n, "accounts.folderSelectorTitle")}
                             </h3>
                         </div>
-                        <button type="button" class="btn btn-ghost" on:click=move |_| account.set(None)>
+                        <button
+                            type="button"
+                            class="btn btn-ghost"
+                            aria-label=move || i18n.t("common.close")
+                            on:click=move |_| account.set(None)
+                        >
                             <Icon kind=IconKind::X size=18 />
                         </button>
                     </div>
@@ -168,7 +184,6 @@ pub fn FolderSelectorModal(
                                     disabled=move || testing.get()
                                     on:click=run_test
                                 >
-                                    <Icon kind=IconKind::Wifi size=14 />
                                     {move || if testing.get() { i18n.t("accounts.testing") } else { i18n.t("accounts.testConnection") }}
                                 </button>
                             </div>
@@ -263,7 +278,6 @@ pub fn FolderSelectorModal(
                                         class="btn btn-outline-danger text-xs"
                                         on:click=move |_| confirm_delete.set(true)
                                     >
-                                        <Icon kind=IconKind::Trash size=14 />
                                         {tr!(i18n, "common.delete")}
                                     </button>
                                 }
@@ -297,7 +311,6 @@ pub fn FolderSelectorModal(
                                 disabled=move || saving.get()
                                 on:click=save_changes
                             >
-                                <Icon kind=IconKind::Save size=15 />
                                 {move || if saving.get() { i18n.t("common.saving") } else { i18n.t("common.save") }}
                             </button>
                         </div>

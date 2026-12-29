@@ -610,6 +610,14 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
         });
     };
 
+    crate::context::bind_escape_close(
+        Signal::derive(move || models_modal.get().is_some() || form_open.get()),
+        Callback::new(move |_| {
+            models_modal.set(None);
+            form_open.set(false);
+        }),
+    );
+
     view! {
         <div class="animate-fade-in flex-col gap-4" style="width: 100%;">
             <div class="flex items-start justify-between flex-wrap gap-3">
@@ -628,16 +636,10 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                         disabled=move || health_checking.get()
                         on:click=move |_| refresh_health()
                     >
-                        <Icon
-                            kind=IconKind::RefreshCw
-                            size=14
-                            class=if health_checking.get() { "animate-spin" } else { "" }
-                        />
                         {tr!(i18n, "providers.healthCheck")}
                     </button>
                     <Show when=move || auth.can_write()>
                         <button type="button" class="btn btn-primary btn-sm rounded-full" on:click=move |_| open_create_modal.run(())>
-                            <Icon kind=IconKind::Plus size=14 />
                             {tr!(i18n, "providers.addProvider")}
                         </button>
                     </Show>
@@ -764,7 +766,6 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                             <p class="text-secondary text-sm m-0 mb-3">{tr!(i18n, "providers.noProviders")}</p>
                             <Show when=move || auth.can_write()>
                                 <button type="button" class="btn btn-primary text-xs" on:click=move |_| open_create_modal.run(())>
-                                    <Icon kind=IconKind::Plus size=14 />
                                     {tr!(i18n, "providers.addProvider")}
                                 </button>
                             </Show>
@@ -934,7 +935,6 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                                 });
                                                             }
                                                         >
-                                                            <Icon kind=IconKind::Play size=12 />
                                                             {tr!(i18n, "providers.testBtn")}
                                                         </button>
                                                     }
@@ -962,7 +962,6 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                     });
                                                 }
                                             >
-                                                <Icon kind=IconKind::List size=12 />
                                                 {tr!(i18n, "providers.viewModels")}
                                             </button>
                                             <Show when=move || auth.can_write() && !p_for_default.is_default && !p_for_default.chat_model.trim().is_empty()>
@@ -1033,7 +1032,6 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                                                 class="btn btn-secondary text-xs"
                                                                 on:click=move |_| open_edit_modal.run(p_edit_c.clone())
                                                             >
-                                                                <Icon kind=IconKind::Edit size=12 />
                                                                 {tr!(i18n, "common.edit")}
                                                             </button>
                                                             <button
@@ -1182,13 +1180,13 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
 
             // Provider Models Modal
             <Show when=move || models_modal.get().is_some()>
-                <div class="modal-backdrop-resp">
-                    <div class="glass-panel modal-panel-resp" style="width: 580px;">
+                <div class="modal-backdrop-resp" on:click=move |_| models_modal.set(None)>
+                    <div class="glass-panel modal-panel-resp" role="dialog" aria-modal="true" style="width: 580px;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">
                                 {move || models_modal.get().map(|(n, _)| format!("{} — {n}", i18n.t("providers.modelsTitle"))).unwrap_or_default()}
                             </h3>
-                            <button type="button" class="btn btn-ghost" on:click=move |_| models_modal.set(None)>
+                            <button type="button" class="btn btn-ghost" aria-label=move || i18n.t("common.close") on:click=move |_| models_modal.set(None)>
                                 <Icon kind=IconKind::X size=18 />
                             </button>
                         </div>
@@ -1241,8 +1239,8 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
 
             // Add / Edit Provider Modal
             <Show when=move || form_open.get()>
-                <div class="modal-backdrop-resp">
-                    <div class="glass-panel modal-panel-resp" style="width: 760px;">
+                <div class="modal-backdrop-resp" on:click=move |_| form_open.set(false)>
+                    <div class="glass-panel modal-panel-resp" role="dialog" aria-modal="true" style="width: 760px;" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header-resp">
                             <h3 class="m-0">
                                 {move || if editing_id.get().is_some() { i18n.t("providers.editProvider") } else { i18n.t("providers.addProvider") }}
@@ -1250,6 +1248,7 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                             <button
                                 type="button"
                                 class="btn btn-ghost"
+                                aria-label=move || i18n.t("common.close")
                                 on:click=move |_| form_open.set(false)
                             >
                                 <Icon kind=IconKind::X size=18 />
@@ -1354,11 +1353,6 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                         disabled=move || discovering.get()
                                         on:click=move |_| run_discover.run((f_base_url.get(), f_kind.get(), f_api_key.get()))
                                     >
-                                        <Icon
-                                            kind=IconKind::RefreshCw
-                                            size=12
-                                            class=if discovering.get() { "animate-spin" } else { "" }
-                                        />
                                         {move || if discovering.get() { i18n.t("providers.discovering") } else { i18n.t("providers.discoverModels") }}
                                     </button>
                                 </div>
@@ -1707,10 +1701,6 @@ pub fn ProvidersPage(#[prop(default = false)] embedded: bool) -> impl IntoView {
                                     class="btn btn-secondary btn-xs rounded-full"
                                     on:click=move |_| show_advanced_tuning.update(|v| *v = !*v)
                                 >
-                                    <Icon
-                                        kind=if show_advanced_tuning.get() { IconKind::ChevronDown } else { IconKind::ChevronRight }
-                                        size=13
-                                    />
                                     {tr!(i18n, "settings.advancedOptions")}
                                 </button>
                             </div>

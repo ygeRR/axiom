@@ -24,6 +24,202 @@ use std::path::PathBuf;
 
 pub use owa_cdp::OwaSessionRegistry;
 
+pub fn is_drafts_folder(folder_name: &str) -> bool {
+    let lower = folder_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "drafts" | "taslaklar" | "[gmail]/drafts" | "inbox.drafts" | "draft"
+    ) || lower.ends_with("/drafts")
+        || lower.ends_with(".drafts")
+}
+
+/// Centralized SQL predicate matching every provider's Drafts folder naming convention
+/// (`Drafts`, `DRAFT`, `Taslaklar`, `[Gmail]/Drafts`, `INBOX.Drafts`, `*/Drafts`, `*.Drafts`).
+pub fn sql_is_drafts_folder_expr(col: &str) -> String {
+    format!(
+        "(lower(trim(COALESCE({col}, ''))) IN ('drafts', 'taslaklar', '[gmail]/drafts', 'inbox.drafts', 'draft') \
+         OR lower(trim(COALESCE({col}, ''))) LIKE '%/drafts' \
+         OR lower(trim(COALESCE({col}, ''))) LIKE '%.drafts')"
+    )
+}
+
+/// Synchronizes `draft_reply` bidirectionally between a target email, its resolved non-draft
+/// parent email (when `email_id` is a `Drafts` row), and all `Drafts`-folder rows in the same
+/// thread so edits or clears never leave stale draft text behind (SYN-022).
+pub fn sync_draft_reply_across_thread(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+    email_id: &str,
+    draft: Option<&str>,
+) -> rusqlite::Result<usize> {
+    use rusqlite::OptionalExtension;
+    let updated = conn.execute(
+        "UPDATE emails SET draft_reply = ?1 WHERE id = ?2 AND user_id = ?3 AND is_trashed = 0",
+        params![draft, email_id, user_id],
+    )?;
+    if updated == 0 {
+        return Ok(0);
+    }
+
+    if let Some(parent_id) = resolve_non_draft_parent_email_id(conn, user_id, email_id)? {
+        if parent_id != email_id {
+            let _ = conn.execute(
+                "UPDATE emails SET draft_reply = ?1 WHERE id = ?2 AND user_id = ?3 AND is_trashed = 0",
+                params![draft, parent_id, user_id],
+            );
+        }
+    }
+
+    let thread_id: Option<String> = conn
+        .query_row(
+            "SELECT thread_id FROM emails WHERE id = ?1 AND user_id = ?2 AND is_trashed = 0",
+            params![email_id, user_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(tid) = thread_id.filter(|t| !t.trim().is_empty()) {
+        let draft_sql = format!(
+            "UPDATE emails SET draft_reply = ?1
+             WHERE thread_id = ?2 AND user_id = ?3 AND is_trashed = 0 AND id != ?4 AND {}",
+            sql_is_drafts_folder_expr("folder_name")
+        );
+        let _ = conn.execute(&draft_sql, params![draft, tid, user_id, email_id]);
+    }
+
+    Ok(updated)
+}
+
+/// If `email_id` points to a synced `Drafts`-folder row inside a thread that has a non-draft
+/// parent email, resolves and returns that parent email's ID (matching `in_reply_to` first,
+/// then latest non-draft email in the thread). Returns `Ok(None)` if `email_id` does not exist
+/// or is trashed; returns `Ok(Some(email_id))` for normal emails or standalone drafts.
+pub fn resolve_non_draft_parent_email_id(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+    email_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT folder_name, thread_id, in_reply_to
+             FROM emails
+             WHERE id = ?1 AND user_id = ?2 AND is_trashed = 0",
+            params![email_id, user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((folder_name, thread_id, in_reply_to)) = row else {
+        return Ok(None);
+    };
+    if !is_drafts_folder(&folder_name) {
+        return Ok(Some(email_id.to_string()));
+    }
+
+    let not_draft_sql = format!("NOT {}", sql_is_drafts_folder_expr("folder_name"));
+    if let Some(irt) = in_reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let q = format!(
+            "SELECT id FROM emails
+             WHERE user_id = ?1
+               AND internet_message_id = ?2
+               AND id != ?3
+               AND is_trashed = 0
+               AND {not_draft_sql}
+             ORDER BY received_at DESC
+             LIMIT 1"
+        );
+        if let Some(parent_id) = conn
+            .query_row(&q, params![user_id, irt, email_id], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            return Ok(Some(parent_id));
+        }
+    }
+
+    let q2 = format!(
+        "SELECT id FROM emails
+         WHERE thread_id = ?1
+           AND user_id = ?2
+           AND id != ?3
+           AND is_trashed = 0
+           AND {not_draft_sql}
+         ORDER BY CASE WHEN is_sent_by_me = 0 THEN 0 ELSE 1 END, received_at DESC
+         LIMIT 1"
+    );
+    if let Some(parent_id) = conn
+        .query_row(&q2, params![thread_id, user_id, email_id], |r| r.get::<_, String>(0))
+        .optional()?
+    {
+        return Ok(Some(parent_id));
+    }
+
+    Ok(Some(email_id.to_string()))
+}
+
+/// Extracts the clean, editable reply text from a synced provider draft body by stripping
+/// trailing quoted original-message blocks (`On ... wrote:\n>`, Outlook separators) and
+/// Axiom's `"Sent via Axiom"` footer.
+pub fn extract_editable_draft_body(raw_body_plain: &str) -> String {
+    let normalized = raw_body_plain.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut cut_idx = lines.len();
+
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim();
+        // Standard RFC / Axiom `On ..., ... wrote:` followed by `>` quoted line
+        if trimmed.starts_with("On ") && trimmed.ends_with(" wrote:") {
+            let next_is_quote = lines
+                .get(i + 1)
+                .map(|l| l.trim_start().starts_with('>'))
+                .unwrap_or(true);
+            if next_is_quote {
+                cut_idx = i;
+                break;
+            }
+        }
+        // Outlook / Exchange plain-text reply divider
+        if trimmed == "-----Original Message-----"
+            || (trimmed.len() >= 24 && trimmed.chars().all(|c| c == '_'))
+        {
+            cut_idx = i;
+            break;
+        }
+        if trimmed.starts_with("From:")
+            && lines
+                .get(i + 1)
+                .map(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("Sent:") || t.starts_with("Date:")
+                })
+                .unwrap_or(false)
+        {
+            cut_idx = i;
+            break;
+        }
+    }
+
+    let mut kept = lines[..cut_idx].to_vec();
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
+    }
+
+    // Strip Axiom's own "Sent via Axiom" footer line if present at the end of the draft body
+    if let Some(last) = kept.last() {
+        let lower = last.trim().to_ascii_lowercase();
+        if lower == "sent via axiom"
+            || (lower.starts_with("sent via axiom")
+                && (lower.contains("github.com/ygerr/axiom") || lower.len() <= 80))
+            || (lower.contains("sent via") && lower.contains("github.com/ygerr/axiom"))
+        {
+            kept.pop();
+            while kept.last().is_some_and(|l| l.trim().is_empty()) {
+                kept.pop();
+            }
+        }
+    }
+
+    kept.join("\n").trim().to_string()
+}
+
 /// Parses diverse email provider date formats (RFC 3339 with offsets, Exchange WCF `/Date(...)/`,
 /// RFC 2822 headers, naive ISO-8601, and epoch ms/sec) into a UTC `DateTime<Utc>`.
 pub fn parse_email_timestamp_utc(raw: &str) -> Option<DateTime<Utc>> {

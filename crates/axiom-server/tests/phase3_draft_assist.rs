@@ -199,6 +199,10 @@ async fn guided_draft_assist_hint_context_revision_forward_new_compose_autosave_
         "<think>nothing</think>   ".to_string(),
         // Call 7: legacy { emailId, tone } backward compatibility
         "Hi Partner,\n\nThanks for reaching out!\n\nWarm regards,\nAdmin".to_string(),
+        // Call 8: fresh regenerate after synced Drafts row exists in thread (must NOT include old draft!)
+        "Dear Partner,\n\nFresh clean reply ignoring previously saved draft.\n\nBest,\nAdmin".to_string(),
+        // Call 9: drafting directly when viewing the synced Drafts row resolves parent email
+        "Dear Partner,\n\nClean reply generated from parent context.\n\nBest,\nAdmin".to_string(),
     ]));
 
     let captured_c = captured.clone();
@@ -669,4 +673,123 @@ async fn guided_draft_assist_hint_context_revision_forward_new_compose_autosave_
     assert_eq!(st, StatusCode::OK, "legacy draft payload failed: {val:?}");
     let legacy_res: GenerateDraftResponse = serde_json::from_value(val).unwrap();
     assert!(legacy_res.draft.contains("Thanks for reaching out!"));
+
+    // 8) Regression: Synced provider Drafts row in same thread must NEVER pollute <thread_context>,
+    //    must NEVER hijack GET /api/threads latestEmailId on non-Drafts views, must expose clean
+    //    editable draft_reply on GET /api/emails/{draft_id}, and empty instructions with currentDraft
+    //    must generate a clean fresh reply rather than combining with the old draft!
+    let newer_ts = "2099-12-31T23:59:59Z".to_string();
+    state
+        .db
+        .call({
+            let uid = uid.clone();
+            let newer_ts = newer_ts.clone();
+            move |conn| {
+                conn.execute(
+                    "UPDATE emails SET internet_message_id = '<msg-1@events.example>', draft_reply = NULL WHERE id = 'eml-1'",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO emails (
+                        id, user_id, account_id, thread_id, provider_message_id,
+                        internet_message_id, in_reply_to, folder_name,
+                        from_address, from_name, to_json, cc_json, subject, snippet, body_plain,
+                        analysis_status, is_sent_by_me, is_trashed, received_at, created_at
+                     ) VALUES (
+                        'eml-synced-draft', ?1, 'acc-1', 'thr-1', 'pmid-draft-99',
+                        '<draft-99@org.example>', '<msg-1@events.example>', 'Drafts',
+                        'admin@org.example', 'Admin User', '[]', '[]',
+                        'Re: Roundtable Budget', 'OLD_SAVED_DRAFT_MARKER',
+                        'OLD_SAVED_DRAFT_MARKER_BODY\n\nSent via Axiom (https://github.com/ygeRR/axiom)\n\nOn 2026-12-29 10:00 UTC, Event Partner <partner@events.example> wrote:\n> Please find the updated budget quote attached.',
+                        'skipped', 1, 0, ?2, ?2
+                     )",
+                    params![uid, newer_ts],
+                )?;
+                axiom_server::services::pipeline::recompute_thread_stats(conn, "thr-1")?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    // Non-Drafts threaded Inbox must still point latestEmailId to 'eml-1' (with hasDraft = true, messageCount = 1)
+    let (st, thr_list) = send_json(&app, "GET", "/api/threads?isArchived=false&excludeSent=true", &tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let first_thr = &thr_list["threads"][0];
+    assert_eq!(first_thr["latestEmailId"].as_str(), Some("eml-1"));
+    assert_eq!(first_thr["hasDraft"].as_bool(), Some(true));
+    assert_eq!(first_thr["messageCount"].as_i64(), Some(1));
+    assert_eq!(first_thr["snippet"].as_str(), Some("Attached is our quote"));
+
+    // Thread detail timeline must exclude unsent Drafts copy
+    let (st, thr_detail) = send_json(&app, "GET", "/api/threads/thr-1", &tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let msg_ids: Vec<&str> = thr_detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(msg_ids, vec!["eml-1"]);
+
+    // Opening the synced Drafts row directly extracts the clean editable draft body (stripping footer & quote)
+    let (st, draft_detail) = send_json(&app, "GET", "/api/emails/eml-synced-draft", &tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        draft_detail["draftReply"].as_str(),
+        Some("OLD_SAVED_DRAFT_MARKER_BODY")
+    );
+
+    // Calling /api/compose/draft on eml-1 (even if stale currentDraft was passed WITHOUT instructions)
+    // must NOT include OLD_SAVED_DRAFT_MARKER_BODY in <thread_context> or <current_draft> (consumes call 8)
+    let (st, val) = send_json(
+        &app,
+        "POST",
+        "/api/compose/draft",
+        &tok,
+        Some(json!({
+            "emailId": "eml-1",
+            "tone": "professional",
+            "currentDraft": "OLD_SAVED_DRAFT_MARKER_BODY",
+            "instructions": ""
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "fresh redo after save-to-drafts failed: {val:?}");
+    {
+        let calls = captured.lock().unwrap();
+        let c8 = &calls[8];
+        assert!(
+            !c8.user_prompt.contains("OLD_SAVED_DRAFT_MARKER"),
+            "Synced Drafts row or uninstructed currentDraft must NEVER pollute prompt: {}",
+            c8.user_prompt
+        );
+        assert!(!c8.system_prompt.contains("Surgically revise"));
+    }
+
+    // Calling /api/compose/draft directly on eml-synced-draft resolves parent 'eml-1' (consumes call 9)
+    let (st, val) = send_json(
+        &app,
+        "POST",
+        "/api/compose/draft",
+        &tok,
+        Some(json!({
+            "emailId": "eml-synced-draft",
+            "tone": "professional"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "drafting from synced draft row failed: {val:?}");
+    {
+        let calls = captured.lock().unwrap();
+        let c9 = &calls[9];
+        assert!(
+            c9.user_prompt.contains("Please find the updated budget quote attached."),
+            "Must ground on parent inbound email body"
+        );
+        assert!(
+            !c9.user_prompt.contains("OLD_SAVED_DRAFT_MARKER"),
+            "Must not ground on synced Drafts row body"
+        );
+    }
 }

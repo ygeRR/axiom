@@ -202,11 +202,19 @@ async fn workspace_backup_export_import_plain_and_passphrase_roundtrip_across_ma
     let enc_imap = state_a.crypto.encrypt(secret_imap_json).unwrap();
     let enc_api_key = state_a.crypto.encrypt(secret_api_key).unwrap();
 
+    // Real ingested attachments always carry `.{ext}` (e.g. `.pdf`, `.bin`) via LocalBlobStore::build_storage_key;
+    // also keep a legacy extensionless blob to verify both forms roundtrip cleanly (SYN-001).
     let blob_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
+    let blob_leaf = format!("{blob_sha}.pdf");
     let blob_bytes = b"%PDF-1.4 Roundtable Signed Budget Attachment Content";
     let blob_disk_dir = dir_a.path().join("storage").join("a1").join("b2");
     std::fs::create_dir_all(&blob_disk_dir).unwrap();
-    std::fs::write(blob_disk_dir.join(blob_sha), blob_bytes).unwrap();
+    std::fs::write(blob_disk_dir.join(&blob_leaf), blob_bytes).unwrap();
+
+    let legacy_sha = "f0e1d2c3b4a5968778695a4b3c2d1e0f00112233445566778899aabbccddeeff";
+    let legacy_dir = dir_a.path().join("storage").join("f0").join("e1");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join(legacy_sha), b"legacy-no-ext-blob").unwrap();
 
     state_a
         .db
@@ -215,6 +223,7 @@ async fn workspace_backup_export_import_plain_and_passphrase_roundtrip_across_ma
             let ts = ts.clone();
             let enc_imap = enc_imap.clone();
             let enc_api_key = enc_api_key.clone();
+            let blob_leaf_db = blob_leaf.clone();
             move |conn| {
                 conn.execute(
                     "INSERT INTO llm_providers (
@@ -257,7 +266,7 @@ async fn workspace_backup_export_import_plain_and_passphrase_roundtrip_across_ma
                      ) VALUES (?1, ?2, ?3, 'application/pdf', 'Signed budget $15,000', ?4, ?4)",
                     params![
                         blob_sha,
-                        format!("a1/b2/{blob_sha}"),
+                        format!("a1/b2/{blob_leaf_db}"),
                         blob_bytes.len() as i64,
                         ts
                     ],
@@ -354,7 +363,14 @@ async fn workspace_backup_export_import_plain_and_passphrase_roundtrip_across_ma
             !names.contains(&".master.key".to_string()),
             "Encrypted backup must NOT include plain .master.key"
         );
-        assert!(names.contains(&format!("storage/a1/b2/{blob_sha}")));
+        assert!(
+            names.contains(&format!("storage/a1/b2/{blob_leaf}")),
+            "Expected .pdf CAS blob in archive, got: {names:?}"
+        );
+        assert!(
+            names.contains(&format!("storage/f0/e1/{legacy_sha}")),
+            "Expected legacy extensionless CAS blob in archive, got: {names:?}"
+        );
     }
 
     // ── Machine B: Brand-new independent computer with different initial admin & different .master.key ──
@@ -413,7 +429,7 @@ async fn workspace_backup_export_import_plain_and_passphrase_roundtrip_across_ma
     assert_eq!(imp_dto.stats.emails, 1);
     assert_eq!(imp_dto.stats.projects, 1);
     assert_eq!(imp_dto.stats.attachments, 1);
-    assert_eq!(imp_dto.stats.storage_blobs, 1);
+    assert_eq!(imp_dto.stats.storage_blobs, 2);
     assert!(dir_b.path().join(".pending_restore").join("READY.json").is_file());
 
     // Simulate clean restart on Machine B
@@ -508,4 +524,40 @@ async fn workspace_backup_export_import_plain_and_passphrase_roundtrip_across_ma
     let app_c2 = build_app_router(state_c2);
     let (st_login_c, _) = login_http(&app_c2, "alice_machine_a", "MachineAPass123!").await;
     assert_eq!(st_login_c, StatusCode::OK);
+
+    // 3) Crash-recovery / rollback check (SYN-002):
+    // Stage a valid restore, force a failure while installing .master.key (by placing a directory
+    // at data/.master.key? On Linux, renaming a file over a non-empty directory fails with EISDIR),
+    // and assert .pending_restore/sqlite.db + .master.key + READY.json remain intact for retry!
+    let dir_r = tempfile::tempdir().unwrap();
+    let state_r1 = AppState::initialize(dir_r.path(), None).unwrap();
+    let app_r1 = build_app_router(state_r1.clone());
+    let (tok_r1, _) = setup_admin_http(&app_r1, "r_temp", "TempPass123!").await;
+    let (st_imp_r, _) = import_backup_http(&app_r1, &tok_r1, &plain_zip_bytes, None).await;
+    assert_eq!(st_imp_r, StatusCode::OK);
+    drop(app_r1);
+    drop(state_r1);
+
+    // Simulate a blocking non-empty directory at .master.key so key swap fails after sqlite.db swap
+    let orig_key_bytes = std::fs::read(dir_r.path().join(".master.key")).unwrap();
+    std::fs::remove_file(dir_r.path().join(".master.key")).unwrap();
+    std::fs::create_dir(dir_r.path().join(".master.key")).unwrap();
+    std::fs::write(dir_r.path().join(".master.key").join("blocker"), b"x").unwrap();
+
+    let failed_res = axiom_server::services::backup::apply_pending_restore_if_present(dir_r.path());
+    assert!(failed_res.is_err(), "Expected restore to fail when .master.key is blocked");
+    // Crucial SYN-002 guarantee: staged sqlite.db, .master.key, and READY.json MUST remain intact!
+    assert!(dir_r.path().join(".pending_restore").join("sqlite.db").is_file());
+    assert!(dir_r.path().join(".pending_restore").join(".master.key").is_file());
+    assert!(dir_r.path().join(".pending_restore").join("READY.json").is_file());
+
+    // Remove the blocker, restore original key file, and retry — startup restore succeeds cleanly!
+    std::fs::remove_dir_all(dir_r.path().join(".master.key")).unwrap();
+    std::fs::write(dir_r.path().join(".master.key"), orig_key_bytes).unwrap();
+
+    let state_r2 = AppState::initialize(dir_r.path(), None).unwrap();
+    let app_r2 = build_app_router(state_r2);
+    let (st_login_r, _) = login_http(&app_r2, "alice_machine_a", "MachineAPass123!").await;
+    assert_eq!(st_login_r, StatusCode::OK);
+    assert!(!dir_r.path().join(".pending_restore").exists());
 }

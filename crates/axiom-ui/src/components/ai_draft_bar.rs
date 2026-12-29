@@ -1,6 +1,5 @@
 use crate::components::select::{CustomSelect, SelectOption};
 use crate::i18n::use_i18n;
-use crate::icons::{Icon, IconKind};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -62,12 +61,16 @@ pub fn AiDraftBar(
         }
     });
 
-    let submit_current = move |regenerate: bool| {
+    let submit_current = move |force_regenerate: bool| {
         if busy.get_untracked() {
             return;
         }
+        let instr = hint_text.get_untracked().trim().to_string();
+        // When a draft already exists and no refinement hint is entered, always regenerate
+        // a clean fresh draft rather than sending `<current_draft>` with empty instructions.
+        let regenerate = force_regenerate || (has_draft.get_untracked() && instr.is_empty());
         on_submit.run(DraftBarAction {
-            instructions: hint_text.get_untracked().trim().to_string(),
+            instructions: instr,
             regenerate,
         });
     };
@@ -132,18 +135,20 @@ pub fn AiDraftBar(
                     disabled=move || busy.get()
                     on:click=move |_| submit_current(false)
                 >
-                    <span class=move || if busy.get() { "inline-flex animate-spin" } else { "inline-flex" }>
-                        <Icon kind=IconKind::Sparkles size=13 />
-                    </span>
                     {move || {
+                        let has_hint = !hint_text.get().trim().is_empty();
                         if busy.get() {
-                            if has_draft.get() {
+                            if has_draft.get() && has_hint {
                                 i18n.t("draftAssist.refining")
                             } else {
                                 i18n.t("emailDetail.generatingDraft")
                             }
                         } else if has_draft.get() {
-                            i18n.t("draftAssist.apply")
+                            if has_hint {
+                                i18n.t("draftAssist.apply")
+                            } else {
+                                i18n.t("draftAssist.regenerate")
+                            }
                         } else {
                             i18n.t("draftAssist.generate")
                         }
@@ -195,7 +200,6 @@ pub fn AiDraftBar(
                             disabled=move || busy.get() || !can_undo.get()
                             on:click=move |_| on_undo.run(())
                         >
-                            <Icon kind=IconKind::RotateCcw size=12 />
                             {tr!(i18n, "draftAssist.undo")}
                         </button>
                         <button
@@ -204,9 +208,6 @@ pub fn AiDraftBar(
                             disabled=move || busy.get()
                             on:click=move |_| submit_current(true)
                         >
-                            <span class=move || if busy.get() { "inline-flex animate-spin" } else { "inline-flex" }>
-                                <Icon kind=IconKind::RefreshCw size=12 />
-                            </span>
                             {tr!(i18n, "draftAssist.regenerate")}
                         </button>
                     </div>

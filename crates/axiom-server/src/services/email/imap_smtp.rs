@@ -510,29 +510,61 @@ async fn send_smtp_via_config(
             reader.get_mut().flush().await.ok();
             let (auth_code, auth_resp) = read_smtp_response(&mut reader).await?;
             if auth_code == 504 || auth_code == 502 {
-                // Fallback to AUTH LOGIN
-                reader.get_mut().write_all(b"AUTH LOGIN\r\n").await.ok();
-                reader.get_mut().flush().await.ok();
-                let (c1, _) = read_smtp_response(&mut reader).await?;
-                if c1 == 334 {
-                    let u_b64 = format!("{}\r\n", B64.encode(cfg.username.as_bytes()));
-                    reader.get_mut().write_all(u_b64.as_bytes()).await.ok();
-                    reader.get_mut().flush().await.ok();
-                    let (c2, _) = read_smtp_response(&mut reader).await?;
-                    if c2 == 334 {
-                        let p_b64 = format!("{}\r\n", B64.encode(cfg.password.as_bytes()));
-                        reader.get_mut().write_all(p_b64.as_bytes()).await.ok();
-                        reader.get_mut().flush().await.ok();
-                        let (c3, r3) = read_smtp_response(&mut reader).await?;
-                        if c3 != 235 {
-                            return Err(AppError::BadRequest(format!(
-                                "SMTP AUTH LOGIN failed ({c3}): {}",
-                                r3.trim()
-                            )));
-                        }
-                    }
+                // Fallback to AUTH LOGIN (fail-closed on every I/O and protocol challenge step; SYN-021)
+                reader
+                    .get_mut()
+                    .write_all(b"AUTH LOGIN\r\n")
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("SMTP AUTH LOGIN write failed: {e}")))?;
+                reader
+                    .get_mut()
+                    .flush()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("SMTP AUTH LOGIN flush failed: {e}")))?;
+                let (c1, r1) = read_smtp_response(&mut reader).await?;
+                if c1 != 334 {
+                    return Err(AppError::BadRequest(format!(
+                        "SMTP AUTH LOGIN rejected ({c1}): {}",
+                        r1.trim()
+                    )));
                 }
-            } else if auth_code != 235 && auth_code != 502 && auth_code != 503 {
+                let u_b64 = format!("{}\r\n", B64.encode(cfg.username.as_bytes()));
+                reader
+                    .get_mut()
+                    .write_all(u_b64.as_bytes())
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("SMTP AUTH LOGIN username write failed: {e}")))?;
+                reader
+                    .get_mut()
+                    .flush()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("SMTP AUTH LOGIN username flush failed: {e}")))?;
+                let (c2, r2) = read_smtp_response(&mut reader).await?;
+                if c2 != 334 {
+                    return Err(AppError::BadRequest(format!(
+                        "SMTP AUTH LOGIN username challenge failed ({c2}): {}",
+                        r2.trim()
+                    )));
+                }
+                let p_b64 = format!("{}\r\n", B64.encode(cfg.password.as_bytes()));
+                reader
+                    .get_mut()
+                    .write_all(p_b64.as_bytes())
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("SMTP AUTH LOGIN password write failed: {e}")))?;
+                reader
+                    .get_mut()
+                    .flush()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("SMTP AUTH LOGIN password flush failed: {e}")))?;
+                let (c3, r3) = read_smtp_response(&mut reader).await?;
+                if c3 != 235 {
+                    return Err(AppError::BadRequest(format!(
+                        "SMTP AUTH LOGIN failed ({c3}): {}",
+                        r3.trim()
+                    )));
+                }
+            } else if auth_code != 235 {
                 return Err(AppError::BadRequest(format!(
                     "SMTP AUTH failed ({auth_code}): {}",
                     auth_resp.trim()
@@ -779,7 +811,16 @@ impl EmailConnector for ImapSmtpConnector {
                                     .join(","),
                             )
                         }
-                        Ok(_) => None,
+                        Ok(_) => {
+                            // No messages within initial_sync_days: seed highest_uid from UIDNEXT - 1
+                            // (or max existing UID) so the next poll does not trigger `UID FETCH 1:*` (SYN-007).
+                            if let Some(next_uid) = uid_next {
+                                highest_uid = next_uid.saturating_sub(1);
+                            } else if let Ok(all_uids) = session.uid_search("ALL").await {
+                                highest_uid = all_uids.into_iter().max().unwrap_or(0);
+                            }
+                            None
+                        }
                         Err(_) => Some("1:*".to_string()),
                     }
                 } else {

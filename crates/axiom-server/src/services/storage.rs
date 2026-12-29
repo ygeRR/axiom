@@ -30,6 +30,12 @@ pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> +
 pub trait BlobStore: Send + Sync {
     async fn put_bytes(&self, data: &[u8], extension: &str) -> anyhow::Result<StoredBlob>;
     async fn get_bytes(&self, storage_key: &str) -> anyhow::Result<Vec<u8>>;
+    async fn open_stream(&self, storage_key: &str) -> anyhow::Result<(ByteStream, u64)> {
+        let bytes = self.get_bytes(storage_key).await?;
+        let len = bytes.len() as u64;
+        let stream = futures_util::stream::once(async move { Ok(Bytes::from(bytes)) });
+        Ok((Box::pin(stream), len))
+    }
     async fn exists(&self, storage_key: &str) -> anyhow::Result<bool>;
     async fn delete(&self, storage_key: &str) -> anyhow::Result<()>;
     async fn stream_zip(&self, entries: Vec<ZipBlobEntry>) -> anyhow::Result<ByteStream>;
@@ -224,6 +230,21 @@ impl BlobStore for LocalBlobStore {
             Ok(bytes)
         })
         .await?
+    }
+
+    async fn open_stream(&self, storage_key: &str) -> anyhow::Result<(ByteStream, u64)> {
+        let store = self.clone();
+        let key = storage_key.to_string();
+        let (std_file, len) = tokio::task::spawn_blocking(move || -> anyhow::Result<(std::fs::File, u64)> {
+            let path = store.resolve_existing_path(&key)?;
+            let file = std::fs::File::open(&path)?;
+            let len = file.metadata()?.len();
+            Ok((file, len))
+        })
+        .await??;
+        let tokio_file = tokio::fs::File::from_std(std_file);
+        let stream = ReaderStream::with_capacity(tokio_file, 64 * 1024);
+        Ok((Box::pin(stream), len))
     }
 
     async fn exists(&self, storage_key: &str) -> anyhow::Result<bool> {
