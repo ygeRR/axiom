@@ -1,6 +1,6 @@
-26b17ed079db4ecc73bf31df321fbebfee7cf74c04ca235a68adffec9d6018cd  axiom-v0.1.0-alpha-windows-x86_64.zip
-0e8b1451ec94fa1d6dc824f4a576a2338f3bc42a3a98ae591b76b3ed373d5624  axiom-v0.1.0-alpha-linux-x86_64.tar.gz
-caa6d275a2faad0943dc9c7aae316e0cb2945c64406e35e3ba169b2062f1c937  axiom-v0.1.0-alpha-windows-x86_64.exe
-af434e3e5b9f7c84bc2ccfb2ed2ad50f896ba3ae9e12054d971a05b9f269d62a  axiom-v0.1.0-alpha-linux-x86_64
-a11f6dd0d7b20536dbe42d5e5932e20a4c5bc6be2fccdbd21eb8ece13bc1957d  axiom-v0.1.0-alpha-source.zip
-d1f6d9f0d195b1ddc395f873434431c80763d4c02e1dbb372232c93184e0d15f  axiom-v0.1.0-alpha-source.tar.gz
+b0c689ffbf7142a6c514eef2b7eb48fee7fa99e4079001a5048ddf819586f682  axiom-v0.1.0-alpha-windows-x86_64.zip
+974059eb3eca9031599a02465f2ec744d1a87d65f6906d58703958ba2e36b0dd  axiom-v0.1.0-alpha-linux-x86_64.tar.gz
+8699287c294089f4becf99d9cd221dec10b8211a58c27671ad7c870986291221  axiom-v0.1.0-alpha-windows-x86_64.exe
+56daa1585ea43cac3acded977e29514991ec70ae644dce1e83ddbec70231b9af  axiom-v0.1.0-alpha-linux-x86_64
+81c5a78ffe8be508c55076b005b9f530a48d27887a3f418c79187953afec4427  axiom-v0.1.0-alpha-source.zip
+35ed6ac942f5f961e3921480102b4458c55506fb23c90ad240f28e7bb6ec4aee  axiom-v0.1.0-alpha-source.tar.gz

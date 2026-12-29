@@ -1,3 +1,14 @@
+## Axiom `v0.1.0-alpha-bugfix` — Stability, Performance & UI Hardening Release (`Apache-2.0`)
+
+This bugfix release builds on **`v0.1.0-alpha`** with **44+ audit remediations** plus UI modal, iconless-button, and Drafts-aware reply fixes across **Windows (`x86_64`)** and **Linux (`x86_64`)**:
+
+- **Backup, Restore & Data Integrity:** Fixed `.ext` CAS attachment preservation during backup/restore (both `{sha256}.{ext}` and legacy extensionless blobs) and made startup pending restore idempotent with copy+fsync+atomic-rename and rollback on mid-swap failure.
+- **Reliability, Sync & AI Pipeline:** Hardened end-to-end streaming cancellation, `agy_cli` (`agy.cmd`, `0700` temp dirs, Windows UNC paths, bounded stderr drain), OWA CDP login teardown & display preflight, unified clean shutdown with SQLite WAL checkpoint, `--host` & `--reset-admin-password-stdin` CLI flags, empty-window IMAP cursor seeding, fail-closed SMTP auth, Gmail/pipeline sync cursor holdback on ingest errors, Drafts-aware clean AI reply regeneration, non-superseded shared-attachment RAG scoping, and strict ProjectBrain routing validation.
+- **Performance & Memory Bounds:** Added a persistent 16-connection SQLite pool + migration `011_user_cas_overlays`, SQL-pushed inbox filtering/sorting/pagination, chunked bulk email batching, two-phase zero-copy top-K RAG vector search, O(1) targeted AI queue promotion with bounded batch dispatch (preserving single-GPU VRAM phase draining), `spawn_blocking` + bounded OLE2 parsers, single-decode OCR with `LazyLock` regexes, and streaming attachment downloads with `ETag` / `304 Not Modified`.
+- **UI Safety, Offline Polish & Accessibility:** Modal confirmation dialogs for destructive actions (Full Reset, single & bulk email delete), modal-based Edit flows across Projects/Actions/Chat, text-only action buttons, honest inbox & command palette error surfacing with Retry, dirty-draft protection & full `Send`/`Forward` autosave, single-flight `/auth/refresh`, event-driven WebSocket lifecycle, timezone-aware timestamps, WCAG AA contrast in Solarized Dark & Colorful themes, zero external Google Fonts CDN calls, `:focus-visible` outlines, and keyboard/ARIA semantics across rows, selects, login, and modals.
+
+---
+
 ## Axiom `v0.1.0-alpha` — Open-Source Alpha Release (`Apache-2.0`)
 
 **Axiom** (`v0.1.0-alpha`) is a self-contained, local-first, **100% pure-Rust** personal email intelligence, project memory, hybrid RAG, and document forensics platform (`Axum 0.8` + statically bundled `SQLite` + embedded `Leptos 0.8` WebAssembly SPA), packaged as a **single self-contained executable** for **Windows (`x86_64`)** and **Linux (`x86_64`)** with zero containers, Node.js, Python, Docker, or external DLL dependencies.
