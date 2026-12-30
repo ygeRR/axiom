@@ -18,6 +18,7 @@ use crate::services::sla::SlaService;
 use crate::services::ssrf::SsrfGuard;
 use crate::services::storage::{BlobStore, LocalBlobStore};
 use crate::services::telegram::TelegramBotService;
+use crate::services::updater::UpdaterService;
 use crate::services::webhooks::WebhookService;
 use crate::services::ws::WsHub;
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
@@ -156,6 +157,7 @@ pub struct AppState {
     pub sla: SlaService,
     pub digest: DigestService,
     pub telegram: TelegramBotService,
+    pub updater: UpdaterService,
     pub stream_tickets: StreamTicketStore,
     pub oauth_states: OAuthStateStore,
     pub shutdown_requested: Arc<AtomicBool>,
@@ -308,6 +310,7 @@ impl AppState {
         .with_outbound(outbound.clone());
         let stream_tickets = StreamTicketStore::new();
         let oauth_states = OAuthStateStore::new();
+        let updater = UpdaterService::new();
 
         let resolved_langs = langs_dir
             .map(Path::to_path_buf)
@@ -348,6 +351,7 @@ impl AppState {
             sla,
             digest,
             telegram,
+            updater,
             stream_tickets,
             oauth_states,
             shutdown_requested: Arc::new(AtomicBool::new(false)),
@@ -358,6 +362,11 @@ impl AppState {
 
     pub fn with_langs_dir(mut self, langs_dir: PathBuf) -> Self {
         self.langs_dir = langs_dir;
+        self
+    }
+
+    pub fn with_updater(mut self, updater: UpdaterService) -> Self {
+        self.updater = updater;
         self
     }
 }

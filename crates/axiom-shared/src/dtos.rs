@@ -69,6 +69,61 @@ pub struct ShutdownResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UpdateStatusDto {
+    pub current_version: String,
+    #[serde(default)]
+    pub current_exe_sha256: Option<String>,
+    #[serde(default)]
+    pub latest_tag: Option<String>,
+    #[serde(default)]
+    pub latest_commit_sha: Option<String>,
+    pub update_available: bool,
+    pub can_self_update: bool,
+    #[serde(default)]
+    pub cannot_update_reason: Option<String>,
+    #[serde(default)]
+    pub asset_name: Option<String>,
+    #[serde(default)]
+    pub asset_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub release_notes: Option<String>,
+    #[serde(default)]
+    pub release_url: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub checked_at: Option<String>,
+    #[serde(default)]
+    pub ai_busy_tasks: usize,
+    #[serde(default)]
+    pub check_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyUpdateRequest {
+    #[serde(default)]
+    pub expected_tag: Option<String>,
+    #[serde(default)]
+    pub force_while_busy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyUpdateResponse {
+    pub updated: bool,
+    pub restart_initiated: bool,
+    pub installed_tag: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub updated_lang_packs: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LanguageMeta {
     pub code: String,
     pub name: String,
@@ -2800,5 +2855,11 @@ mod tests {
         assert!(!my_day_legacy.group_by_project);
         assert!(my_day_legacy.overdue_project_groups.is_empty());
         assert!(my_day_legacy.focus_project_groups.is_empty());
+
+        let upd_req: ApplyUpdateRequest =
+            serde_json::from_str(r#"{"expectedTag":"v0.1.0-alpha-bugfix","forceWhileBusy":true}"#)
+                .unwrap();
+        assert_eq!(upd_req.expected_tag.as_deref(), Some("v0.1.0-alpha-bugfix"));
+        assert!(upd_req.force_while_busy);
     }
 }

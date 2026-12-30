@@ -1,0 +1,122 @@
+name: Publish GitHub Release Assets
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to publish or sync release assets for (e.g. v0.1.0-alpha-bugfix)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    name: Sync GitHub Release Assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve target tag
+        id: meta
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          case "${TAG}" in
+            *-*)
+              echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+              ;;
+            *)
+              echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+              ;;
+          esac
+
+      - name: Checkout tag commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Locate & verify release bundle checksums
+        id: bundle
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR=""
+          if [ -f "releases/${TAG}/SHA256SUMS.txt" ]; then
+            BUNDLE_DIR="releases/${TAG}"
+          else
+            BASE_TAG="${TAG%-*}"
+            if [ "${BASE_TAG}" != "${TAG}" ] && [ -f "releases/${BASE_TAG}/SHA256SUMS.txt" ]; then
+              BUNDLE_DIR="releases/${BASE_TAG}"
+            else
+              for d in $(ls -1dt releases/*/ 2>/dev/null || true); do
+                d="${d%/}"
+                if [ -f "${d}/SHA256SUMS.txt" ]; then
+                  BUNDLE_DIR="${d}"
+                  break
+                fi
+              done
+            fi
+          fi
+
+          if [ -z "${BUNDLE_DIR}" ] || [ ! -f "${BUNDLE_DIR}/SHA256SUMS.txt" ]; then
+            echo "::error::No release bundle directory with SHA256SUMS.txt found under releases/ for tag ${TAG}"
+            exit 1
+          fi
+
+          echo "Using release bundle directory: ${BUNDLE_DIR}"
+          (
+            cd "${BUNDLE_DIR}"
+            sha256sum -c SHA256SUMS.txt
+          )
+          echo "dir=${BUNDLE_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Create or update GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          BUNDLE_DIR: ${{ steps.bundle.outputs.dir }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          NOTES_ARGS=()
+          if [ -f "${BUNDLE_DIR}/RELEASE_NOTES.md" ]; then
+            NOTES_ARGS=(--notes-file "${BUNDLE_DIR}/RELEASE_NOTES.md")
+          else
+            NOTES_ARGS=(--generate-notes)
+          fi
+
+          ASSETS=("${BUNDLE_DIR}/SHA256SUMS.txt")
+          for f in "${BUNDLE_DIR}"/axiom-*; do
+            if [ -f "${f}" ]; then
+              ASSETS+=("${f}")
+            fi
+          done
+
+          echo "Uploading ${#ASSETS[@]} asset(s) to GitHub Release ${TAG}..."
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" \
+              --title "Axiom ${TAG}" \
+              --prerelease="${PRERELEASE}" \
+              "${NOTES_ARGS[@]}"
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+          else
+            PRE_FLAG=()
+            if [ "${PRERELEASE}" = "true" ]; then
+              PRE_FLAG=(--prerelease)
+            fi
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --verify-tag \
+              --title "Axiom ${TAG}" \
+              "${PRE_FLAG[@]}" \
+              "${NOTES_ARGS[@]}"
+          fi

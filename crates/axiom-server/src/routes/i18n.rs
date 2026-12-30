@@ -230,7 +230,19 @@ async fn get_pack_handler(
     if disk_path.is_file() {
         if let Ok(bytes) = std::fs::read(&disk_path) {
             let source = if is_builtin { "builtin" } else { "custom" };
-            if let Some(pack) = parse_pack_bytes(trimmed, &bytes, source) {
+            if let Some(mut pack) = parse_pack_bytes(trimmed, &bytes, source) {
+                if is_builtin {
+                    if let Some(asset) = EmbeddedLangs::get(&format!("{trimmed}.json")) {
+                        if let Some(embedded_pack) =
+                            parse_pack_bytes(trimmed, asset.data.as_ref(), "builtin")
+                        {
+                            for (k, v) in embedded_pack.strings {
+                                pack.strings.entry(k).or_insert(v);
+                            }
+                            pack.meta.key_count = pack.strings.len();
+                        }
+                    }
+                }
                 return (
                     StatusCode::OK,
                     [(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate")],

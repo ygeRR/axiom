@@ -9,10 +9,11 @@ use crate::icons::{Icon, IconKind};
 use crate::pages::accounts::AccountsPage;
 use crate::pages::providers::ProvidersPage;
 use axiom_shared::{
-    app_version_tag, AiTone, AuditLogEntry, AuditLogsResponse, ChannelKind, ChannelTestResultDto,
-    CreateChannelRequest, DailyPlanDto, ExportBackupRequest, GenerateDailyPlanRequest,
-    ImportBackupResponseDto, NotificationChannelDto, ReindexRequest, ReindexResponseDto,
-    RequeueResponseDto, UpdateChannelRequest, UserSettingsDto, VersionResponse, APP_LICENSE,
+    app_version_tag, AiTone, ApplyUpdateRequest, ApplyUpdateResponse, AuditLogEntry,
+    AuditLogsResponse, ChannelKind, ChannelTestResultDto, CreateChannelRequest, DailyPlanDto,
+    ExportBackupRequest, GenerateDailyPlanRequest, ImportBackupResponseDto,
+    NotificationChannelDto, ReindexRequest, ReindexResponseDto, RequeueResponseDto,
+    UpdateChannelRequest, UpdateStatusDto, UserSettingsDto, VersionResponse, APP_LICENSE,
     APP_LICENSE_NAME, APP_LICENSE_URL, APP_REPOSITORY_URL,
 };
 use gloo_timers::future::TimeoutFuture;
@@ -110,6 +111,13 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
     let maint_err = RwSignal::new(String::new());
     let confirm_full_reset = RwSignal::new(false);
 
+    // Software Update (GitHub) State (Maintenance + About)
+    let update_status = RwSignal::new(Option::<UpdateStatusDto>::None);
+    let update_checking = RwSignal::new(false);
+    let confirm_system_update = RwSignal::new(false);
+    let update_applying = RwSignal::new(false);
+    let update_err = RwSignal::new(String::new());
+
     // Workspace Backup & Restore State (Maintenance)
     let backup_include_attachments = RwSignal::new(true);
     let backup_encrypt_enabled = RwSignal::new(false);
@@ -157,6 +165,49 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
         });
     };
 
+    let load_update_status = move |force: bool| {
+        if !auth.is_admin() || update_checking.get_untracked() {
+            return;
+        }
+        update_checking.set(true);
+        update_err.set(String::new());
+        let upd_tag_sig = prefs.update_available_tag;
+        spawn_local(async move {
+            let endpoint = if force {
+                "/system/update?force=true"
+            } else {
+                "/system/update"
+            };
+            match api_get::<UpdateStatusDto>(endpoint).await {
+                Ok(dto) => {
+                    if upd_tag_sig.try_get_untracked().is_some() {
+                        upd_tag_sig.set(if dto.update_available {
+                            dto.latest_tag.clone()
+                        } else {
+                            None
+                        });
+                    }
+                    if let Some(ref cerr) = dto.check_error {
+                        if update_err.try_get_untracked().is_some() {
+                            update_err.set(cerr.clone());
+                        }
+                    }
+                    if update_status.try_get_untracked().is_some() {
+                        update_status.set(Some(dto));
+                    }
+                }
+                Err(e) => {
+                    if update_err.try_get_untracked().is_some() {
+                        update_err.set(e);
+                    }
+                }
+            }
+            if update_checking.try_get_untracked().is_some() {
+                update_checking.set(false);
+            }
+        });
+    };
+
     let load_logs = move || {
         logs_loading.set(true);
         spawn_local(async move {
@@ -194,6 +245,9 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
         }
         load_settings();
         load_channels();
+        if auth.is_admin() {
+            load_update_status(false);
+        }
         spawn_local(async move {
             if let Ok(v) = api_get::<VersionResponse>("/version").await {
                 if version_info.try_get_untracked().is_some() {
@@ -511,6 +565,70 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
         });
     };
 
+    let run_system_update = move |_| {
+        if update_applying.get_untracked() {
+            return;
+        }
+        maint_msg.set(String::new());
+        maint_err.set(String::new());
+        update_err.set(String::new());
+
+        let cur = update_status.get_untracked();
+        let expected_tag = cur.as_ref().and_then(|s| s.latest_tag.clone());
+        let force_busy = cur.as_ref().map(|s| s.ai_busy_tasks > 0).unwrap_or(false);
+        let req = ApplyUpdateRequest {
+            expected_tag,
+            force_while_busy: force_busy,
+        };
+
+        update_applying.set(true);
+        let upd_tag_sig = prefs.update_available_tag;
+        spawn_local(async move {
+            match api_post_json::<ApplyUpdateResponse, _>("/system/update/apply", &req).await {
+                Ok(res) => {
+                    if upd_tag_sig.try_get_untracked().is_some() {
+                        upd_tag_sig.set(None);
+                    }
+                    if confirm_system_update.try_get_untracked().is_some() {
+                        confirm_system_update.set(false);
+                    }
+                    if maint_msg.try_get_untracked().is_some() {
+                        maint_msg.set(i18n.tf(
+                            "settings.updateSuccessRestarting",
+                            &[("tag", &res.installed_tag)],
+                        ));
+                    }
+                    if res.restart_initiated {
+                        TimeoutFuture::new(1600).await;
+                        for _ in 0..36 {
+                            if api_get::<Value>("/health").await.is_ok() {
+                                if let Some(win) = web_sys::window() {
+                                    let _ = win.location().reload();
+                                }
+                                return;
+                            }
+                            TimeoutFuture::new(600).await;
+                        }
+                    }
+                    if update_applying.try_get_untracked().is_some() {
+                        update_applying.set(false);
+                    }
+                }
+                Err(e) => {
+                    if update_err.try_get_untracked().is_some() {
+                        update_err.set(e.clone());
+                    }
+                    if maint_err.try_get_untracked().is_some() {
+                        maint_err.set(e);
+                    }
+                    if update_applying.try_get_untracked().is_some() {
+                        update_applying.set(false);
+                    }
+                }
+            }
+        });
+    };
+
     let run_backup_export = move |_| {
         if backup_exporting.get_untracked() || backup_importing.get_untracked() {
             return;
@@ -696,10 +814,15 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
     ];
 
     crate::context::bind_escape_close(
-        Signal::derive(move || confirm_full_reset.get() || ch_modal_open.get()),
+        Signal::derive(move || {
+            confirm_full_reset.get() || ch_modal_open.get() || confirm_system_update.get()
+        }),
         Callback::new(move |_| {
             confirm_full_reset.set(false);
             ch_modal_open.set(false);
+            if !update_applying.get_untracked() {
+                confirm_system_update.set(false);
+            }
         }),
     );
 
@@ -1568,6 +1691,267 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                             </Show>
                         </div>
 
+                        // Software Updates from GitHub Card (Admin Maintenance)
+                        <Show when=move || auth.is_admin()>
+                            <div class="glass-panel p-6 flex-col gap-4">
+                                <div class="flex items-start justify-between flex-wrap gap-3">
+                                    <div style="max-width: 680px;">
+                                        <h3 class="m-0">{tr!(i18n, "settings.updateTitle")}</h3>
+                                        <p class="text-xs text-secondary m-0 mt-1">
+                                            {tr!(i18n, "settings.updateDesc")}
+                                        </p>
+                                    </div>
+                                    <div class="flex items-center gap-2 flex-wrap">
+                                        <button
+                                            type="button"
+                                            class="btn btn-secondary btn-sm rounded-full"
+                                            disabled=move || update_checking.get() || update_applying.get()
+                                            on:click=move |_| load_update_status(true)
+                                        >
+                                            {move || if update_checking.get() {
+                                                i18n.t("settings.updateCheckingBtn")
+                                            } else {
+                                                i18n.t("settings.updateCheckBtn")
+                                            }}
+                                        </button>
+                                        <Show when=move || {
+                                            update_status
+                                                .get()
+                                                .map(|s| s.update_available && s.can_self_update)
+                                                .unwrap_or(false)
+                                        }>
+                                            <button
+                                                type="button"
+                                                class="btn btn-primary btn-sm rounded-full"
+                                                disabled=move || update_applying.get() || update_checking.get()
+                                                on:click=move |_| confirm_system_update.set(true)
+                                            >
+                                                {move || if update_applying.get() {
+                                                    i18n.t("settings.updateApplyingBtn")
+                                                } else {
+                                                    i18n.t("settings.updateApplyBtn")
+                                                }}
+                                            </button>
+                                        </Show>
+                                    </div>
+                                </div>
+
+                                <Show when=move || !update_err.get().is_empty()>
+                                    <div class="alert alert-error text-xs">{move || update_err.get()}</div>
+                                </Show>
+
+                                {move || {
+                                    let Some(st) = update_status.get() else {
+                                        return view! {
+                                            <div
+                                                class="p-3 text-xs text-muted"
+                                                style="border-radius: var(--radius-md); background: var(--bg-tertiary); border: 1px solid var(--border-light);"
+                                            >
+                                                {tr!(i18n, "settings.updateCheckingBtn")}
+                                            </div>
+                                        }.into_any();
+                                    };
+
+                                    let cur_short_sha = st
+                                        .current_exe_sha256
+                                        .as_deref()
+                                        .map(|h| h.chars().take(12).collect::<String>());
+                                    let exp_short_sha = st
+                                        .expected_sha256
+                                        .as_deref()
+                                        .map(|h| h.chars().take(12).collect::<String>());
+                                    let latest_tag_display = st
+                                        .latest_tag
+                                        .clone()
+                                        .unwrap_or_else(|| "—".to_string());
+                                    let size_label = st.asset_size_bytes.map(|b| {
+                                        format!("{:.1} MiB", (b as f64) / (1024.0 * 1024.0))
+                                    });
+                                    let checked_fmt = st
+                                        .checked_at
+                                        .as_deref()
+                                        .map(format_tr_datetime);
+                                    let status_badge = if st.update_available {
+                                        let lbl = i18n.tf(
+                                            "settings.updateAvailableBadge",
+                                            &[("tag", &latest_tag_display)],
+                                        );
+                                        view! { <span class="badge badge-accent font-mono">{lbl}</span> }.into_any()
+                                    } else {
+                                        view! {
+                                            <span class="badge badge-muted font-mono" style="color: var(--success);">
+                                                {tr!(i18n, "settings.updateUpToDateBadge")}
+                                            </span>
+                                        }.into_any()
+                                    };
+
+                                    view! {
+                                        <div
+                                            class="p-4 flex-col gap-3"
+                                            style="border-radius: var(--radius-md); background: var(--bg-tertiary); border: 1px solid var(--border-light);"
+                                        >
+                                            <div class="flex items-center justify-between flex-wrap gap-2">
+                                                <div class="flex items-center gap-2 flex-wrap">
+                                                    {status_badge}
+                                                    {checked_fmt.map(|t| {
+                                                        let txt = i18n.tf("settings.updateCheckedAtLabel", &[("time", &t)]);
+                                                        view! { <span class="text-xs text-muted">{txt}</span> }
+                                                    })}
+                                                </div>
+                                                {st.release_url.clone().map(|url| view! {
+                                                    <a
+                                                        href=url
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        class="text-xs font-semibold"
+                                                        style="color: var(--accent-primary); text-decoration: none;"
+                                                    >
+                                                        {tr!(i18n, "settings.updateViewReleaseLink")}
+                                                    </a>
+                                                })}
+                                            </div>
+
+                                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0.75rem;">
+                                                <div>
+                                                    <div class="text-xs text-muted">{tr!(i18n, "settings.updateCurrentLabel")}</div>
+                                                    <div class="font-mono text-sm font-semibold">{st.current_version.clone()}</div>
+                                                    {cur_short_sha.map(|s| view! {
+                                                        <div class="text-xs text-muted font-mono">{format!("sha256:{s}")}</div>
+                                                    })}
+                                                </div>
+                                                <div>
+                                                    <div class="text-xs text-muted">{tr!(i18n, "settings.updateLatestLabel")}</div>
+                                                    <div class="font-mono text-sm font-semibold">{latest_tag_display.clone()}</div>
+                                                    {exp_short_sha.map(|s| view! {
+                                                        <div class="text-xs text-muted font-mono">{format!("sha256:{s}")}</div>
+                                                    })}
+                                                </div>
+                                                {st.asset_name.clone().map(|aname| {
+                                                    let aname_title = aname.clone();
+                                                    view! {
+                                                        <div>
+                                                            <div class="text-xs text-muted">{tr!(i18n, "settings.updateAssetLabel")}</div>
+                                                            <div class="font-mono text-xs truncate" title=aname_title>{aname}</div>
+                                                            {size_label.map(|sz| view! {
+                                                                <div class="text-xs text-muted font-mono">{sz}</div>
+                                                            })}
+                                                        </div>
+                                                    }
+                                                })}
+                                            </div>
+
+                                            {st.cannot_update_reason.clone().map(|reason| view! {
+                                                <p class="text-xs text-muted m-0">{reason}</p>
+                                            })}
+
+                                            {st.release_notes.clone().filter(|n| st.update_available && !n.trim().is_empty()).map(|notes| view! {
+                                                <div class="flex-col gap-1 pt-1" style="border-top: 1px solid var(--border-color);">
+                                                    <div class="text-xs font-semibold text-secondary">
+                                                        {tr!(i18n, "settings.updateReleaseNotesLabel")}
+                                                    </div>
+                                                    <pre
+                                                        class="text-xs text-secondary font-mono m-0 p-3"
+                                                        style="max-height: 180px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; border-radius: var(--radius-sm); background: var(--bg-secondary); border: 1px solid var(--border-color);"
+                                                    >
+                                                        {notes}
+                                                    </pre>
+                                                </div>
+                                            })}
+                                        </div>
+                                    }.into_any()
+                                }}
+
+                                <Show when=move || confirm_system_update.get()>
+                                    <div
+                                        class="modal-backdrop-resp"
+                                        on:click=move |_| {
+                                            if !update_applying.get_untracked() {
+                                                confirm_system_update.set(false);
+                                            }
+                                        }
+                                    >
+                                        <div
+                                            class="modal-panel-resp glass-panel"
+                                            role="dialog"
+                                            aria-modal="true"
+                                            style="width: 500px; max-width: 95vw;"
+                                            on:click=move |ev| ev.stop_propagation()
+                                        >
+                                            <div class="modal-header-resp">
+                                                <h3 class="m-0">
+                                                    {move || {
+                                                        let tag = update_status
+                                                            .get()
+                                                            .and_then(|s| s.latest_tag)
+                                                            .unwrap_or_else(app_version_tag);
+                                                        i18n.tf("settings.updateConfirmTitle", &[("tag", &tag)])
+                                                    }}
+                                                </h3>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-ghost btn-sm"
+                                                    aria-label=move || i18n.t("common.close")
+                                                    disabled=move || update_applying.get()
+                                                    on:click=move |_| confirm_system_update.set(false)
+                                                >
+                                                    <Icon kind=IconKind::X size=16 />
+                                                </button>
+                                            </div>
+                                            <div class="modal-body-resp flex-col gap-3" style="padding: 1.25rem;">
+                                                <p class="text-sm text-secondary m-0">
+                                                    {tr!(i18n, "settings.updateConfirmDesc")}
+                                                </p>
+                                                {move || {
+                                                    let busy = update_status
+                                                        .get()
+                                                        .map(|s| s.ai_busy_tasks)
+                                                        .unwrap_or(0);
+                                                    if busy > 0 {
+                                                        let msg = i18n.tf(
+                                                            "settings.updateBusyWarning",
+                                                            &[("count", &busy.to_string())],
+                                                        );
+                                                        Some(view! {
+                                                            <div class="alert alert-error text-xs m-0">{msg}</div>
+                                                        })
+                                                    } else {
+                                                        None
+                                                    }
+                                                }}
+                                                <Show when=move || update_applying.get()>
+                                                    <div class="text-xs font-mono" style="color: var(--accent-primary);">
+                                                        {tr!(i18n, "settings.updateApplyingProgress")}
+                                                    </div>
+                                                </Show>
+                                            </div>
+                                            <div class="modal-footer-resp">
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-secondary btn-sm rounded-full"
+                                                    disabled=move || update_applying.get()
+                                                    on:click=move |_| confirm_system_update.set(false)
+                                                >
+                                                    {tr!(i18n, "common.cancel")}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-primary btn-sm rounded-full"
+                                                    disabled=move || update_applying.get()
+                                                    on:click=run_system_update
+                                                >
+                                                    {move || if update_applying.get() {
+                                                        i18n.t("settings.updateApplyingBtn")
+                                                    } else {
+                                                        i18n.t("settings.updateConfirmBtn")
+                                                    }}
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </Show>
+                            </div>
+                        </Show>
+
                         // Workspace Backup & Restore Card (Admin Maintenance)
                         <Show when=move || auth.is_admin()>
                             <div class="glass-panel p-6 flex-col gap-4">
@@ -1902,10 +2286,41 @@ pub fn SettingsPage(shutdown_open: RwSignal<bool>) -> impl IntoView {
                                     <img src="/axiom-logo-light.png?v=3" alt="Axiom" class="axiom-logo-light" />
                                     <img src="/axiom-logo-dark.png?v=3" alt="Axiom" class="axiom-logo-dark" />
                                 </div>
-                                <div>
+                                <div class="flex items-center justify-center gap-2 flex-wrap">
                                     <span class="badge badge-muted font-mono">
                                         {i18n.tf("settings.versionBadge", &[("version", &ver_tag)])}
                                     </span>
+                                    <Show when=move || auth.is_admin()>
+                                        {move || {
+                                            if let Some(tag) = prefs.update_available_tag.get() {
+                                                let lbl = i18n.tf("settings.updateOpenMaintenanceBtn", &[("tag", &tag)]);
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-primary btn-sm rounded-full"
+                                                        on:click=move |_| active_tab.set(SettingsTab::Maintenance)
+                                                    >
+                                                        {lbl}
+                                                    </button>
+                                                }.into_any()
+                                            } else {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-secondary btn-sm rounded-full"
+                                                        disabled=move || update_checking.get()
+                                                        on:click=move |_| load_update_status(true)
+                                                    >
+                                                        {move || if update_checking.get() {
+                                                            i18n.t("settings.updateCheckingBtn")
+                                                        } else {
+                                                            i18n.t("settings.updateCheckBtn")
+                                                        }}
+                                                    </button>
+                                                }.into_any()
+                                            }
+                                        }}
+                                    </Show>
                                 </div>
                                 <p class="text-secondary text-sm m-0" style="max-width: 560px; line-height: 1.55;">
                                     {tr!(i18n, "settings.aboutDescription")}

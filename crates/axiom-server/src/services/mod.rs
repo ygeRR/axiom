@@ -22,5 +22,6 @@ pub mod sla;
 pub mod ssrf;
 pub mod storage;
 pub mod telegram;
+pub mod updater;
 pub mod webhooks;
 pub mod ws;

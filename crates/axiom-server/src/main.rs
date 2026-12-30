@@ -105,13 +105,21 @@ fn resolve_portable_dir(configured: &Path) -> PathBuf {
     configured.to_path_buf()
 }
 
-fn respawn_self_if_requested(restart_requested: &AtomicBool) {
+fn respawn_self_if_requested(restart_requested: &AtomicBool, startup_exe_path: Option<&Path>) {
     if !restart_requested.swap(false, Ordering::SeqCst) {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
-        tracing::error!("Self-restart requested after backup import, but current_exe() failed");
-        return;
+    let exe = match startup_exe_path
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok())
+    {
+        Some(p) => p,
+        None => {
+            tracing::error!(
+                "Self-restart requested, but executable path could not be resolved"
+            );
+            return;
+        }
     };
     let forwarded_args: Vec<std::ffi::OsString> = std::env::args_os()
         .skip(1)
@@ -124,7 +132,7 @@ fn respawn_self_if_requested(restart_requested: &AtomicBool) {
             tracing::info!(
                 pid = child.id(),
                 exe = %exe.display(),
-                "Spawned replacement Axiom process to apply imported backup"
+                "Spawned replacement Axiom process"
             );
         }
         Err(err) => {
@@ -141,11 +149,13 @@ async fn main() -> anyhow::Result<()> {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
+    let startup_exe_path = std::env::current_exe().ok();
     let is_restarting = std::env::var("AXIOM_RESTARTING").ok().as_deref() == Some("1");
     if is_restarting {
         // Give the exiting parent process time to release Windows file handles and TCP port
         tokio::time::sleep(Duration::from_millis(450)).await;
     }
+    axiom_server::services::updater::cleanup_stale_old_executable_opt(startup_exe_path.as_deref());
 
     let attached_cli = attach_parent_console_if_cli_invoked();
     let args = CliArgs::parse();
@@ -253,6 +263,9 @@ async fn main() -> anyhow::Result<()> {
     state
         .digest
         .spawn_scheduler(state.shutdown_token.clone());
+    state
+        .updater
+        .spawn_startup_check(state.shutdown_token.clone());
 
     let db_for_post_serve = state.db.clone();
     let shutdown_token = state.shutdown_token.clone();
@@ -356,7 +369,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .await;
     tracing::info!("Axiom server shut down cleanly with SQLite WAL checkpoint");
-    respawn_self_if_requested(&restart_for_post_serve);
+    respawn_self_if_requested(&restart_for_post_serve, startup_exe_path.as_deref());
 
     Ok(())
 }

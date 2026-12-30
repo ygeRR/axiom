@@ -20,6 +20,7 @@ pub mod settings;
 pub mod stats;
 pub mod templates;
 pub mod threads;
+pub mod updater;
 pub mod users;
 pub mod ws;
 
@@ -70,6 +71,7 @@ pub fn build_app_router(state: AppState) -> Router {
         .route("/health", get(health_handler))
         .route("/version", get(version_handler))
         .route("/system/shutdown", post(shutdown_handler))
+        .nest("/system/update", updater::router())
         .nest("/auth", auth::router())
         .nest("/backup", backup::router())
         .nest("/users", users::router())

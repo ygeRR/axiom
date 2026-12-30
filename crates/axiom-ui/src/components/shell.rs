@@ -3,7 +3,9 @@ use crate::context::{read_ui_pref, use_auth, use_preferences, use_ws, write_ui_p
 use crate::i18n::use_i18n;
 use crate::icons::{Icon, IconKind};
 use axiom_shared::projects::ProjectReviewQueueDto;
-use axiom_shared::{ChangePasswordRequest, LlmProviderDto, QueueStatusReport, ShutdownResponse};
+use axiom_shared::{
+    ChangePasswordRequest, LlmProviderDto, QueueStatusReport, ShutdownResponse, UpdateStatusDto,
+};
 use gloo_timers::future::TimeoutFuture;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
@@ -356,10 +358,32 @@ pub fn Sidebar(
 
     Effect::new({
         let fetch_provider = fetch_default_provider.clone();
+        let update_checked_user = RwSignal::new(Option::<String>::None);
         move |_| {
             let _ = location.pathname.get();
-            if auth.user.get().is_some() {
+            if let Some(u) = auth.user.get() {
                 fetch_provider();
+                let is_admin = u.role == axiom_shared::UserRole::Admin;
+                let uid = u.id.clone();
+                let should_check_update =
+                    is_admin && update_checked_user.get_untracked().as_deref() != Some(uid.as_str());
+                if should_check_update {
+                    update_checked_user.set(Some(uid));
+                    let upd_sig = prefs.update_available_tag;
+                    spawn_local(async move {
+                        if let Ok(st) = api_get::<UpdateStatusDto>("/system/update").await {
+                            if upd_sig.try_get_untracked().is_some() {
+                                upd_sig.set(if st.update_available {
+                                    st.latest_tag
+                                } else {
+                                    None
+                                });
+                            }
+                        }
+                    });
+                } else if !is_admin {
+                    prefs.update_available_tag.set(None);
+                }
                 spawn_local(async move {
                     if let Ok(r) = api_get::<QueueStatusReport>("/ai/queue").await {
                         if queue_summary.try_get_untracked().is_some() {
@@ -375,6 +399,8 @@ pub fn Sidebar(
                     }
                 });
             } else {
+                update_checked_user.set(None);
+                prefs.update_available_tag.set(None);
                 queue_summary.set((0, 0));
                 project_review_count.set(0);
                 default_provider_summary.set(None);
@@ -527,6 +553,21 @@ pub fn Sidebar(
                             <span class="text-muted font-mono" style="font-size: 0.7rem; line-height: 1; letter-spacing: 0.01em;">
                                 {move || prefs.app_version.get()}
                             </span>
+                            <Show when=move || auth.is_admin() && prefs.update_available_tag.get().is_some()>
+                                {move || {
+                                    let tag = prefs.update_available_tag.get().unwrap_or_default();
+                                    let label = i18n.tf("shell.updateAvailableBadge", &[("tag", &tag)]);
+                                    view! {
+                                        <A
+                                            href="/settings?tab=maintenance"
+                                            attr:class="badge badge-accent font-mono"
+                                            attr:style="font-size: 0.66rem; padding: 2px 8px; text-decoration: none; margin-top: 2px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
+                                        >
+                                            {label}
+                                        </A>
+                                    }
+                                }}
+                            </Show>
                         </div>
                     </Show>
                     <button

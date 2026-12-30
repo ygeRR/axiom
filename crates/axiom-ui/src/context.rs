@@ -92,6 +92,7 @@ fn normalize_theme(raw: &str) -> String {
 #[derive(Clone, Copy)]
 pub struct AppPreferencesContext {
     pub app_version: RwSignal<String>,
+    pub update_available_tag: RwSignal<Option<String>>,
     pub theme: RwSignal<String>,
     pub enable_chat_bubble: RwSignal<bool>,
     pub enable_sent_via_axiom: RwSignal<bool>,
@@ -169,6 +170,7 @@ pub fn provide_app_preferences() -> AppPreferencesContext {
     }
 
     let app_version = RwSignal::new(app_version_tag());
+    let update_available_tag = RwSignal::new(None);
     let theme = RwSignal::new(initial_theme);
     let enable_chat_bubble = RwSignal::new(false);
     let enable_sent_via_axiom = RwSignal::new(true);
@@ -178,6 +180,7 @@ pub fn provide_app_preferences() -> AppPreferencesContext {
 
     let ctx = AppPreferencesContext {
         app_version,
+        update_available_tag,
         theme,
         enable_chat_bubble,
         enable_sent_via_axiom,
