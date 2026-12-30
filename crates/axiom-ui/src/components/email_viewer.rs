@@ -115,6 +115,7 @@ pub fn EmailViewer(
     let confirm_delete = RwSignal::new(false);
     let reload_nonce = RwSignal::new(0u64);
     let request_gen = RwSignal::new(0u64);
+    let last_loaded_email_id = RwSignal::new(Option::<String>::None);
 
     Effect::new(move |_| {
         let eid_opt = selected_email_id.get();
@@ -133,6 +134,7 @@ pub fn EmailViewer(
 
         let Some(eid) = eid_opt else {
             detail.set(None);
+            last_loaded_email_id.set(None);
             draft_text.set(String::new());
             last_saved_draft.set(String::new());
             draft_panel_open.set(false);
@@ -140,6 +142,7 @@ pub fn EmailViewer(
             return;
         };
 
+        let switched_email = last_loaded_email_id.get_untracked().as_deref() != Some(eid.as_str());
         loading.set(true);
         error_msg.set(None);
         spawn_local(async move {
@@ -156,7 +159,10 @@ pub fn EmailViewer(
                         let has_initial_draft = !initial_draft.trim().is_empty();
                         draft_text.set(initial_draft.clone());
                         last_saved_draft.set(initial_draft);
-                        draft_panel_open.set(has_initial_draft);
+                        if switched_email {
+                            draft_panel_open.set(has_initial_draft);
+                            last_loaded_email_id.set(Some(eid.clone()));
+                        }
                         detail.set(Some(dto));
                     }
                 }
@@ -863,11 +869,7 @@ pub fn EmailViewer(
 
                         // Prominent AI Draft Reply Panel (immediately visible right below header)
                         {(can_write).then(|| view! {
-                            <Show when=move || {
-                                draft_panel_open.get()
-                                    || generating_draft.get()
-                                    || !draft_text.get().trim().is_empty()
-                            }>
+                            <Show when=move || draft_panel_open.get() || generating_draft.get()>
                                 <div class="glass-panel p-3 mb-3" style="background: var(--bg-tertiary); border-color: var(--accent-primary);">
                                     <div class="flex items-center justify-between gap-2 flex-wrap mb-2">
                                         <div class="flex items-center gap-2 flex-wrap">
