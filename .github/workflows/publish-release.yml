@@ -104,11 +104,12 @@ jobs:
 
           echo "Uploading ${#ASSETS[@]} asset(s) to GitHub Release ${TAG}..."
           if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
             gh release edit "${TAG}" \
               --title "Axiom ${TAG}" \
+              --draft=false \
               --prerelease="${PRERELEASE}" \
               "${NOTES_ARGS[@]}"
-            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
           else
             PRE_FLAG=()
             if [ "${PRERELEASE}" = "true" ]; then
